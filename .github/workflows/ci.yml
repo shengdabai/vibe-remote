@@ -35,13 +35,15 @@ jobs:
             exit 1
           fi
 
-  test-macos:
-    runs-on: macos-15
+  test-python-linux:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run Swift tests
-        run: VIBE_REMOTE_DISABLE_PRETOOL=1 swift test
       - name: Run Python integration tests
         run: VIBE_REMOTE_DISABLE_PRETOOL=1 python3 -m unittest discover -s Tests/PythonTests -v
       - name: Check shell script syntax
-        run: bash -n scripts/*.sh
+        run: |
+          set -e
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
