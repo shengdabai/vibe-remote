@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadDisplayName</key>
+			<string>Bluetooth Subsystem Private Logging</string>
+			<key>PayloadEnabled</key>
+			<true/>
+			<key>PayloadIdentifier</key>
+			<string>com.viberemote.g9n9n-bluetooth-logging.logging</string>
+			<key>PayloadType</key>
+			<string>com.apple.system.logging</string>
+			<key>PayloadUUID</key>
+			<string>6A3C9E21-4D8F-4B12-9A7E-5C8D3E1F2A90</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+			<key>Subsystems</key>
+			<dict>
+				<key>com.apple.bluetooth</key>
+				<dict>
+					<key>DEFAULT-OPTIONS</key>
+					<dict>
+						<key>Enable-Private-Data</key>
+						<true/>
+						<key>Level</key>
+						<dict>
+							<key>Enable</key>
+							<string>Debug</string>
+						</dict>
+					</dict>
+				</dict>
+			</dict>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>Enables private data in macOS Unified Logs only for the com.apple.bluetooth subsystem (no persistence to disk) so VibeRemote can recover short G9N9N Bluetooth key reports dropped by BTLEServer. You can remove this profile anytime in System Settings → General → Device Management.</string>
+	<key>PayloadDisplayName</key>
+	<string>VibeRemote — G9N9N Bluetooth Logging</string>
+	<key>PayloadIdentifier</key>
+	<string>com.viberemote.g9n9n-bluetooth-logging</string>
+	<key>PayloadOrganization</key>
+	<string>VibeRemote</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadScope</key>
+	<string>System</string>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>4B9D1E72-7C3A-4E8B-8F12-9A2D4C6E8B10</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

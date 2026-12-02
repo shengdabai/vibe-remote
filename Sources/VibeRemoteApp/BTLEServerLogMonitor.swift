@@ -1,0 +1,181 @@
+import Foundation
+import VibeRemoteCore
+
+public protocol BTLEServerLogMonitorDelegate: AnyObject {
+    func logMonitorDidDecodeButtons(_ buttons: Set<RemoteButton>, peripheralUUID: String)
+    func logMonitorDidPauseRedacted()
+    func logMonitorDidStopUnexpectedly()
+}
+
+/// Opt-in BTLEServer unified log reader for G9N9N short-packet firmware batches.
+/// Fails closed if the exact scoped logging profile is not installed, on EOF, or if `<private>` is observed.
+public final class BTLEServerLogMonitor {
+    public static let expectedProfileIdentifier = "com.viberemote.g9n9n-bluetooth-logging"
+    public weak var delegate: BTLEServerLogMonitorDelegate?
+
+    private var process: Process?
+    private var parser: BTLEServerLogParser?
+    private let queue = DispatchQueue(label: "com.viberemote.btle-log")
+    private var buffer = Data()
+    private var generation: UInt64 = 0
+    private var _isRunning = false
+    private var _redactedPaused = false
+
+    public var isRunning: Bool { queue.sync { _isRunning } }
+    public var redactedPaused: Bool { queue.sync { _redactedPaused } }
+
+    public init() {}
+
+    deinit {
+        stop()
+    }
+
+    public static func isLoggingProfileInstalled() -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/system_profiler")
+        proc.arguments = ["SPConfigurationProfileDataType", "-xml"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as Any? else {
+                return false
+            }
+            return plistContainsExactPayloadIdentifier(plist, target: expectedProfileIdentifier)
+        } catch {
+            return false
+        }
+    }
+
+    private static func plistContainsExactPayloadIdentifier(_ node: Any, target: String) -> Bool {
+        if let dict = node as? [String: Any] {
+            if let pid = dict["PayloadIdentifier"] as? String, pid == target {
+                return true
+            }
+            for value in dict.values {
+                if plistContainsExactPayloadIdentifier(value, target: target) {
+                    return true
+                }
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                if plistContainsExactPayloadIdentifier(item, target: target) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    public func start(enrolledPeripheralUUID: String) -> Bool {
+        guard Self.isLoggingProfileInstalled() else { return false }
+        var started = false
+        queue.sync {
+            guard !_isRunning, !_redactedPaused else { return }
+            generation &+= 1
+            let activeGen = generation
+            buffer.removeAll()
+            parser = BTLEServerLogParser(enrolledPeripheralUUID: enrolledPeripheralUUID)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+            proc.arguments = [
+                "stream",
+                "--style", "ndjson",
+                "--level", "debug",
+                "--predicate", "subsystem == \"com.apple.bluetooth\""
+            ]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let chunk = handle.availableData
+                self?.queue.async {
+                    guard let self, self.generation == activeGen, self._isRunning else { return }
+                    if chunk.isEmpty {
+                        // EOF: stop and fence generation cleanly
+                        self.teardownLocked(notifyStop: true)
+                        return
+                    }
+                    self.consumeLocked(chunk, expectedGen: activeGen)
+                }
+            }
+
+            do {
+                try proc.run()
+                process = proc
+                _isRunning = true
+                started = true
+            } catch {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                parser = nil
+                started = false
+            }
+        }
+        return started
+    }
+
+    public func stop() {
+        queue.sync {
+            teardownLocked(notifyStop: false)
+        }
+    }
+
+    public func resetRedactedPause() {
+        queue.sync {
+            _redactedPaused = false
+        }
+    }
+
+    private func teardownLocked(notifyStop: Bool) {
+        generation &+= 1
+        if let pipe = process?.standardOutput as? Pipe {
+            pipe.fileHandleForReading.readabilityHandler = nil
+        }
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+        }
+        process = nil
+        parser = nil
+        _isRunning = false
+        buffer.removeAll()
+        if notifyStop {
+            DispatchQueue.main.async { [weak self] in
+                self?.delegate?.logMonitorDidStopUnexpectedly()
+            }
+        }
+    }
+
+    private func consumeLocked(_ chunk: Data, expectedGen: UInt64) {
+        buffer.append(chunk)
+        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer.subdata(in: 0..<newlineIndex)
+            buffer.removeSubrange(0...newlineIndex)
+            guard let line = String(data: lineData, encoding: .utf8), !line.isEmpty else { continue }
+            guard let event = parser?.ingestNDJSONLine(line) else { continue }
+            switch event {
+            case .buttons(let uuid, _, let pressed, _):
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let stillValid = self.queue.sync { self.generation == expectedGen && self._isRunning }
+                    guard stillValid else { return }
+                    self.delegate?.logMonitorDidDecodeButtons(pressed, peripheralUUID: uuid)
+                }
+            case .redactedDetected:
+                _redactedPaused = true
+                teardownLocked(notifyStop: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.delegate?.logMonitorDidPauseRedacted()
+                }
+                return
+            case .ambiguousDropped, .unattributedDropped:
+                break
+            }
+        }
+    }
+}

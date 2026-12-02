@@ -1,0 +1,10 @@
+{
+  "cases": [
+    {
+      "name": "silence-2s",
+      "wav_path": "/tmp/vibe-remote-silence-2s.wav",
+      "generate_silence_seconds": 2.0,
+      "expect": "no-speech"
+    }
+  ]
+}

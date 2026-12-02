@@ -1,0 +1,15 @@
+.build/
+.build.nosync/
+.swiftpm/
+.omc/
+.env
+.env.*
+dist/
+dist.nosync/
+*.pcm
+*.wav
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+DerivedData/

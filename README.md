@@ -1,0 +1,118 @@
+# VibeRemote
+
+Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` / PID `0x9450`)** into a **macOS hands-free AI coding controller, tool-approval remote, and voice-command bridge**.
+
+用一根成本极低的 **Google TV / Chromecast 语音遥控器（G9N9N）**，在苹果芯片 Mac 上**单手语音输入写代码、远程审批 AI 工具调用、切换编辑器窗口**，并可选择直连本地家庭语音服务实现随时语音控机。
+
+---
+
+## English Overview
+
+- **Direct BLE ATVV Audio + Offline Local ASR**: Connects to the remote's Android TV Voice (ATVV) GATT service over CoreBluetooth, decodes 16 kHz IMA-ADPCM audio in-process, and sends PCM directly to a local offline MLX Qwen3-ASR Python worker (`worker/asr_worker.py`) — **no virtual audio drivers (no BlackHole) and no changes to your system microphone/speaker defaults**.
+- **Two-Layer AI Coding Approval & Safe Control**:
+  - **Layer A (Multi-Client AI Approval Hooks)**: `scripts/install-ai-hooks.py` installs `integrations/claude-hook.py` across **Claude Code**, **Codex CLI / ChatGPT Desktop**, **Antigravity (`agy`)**, **Cursor**, and sessions running inside **Orca** via an owner-only Unix domain socket (`~/.cache/vibe-remote/ipc.sock`). `low`-risk read actions approve with a single `OK` click; `elevated` edits/commands require holding `OK >= 0.8s`; `destructive` commands are blocked from remote approval and handed back to the keyboard.
+  - **Layer B (Allowlisted Coding Apps + Safe Drafts)**: Supports Ghostty, Cursor, Antigravity, Claude, ChatGPT / Codex, Orca, and more. Voice transcripts paste safely as drafts (never auto-submitting `Enter`), `TUI Arrow Mode` (`Netflix`) lets you pick interactive terminal options, and long-press `Mute >= 0.8s` locks the remote immediately.
+- **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) so macOS Bluetooth & Accessibility permissions don't re-prompt across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
+- **Optional Local Home Voice Bridge**: Connects to any compatible owner-only Unix socket (`VIBE_REMOTE_HOME_VOICE_SOCK`) with configurable wake-word prefixes (`VIBE_REMOTE_WAKE_PREFIXES`) and two switchable modes (`auto` vs. `homeVoice`).
+
+---
+
+## 核心特性（简体中文）
+
+- **蓝牙直连语音流，不动系统音频设备**：通过 CoreBluetooth 直连 G9N9N 的 ATVV 服务并解码 16 kHz IMA-ADPCM，由本地 `worker/asr_worker.py` 离线转写，不安装虚拟声卡，不影响 Mac 原有麦克风与扬声器。
+- **支持主流桌面 AI 编码工具链**：一键接入 Claude Code (`PermissionRequest`)、Codex CLI / ChatGPT Desktop (`PermissionRequest`)、Antigravity (`PreToolUse`)、Cursor (`beforeShellExecution` / `beforeMCPExecution`) 以及在 Orca 终端内运行的会话。
+- **双层安全审批，绝不盲目放行高危操作**：
+  - `low` 风险（只读查询）：短按 `OK` 单次批准，`Back` 拒绝；
+  - `elevated` 风险（修改文件 / 常规命令）：长按 `OK ≥ 0.8s` 松开批准；
+  - `destructive` / `unknown`（`rm -rf`、`sudo`、强制推送、敏感路径等）：禁止遥控批准，强制回键盘确认。
+- **专注防误触设计**：语音只粘贴为草稿、不自动回车；空态按 `OK` 不发盲目回车；密码/安全输入框（Secure Input）自动静默拦截；切窗或切 Tab 立即作废未完成手势与草稿。
+- **稳定签名 + 开机自启**：自动复用或生成本地 10 年代码签名证书 `VibeRemote Local Signing`，重建后无需反复重新授权蓝牙/辅助功能；支持 `LaunchAgent` 登录自启、崩溃拉起与单实例唤醒右上角浮层。
+- **兼容全批次 G9N9N 硬件**：通过能力探针 `vibe-remote-probe` 自动区分原生 `IOHID` 批次与需要按需 `.mobileconfig` 日志恢复的短包批次。
+
+---
+
+## 环境要求 / Requirements
+
+- **Mac**: Apple Silicon macOS 14.0+，Xcode Command Line Tools（Swift 5.9+）
+- **遥控器**: Google TV / Chromecast Voice Remote (**G9N9N**，VID `0x18D1` / PID `0x9450`)
+- **语音识别（可选）**: Python 3.10+ 与本地离线 MLX Qwen3-ASR 0.6B 环境（未配置 ASR 时，导航、滚动、TUI 菜单与 AI 审批仍完整可用）
+
+---
+
+## 快速开始 / Quick Start
+
+### 1. 离线构建与单元测试（无需硬件）
+
+```bash
+swift test
+python3 -m unittest discover -s Tests/PythonTests -v
+./scripts/acceptance.sh --phase1
+```
+
+> `scripts/package-app.sh` 会将应用打包并签名到 `~/Applications/VibeRemote.app`，同时将硬件探针 CLI 编译到 `./dist/vibe-remote-probe`。
+
+### 2. 配对遥控器并运行硬件能力验收（Phase 2）
+
+1. 同时长按遥控器 **返回（Back）+ 主页（Home）** 直到指示灯快闪，在 **系统设置 → 蓝牙** 完成与 **Chromecast Remote (G9N9N)** 的配对。
+2. 运行硬件与语音验收脚本（按提示依次按 14 颗按键各 3 次，并按住 `Mic` 说话 ≥ 5 秒）：
+
+```bash
+./scripts/run-phase2.sh
+```
+
+> 若遇到特定短包固件批次（原生 `IOHID` 未收到 14 颗普通键），可按需双击安装 `Resources/VibeRemote-G9N9N-BluetoothLogging.mobileconfig`，然后改用 `./dist/vibe-remote-probe qualify --no-output --source btle-log --button-trials 3 --voice-seconds 5 --json /tmp/g9n9n.json` 完成验收（可随时在「系统设置 → 通用 → 设备管理」移除该描述文件）。
+
+### 3. 安装开机自启后台服务与 AI 审批 Hook
+
+```bash
+./scripts/install-launchagent.sh
+/usr/bin/python3 ./scripts/install-ai-hooks.py
+/usr/bin/python3 ./integrations/claude-hook.py --status
+```
+
+- 首次使用编码草稿输入（Layer B）时，在菜单栏图标中授权 **辅助功能（Accessibility）** 权限，并允许 **蓝牙** 权限。
+- 卸载与清理：
+
+```bash
+./scripts/uninstall-launchagent.sh --with-hooks
+rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
+```
+
+---
+
+## 按键映射一览 / Remote Button Map
+
+| 按键 / Button | 短按 / Short Press | 长按 / Long Press |
+|---|---|---|
+| **Mic** | 按住说话，松开插入草稿（或免提点按） | 最长 60s 安全停麦保稿 |
+| **OK** | 批准 `low` 风险审批 / HUD 确认 / 草稿后确认 | ≥ 0.8s 批准 `elevated` 风险审批 |
+| **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` | ≥ 0.8s 在终端发 `Ctrl+C` |
+| **Up / Down** | 页面滚动（HUD/TUI 下为方向键） | 连续滚动（非 TUI 模式） |
+| **Left / Right** | HUD 左右切换 / 家庭模式切歌 | — |
+| **Home** | 打开白名单应用切换浮层 | — |
+| **YouTube** | 打开预设编程短语草稿菜单 | — |
+| **Netflix** | 切换临时 `TUI 方向键` 模式 | 打开按键速查卡片 |
+| **Input** | 切换 `随时控机` / `智能联动` 模式 | ≥ 0.8s 打开语音快捷指令卡片 |
+| **Vol+ / Vol- / Mute / Power** | 家庭语音 Socket 音量 / 静音暂停 / 远场切换 | 长按 `Mute ≥ 0.8s` 一键锁定遥控器 |
+
+---
+
+## 环境变量配置 / Environment Variables
+
+| 变量名 | 用途 | 默认值 |
+|---|---|---|
+| `VIBE_REMOTE_BUNDLE_ID` | 自定义 macOS App Bundle ID | `com.viberemote.app` |
+| `VIBE_REMOTE_LABEL` | 自定义 LaunchAgent Label | `com.viberemote.app` |
+| `VIBE_REMOTE_ASR_PYTHON` | 本地离线 ASR Python 解释器路径 | `~/.local/share/vibe-remote-asr/venv/bin/python` |
+| `VIBE_REMOTE_ASR_MODEL_DIR` | 本地 Qwen3-ASR 模型目录 | `~/.local/share/vibe-remote-asr/qwen-0.6b` |
+| `VIBE_REMOTE_ASR_SCRIPT` | 自定义 `asr_worker.py` 脚本路径 | 自动探测 App Bundle / 当前目录 |
+| `VIBE_REMOTE_HOME_VOICE_SOCK` | 可选家庭语音助理 Unix Socket 路径 | `~/.local/share/home-voice/run/assistant.sock` |
+| `VIBE_REMOTE_WAKE_PREFIXES` | 逗号分隔的语音直达唤醒前缀 | `家庭语音助手,家庭助手,语音助手,hey assistant,assistant` |
+| `VIBE_REMOTE_IPC_SOCKET` | AI 审批 Hook 通信 Socket 路径 | `~/.cache/vibe-remote/ipc.sock` |
+| `VIBE_REMOTE_DISABLE_PRETOOL` | 设为 `1` 时跳过 `PreToolUse` 远程审批拦截 | 未设置 |
+
+---
+
+## 更多技术细节 / Documentation
+
+完整协议分析、状态机与安全设计见 [docs/TECH.md](docs/TECH.md)。

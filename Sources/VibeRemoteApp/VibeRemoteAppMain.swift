@@ -1,0 +1,797 @@
+import AppKit
+import Foundation
+import VibeRemoteCore
+
+public final class VibeRemoteAppDelegate: NSObject,
+    NSApplicationDelegate,
+    BluetoothATVVDelegate,
+    HIDInputMonitorDelegate,
+    BTLEServerLogMonitorDelegate,
+    ApprovalIPCServerDelegate
+{
+    private var statusItem: NSStatusItem?
+    private let bleManager = BluetoothATVVManager()
+    private let hidMonitor = HIDInputMonitor()
+    private let logMonitor = BTLEServerLogMonitor()
+    private let asrClient = ASRWorkerClient()
+    private let injector = TextInjector()
+    private let ipcServer = ApprovalIPCServer()
+    private let homeVoice = HomeVoiceClient()
+    private let hud = HUDPanelController()
+
+    private let policy = ActionPolicyEngine()
+    private lazy var gestureFSM = GestureStateMachine()
+
+    private var activeSource: InputSourceKind = .iohid
+    private var enrolledPeripheralUUID: String?
+    private var statusText: String = "等待蓝牙连接"
+    private var batteryLevel: Int?
+    private var lastQualificationPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.cache/vibe-remote/qualification.json"
+    }
+    private static let preToolUsePrefKey = "VibeRemotePreToolUseApprovalEnabled"
+    private static let workModePrefKey = "VibeRemoteWorkMode"
+    private var approvalHookModes: [String: String] = [:]
+    private var tickTimer: Timer?
+    private var focusObserver: NSObjectProtocol?
+    private var lastPersistedWorkMode: RemoteWorkMode = .homeVoice
+    private var lastVoiceEvent: String = "none"
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        let isBackgroundLaunch = CommandLine.arguments.contains("--background")
+        ipcServer.delegate = self
+        guard ipcServer.start() else {
+            if !isBackgroundLaunch {
+                _ = ApprovalIPCServer.sendControlPing(op: "reopen")
+            }
+            NSApp.terminate(nil)
+            return
+        }
+
+        let initialPreToolUse = UserDefaults.standard.object(forKey: Self.preToolUsePrefKey) as? Bool ?? true
+        _ = policy.setPreToolUseApprovalEnabled(initialPreToolUse)
+        let savedWorkModeRaw = UserDefaults.standard.string(forKey: Self.workModePrefKey)
+        let initialWorkMode = savedWorkModeRaw.flatMap(RemoteWorkMode.init(rawValue:)) ?? .homeVoice
+        policy.workMode = initialWorkMode
+        lastPersistedWorkMode = initialWorkMode
+        loadQualificationIfPresent()
+        policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
+        policy.accessibilityTrusted = injector.hasAccessibilityPermission(prompt: false)
+        setupMenuBar()
+
+        bleManager.delegate = self
+        hidMonitor.delegate = self
+        logMonitor.delegate = self
+
+        startNativeHIDMonitorIfQualified()
+        bleManager.start()
+        asrClient.warmup()
+        logEvent("startup tier=\(policy.qualificationTier.rawValue) workMode=\(policy.workMode.rawValue) homeVoice=\(policy.homeVoiceAvailable) ax=\(policy.accessibilityTrusted)")
+
+        focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncForegroundTarget()
+        }
+
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            self?.onTick()
+        }
+        syncForegroundTarget()
+        if !isBackgroundLaunch {
+            showStatusHUD(prefix: "VibeRemote 已启动")
+        }
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showStatusHUD(prefix: "VibeRemote 运行中")
+        return true
+    }
+
+    private func showStatusHUD(prefix: String) {
+        let axOK = injector.hasAccessibilityPermission(prompt: false)
+        hud.refresh(
+            policy: policy,
+            toast: "\(prefix) · 验收：\(policy.qualificationTier.rawValue) · 辅助功能：\(axOK ? "已授权" : "未授权") · 顶部菜单栏 🎙"
+        )
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        tickTimer?.invalidate()
+        if let obs = focusObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        ipcServer.stop()
+        logMonitor.stop()
+        hidMonitor.stop()
+        bleManager.stop()
+        asrClient.stop()
+    }
+
+    private func loadQualificationIfPresent() {
+        let url = URL(fileURLWithPath: lastQualificationPath)
+        guard let data = try? Data(contentsOf: url),
+              let report = try? JSONDecoder().decode(QualificationReport.self, from: data) else {
+            policy.qualificationTier = .notQualified
+            enrolledPeripheralUUID = nil
+            hidMonitor.enrolledLocationID = nil
+            bleManager.configure(targetPeripheralUUID: nil)
+            return
+        }
+        let validation = QualificationReport.validate(report)
+        policy.qualificationTier = validation.tier
+        if validation.passedFullQualification {
+            enrolledPeripheralUUID = report.fingerprint.peripheralUUID
+            hidMonitor.enrolledLocationID = (validation.tier == .native) ? report.fingerprint.hidLocationID : nil
+            bleManager.configure(targetPeripheralUUID: report.fingerprint.peripheralUUID)
+        } else {
+            enrolledPeripheralUUID = (validation.tier == .voiceOnly) ? report.fingerprint.peripheralUUID : nil
+            hidMonitor.enrolledLocationID = nil
+            bleManager.configure(targetPeripheralUUID: enrolledPeripheralUUID)
+        }
+    }
+
+    private func startNativeHIDMonitorIfQualified() {
+        guard policy.qualificationTier == .native else { return }
+        if !hidMonitor.start() || !hidMonitor.isSeizeRequested {
+            hidMonitor.stop()
+            policy.qualificationTier = .voiceOnly
+            hud.refresh(policy: policy, toast: "未能独占接管 HID，已降级为仅语音模式")
+        }
+    }
+
+    private func setupMenuBar() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "🎙"
+        statusItem = item
+        rebuildMenu()
+    }
+
+    private func rebuildMenu() {
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "状态：\(statusText)", action: nil, keyEquivalent: ""))
+        if let batteryLevel {
+            menu.addItem(NSMenuItem(title: "遥控器电量：\(batteryLevel)%", action: nil, keyEquivalent: ""))
+        }
+        menu.addItem(NSMenuItem(title: "验收等级：\(policy.qualificationTier.rawValue)", action: nil, keyEquivalent: ""))
+        let hidDesc = hidMonitor.isSeized ? "已独占接管" : (hidMonitor.isSeizeRequested ? "等待遥控器连接" : "未启用")
+        menu.addItem(NSMenuItem(title: "HID 接管：\(hidDesc)", action: nil, keyEquivalent: ""))
+        policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
+        menu.addItem(NSMenuItem(title: "家庭语音助理：\(policy.homeVoiceAvailable ? "已连接 ✓" : "未运行")", action: nil, keyEquivalent: ""))
+        let axOK = injector.hasAccessibilityPermission(prompt: false)
+        let permTitle = axOK ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
+        let permItem = NSMenuItem(title: permTitle, action: #selector(checkAccessibility), keyEquivalent: "")
+        permItem.target = self
+        menu.addItem(permItem)
+        menu.addItem(.separator())
+
+        let armTitle = policy.armed ? "🔒 锁定遥控器" : "🔓 解锁遥控器"
+        let armItem = NSMenuItem(title: armTitle, action: #selector(toggleArmed), keyEquivalent: "")
+        armItem.target = self
+        menu.addItem(armItem)
+
+        let workTitle: String
+        switch policy.workMode {
+        case .auto: workTitle = "联动模式：💻+🏠 智能联动（点击切仅编程）"
+        case .homeVoice: workTitle = "联动模式：🏠 随时控机（家庭语音 · 点击切智能联动）"
+        case .codingOnly: workTitle = "联动模式：💻 仅编程（点击切随时控机）"
+        }
+        let workItem = NSMenuItem(title: workTitle, action: #selector(cycleWorkMode), keyEquivalent: "")
+        workItem.target = self
+        menu.addItem(workItem)
+
+        let modeTitle = policy.micMode == .holdToTalk ? "语音模式：按住说话（切为点按免提）" : "语音模式：点按免提（切为按住说话）"
+        let modeItem = NSMenuItem(title: modeTitle, action: #selector(toggleMicMode), keyEquivalent: "")
+        modeItem.target = self
+        menu.addItem(modeItem)
+
+        let preToolTitle = policy.preToolUseApprovalEnabled ? "✓ 拦截 Antigravity / Cursor 工具前审批（PreToolUse）" : "拦截 Antigravity / Cursor 工具前审批（PreToolUse）"
+        let preToolItem = NSMenuItem(title: preToolTitle, action: #selector(togglePreToolUseApproval), keyEquivalent: "")
+        preToolItem.target = self
+        menu.addItem(preToolItem)
+
+        let logOptInTitle = policy.logRecoveryLayerBOptIn ? "✓ 已允许日志恢复批次控制交互按键" : "允许日志恢复批次控制交互按键"
+        let logItem = NSMenuItem(title: logOptInTitle, action: #selector(toggleLogRecoveryOptIn), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
+
+        menu.addItem(.separator())
+        let showHudItem = NSMenuItem(title: "显示状态浮层", action: #selector(showStatusFromMenu), keyEquivalent: "")
+        showHudItem.target = self
+        menu.addItem(showHudItem)
+
+        let reloadQual = NSMenuItem(title: "重新读取验收报告", action: #selector(reloadQualification), keyEquivalent: "")
+        reloadQual.target = self
+        menu.addItem(reloadQual)
+
+        let resetVoiceItem = NSMenuItem(title: "重置 ATVV 语音通道", action: #selector(resetVoiceChannel), keyEquivalent: "")
+        resetVoiceItem.target = self
+        menu.addItem(resetVoiceItem)
+
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "退出 VibeRemote", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem?.menu = menu
+        if !policy.armed {
+            statusItem?.button?.title = "🔒"
+        } else if policy.isRecording {
+            statusItem?.button?.title = "🔴"
+        } else if policy.workMode == .homeVoice {
+            statusItem?.button?.title = "🏠"
+        } else {
+            statusItem?.button?.title = "🎙"
+        }
+    }
+
+    private func logEvent(_ message: String) {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        fputs("[\(ts)] [App] \(message)\n", stderr)
+        fflush(stderr)
+    }
+
+    private func persistWorkModeIfNeeded() {
+        guard policy.workMode != lastPersistedWorkMode else { return }
+        lastPersistedWorkMode = policy.workMode
+        UserDefaults.standard.set(policy.workMode.rawValue, forKey: Self.workModePrefKey)
+    }
+
+    @objc private func toggleArmed() {
+        let res = policy.setArmed(!policy.armed)
+        applyEffects(res.effects)
+        if policy.armed {
+            hud.refresh(policy: policy, toast: "🔓 遥控器已解锁")
+        }
+        rebuildMenu()
+    }
+
+    @objc private func toggleMicMode() {
+        policy.micMode = (policy.micMode == .holdToTalk) ? .tapToToggle : .holdToTalk
+        rebuildMenu()
+    }
+
+    @objc private func cycleWorkMode() {
+        let nextMode: RemoteWorkMode
+        switch policy.workMode {
+        case .auto: nextMode = .homeVoice
+        case .homeVoice: nextMode = .codingOnly
+        case .codingOnly: nextMode = .auto
+        }
+        applyEffects(policy.setWorkMode(nextMode).effects)
+    }
+
+    @objc private func toggleLogRecoveryOptIn() {
+        policy.logRecoveryLayerBOptIn.toggle()
+        rebuildMenu()
+    }
+
+    @objc private func togglePreToolUseApproval() {
+        let nextEnabled = !policy.preToolUseApprovalEnabled
+        UserDefaults.standard.set(nextEnabled, forKey: Self.preToolUsePrefKey)
+        let (withdrawnIDs, res) = policy.setPreToolUseApprovalEnabled(nextEnabled)
+        for reqID in withdrawnIDs {
+            approvalHookModes.removeValue(forKey: reqID)
+            ipcServer.resolveRaw(requestID: reqID, decision: "passthrough")
+        }
+        applyEffects(res.effects)
+        rebuildMenu()
+    }
+
+    @objc private func showStatusFromMenu() {
+        showStatusHUD(prefix: "VibeRemote 运行中")
+    }
+
+    @objc private func checkAccessibility() {
+        _ = injector.hasAccessibilityPermission(prompt: true)
+        rebuildMenu()
+    }
+
+    @objc private func reloadQualification() {
+        hidMonitor.stop()
+        logMonitor.stop()
+        bleManager.stop()
+        let resetRes = policy.invalidateInputStateOnEnrollmentChange()
+        applyEffects(resetRes.effects)
+        batteryLevel = nil
+        statusText = "正在重新读取验收报告…"
+        loadQualificationIfPresent()
+        startNativeHIDMonitorIfQualified()
+        bleManager.start()
+        rebuildMenu()
+    }
+
+    @objc private func resetVoiceChannel() {
+        bleManager.resetVoiceChannel()
+        hud.refresh(policy: policy, toast: "已重置 ATVV 语音通道")
+        rebuildMenu()
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    private func syncForegroundTarget() {
+        policy.accessibilityTrusted = injector.hasAccessibilityPermission(prompt: false)
+        let sec = injector.isSecureInputActive()
+        if sec != policy.secureInputActive {
+            let secRes = policy.setSecureInput(sec)
+            applyEffects(secRes.effects)
+        }
+        let (target, running) = injector.captureCurrentTarget()
+        let prevGen = policy.focusGeneration
+        let res = policy.updateTarget(target, runningBundleIDs: running)
+        if policy.focusGeneration != prevGen {
+            gestureFSM.invalidateActiveGestures()
+        }
+        if !res.effects.isEmpty {
+            applyEffects(res.effects)
+        }
+    }
+
+    private func syncGestureRepeatEnabled() {
+        gestureFSM.repeatEnabled = (policy.overlay == .none && !policy.tuiArrowMode && policy.workMode != .homeVoice)
+    }
+
+    private func onTick() {
+        syncForegroundTarget()
+        // Always expire stale modes BEFORE routing gesture ticks
+        let policyRes = policy.tick()
+        applyEffects(policyRes.effects)
+        syncGestureRepeatEnabled()
+        let gestureEvents = gestureFSM.tick()
+        for ev in gestureEvents {
+            let res = policy.handleGesture(ev)
+            applyEffects(res.effects)
+        }
+    }
+
+    private func applyEffects(_ effects: [PolicyEffect]) {
+        var latestToast: String?
+        var shouldUpdateHUD = false
+        for eff in effects {
+            switch eff {
+            case .invalidateActiveGestures:
+                gestureFSM.invalidateActiveGestures()
+            case .startVoiceCapture:
+                asrClient.warmup()
+            case .stopVoiceCapture(let cancel):
+                bleManager.closeVoiceFromHost(cancel: cancel)
+            case .showToast(let msg):
+                latestToast = msg
+                shouldUpdateHUD = true
+            case .updateHUD:
+                shouldUpdateHUD = true
+            case .resolveApproval(let requestID, let decision):
+                let hookMode = approvalHookModes.removeValue(forKey: requestID)
+                if decision == .allow && hookMode == "pre_tool_use" && !policy.preToolUseApprovalEnabled {
+                    ipcServer.resolveRaw(requestID: requestID, decision: "passthrough")
+                } else {
+                    ipcServer.resolve(requestID: requestID, decision: decision)
+                }
+            case .passthroughApproval(let requestID):
+                approvalHookModes.removeValue(forKey: requestID)
+                ipcServer.resolveRaw(requestID: requestID, decision: "passthrough")
+            case .insertDraft(let token, let text, let target):
+                guard let profile = policy.catalog[target.bundleID] else {
+                    let confirm = policy.confirmDraftInserted(token: token, verifiedAXInsertion: false, pastedUnconfirmed: false)
+                    applyEffects(confirm.effects)
+                    continue
+                }
+                let outcome = injector.insertDraft(text, expectedTarget: target, profile: profile)
+                let confirm = policy.confirmDraftInserted(
+                    token: token,
+                    verifiedAXInsertion: outcome == .confirmedAX,
+                    pastedUnconfirmed: outcome == .pastedUnconfirmed
+                )
+                applyEffects(confirm.effects)
+            case .sendReturn, .sendEscape, .sendCtrlC, .scroll, .arrowKey, .switchApp:
+                _ = injector.execute(eff, catalog: policy.catalog)
+            case .cancelPendingHomeVoice:
+                homeVoice.cancelPendingAsks()
+            case .homeVoicePrewarm:
+                if !homeVoice.handoffAndPrewarm() {
+                    bleManager.closeVoiceFromHost(cancel: true)
+                    if let s = policy.activeVoiceSession {
+                        policy.cancelActiveVoiceAuthorization(sessionID: s.sessionID)
+                    }
+                    latestToast = "⚠️ 家庭语音助理未响应，已取消本次录音"
+                    shouldUpdateHUD = true
+                }
+            case .homeVoiceAsk(let text, let audible):
+                homeVoice.ask(text: text, audible: audible) { [weak self] ok, speech in
+                    guard let self else { return }
+                    self.lastVoiceEvent = "home_voice:\(ok ? "ok" : "fail")"
+                    self.logEvent("homeVoiceAsk ok=\(ok) speech=\(String(speech.prefix(60)))")
+                    if case .approval = self.policy.overlay { return }
+                    guard self.policy.workMode != .codingOnly else { return }
+                    let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        let shown = String(trimmed.prefix(120))
+                        self.hud.refresh(policy: self.policy, toast: (ok ? "🏠 " : "⚠️ ") + shown)
+                    } else if !ok {
+                        self.hud.refresh(policy: self.policy, toast: "⚠️ 家庭语音助理执行失败")
+                    }
+                    self.rebuildMenu()
+                }
+            case .homeVoiceStandDown:
+                homeVoice.standDown { [weak self] ok in
+                    guard let self else { return }
+                    if case .approval = self.policy.overlay { return }
+                    guard self.policy.workMode != .codingOnly else { return }
+                    if ok {
+                        self.hud.refresh(policy: self.policy, toast: "🤫 已抑制远场唤醒")
+                        self.rebuildMenu()
+                    } else if self.policy.homeVoiceAvailable {
+                        self.hud.refresh(policy: self.policy, toast: "⚠️ 家庭语音助理未响应")
+                        self.rebuildMenu()
+                    }
+                }
+            case .homeVoiceToggleFarFieldPause:
+                homeVoice.toggleFarFieldPause { [weak self] ok, paused in
+                    guard let self else { return }
+                    if case .approval = self.policy.overlay { return }
+                    guard self.policy.workMode != .codingOnly else { return }
+                    let msg = ok ? (paused ? "🤫 已暂停桌面远场监听" : "🎤 已恢复桌面远场监听") : "⚠️ 家庭语音助理未运行"
+                    self.hud.refresh(policy: self.policy, toast: msg)
+                    self.rebuildMenu()
+                }
+            case .homeVoiceSmartMuteOrPause:
+                homeVoice.smartMuteOrPause { [weak self] label in
+                    guard let self else { return }
+                    if case .approval = self.policy.overlay { return }
+                    guard self.policy.workMode != .codingOnly else { return }
+                    self.hud.refresh(policy: self.policy, toast: label)
+                    self.rebuildMenu()
+                }
+            }
+        }
+        persistWorkModeIfNeeded()
+        syncGestureRepeatEnabled()
+        if shouldUpdateHUD || latestToast != nil {
+            hud.refresh(policy: policy, toast: latestToast)
+            rebuildMenu()
+        }
+    }
+
+    // MARK: - BluetoothATVVDelegate
+
+    public func bluetoothShouldAuthorizeVoiceStart() -> VoiceSessionAuthorization? {
+        syncForegroundTarget()
+        policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
+        switch policy.authorizeIncomingVoiceStreamResult() {
+        case .failure(let reason):
+            let message: String
+            switch reason {
+            case .locked:
+                message = "🔒 遥控器已锁定，请在菜单栏解锁"
+            case .secureInput:
+                message = "🔒 安全输入框已激活，无法语音"
+            case .overlayActive:
+                message = "当前有确认浮层，请先用 OK/Back 处理"
+            case .alreadyRecording:
+                message = "正在录音中，请稍候"
+            case .homeVoiceUnavailable:
+                message = "⚠️ 家庭语音助理未运行，请先启动 家庭语音助理.app"
+            case .accessibilityRequired:
+                message = "⚠️ 智能/编程模式需辅助功能权限；按 Input 切🏠随时控机，或在菜单栏授权"
+            case .codingFocusUnresolved:
+                message = "请先聚焦允许的编码输入框"
+            }
+            lastVoiceEvent = "rejected:\(reason.rawValue)"
+            logEvent("voice start rejected reason=\(reason.rawValue) workMode=\(policy.workMode.rawValue) ax=\(policy.accessibilityTrusted) target=\(policy.currentTarget?.bundleID ?? "none")")
+            hud.refresh(policy: policy, toast: message)
+            rebuildMenu()
+            return nil
+
+        case .success(let session):
+            if session.destination == .homeVoice && !homeVoice.handoffAndPrewarm() {
+                policy.cancelActiveVoiceAuthorization(sessionID: session.sessionID)
+                lastVoiceEvent = "rejected:home_voice_stand_down_failed"
+                logEvent("voice start rejected reason=home_voice_stand_down_failed")
+                hud.refresh(policy: policy, toast: "⚠️ 家庭语音助理未响应，已取消本次录音")
+                rebuildMenu()
+                return nil
+            }
+            lastVoiceEvent = "authorized:\(session.destination.rawValue)"
+            logEvent("voice start authorized destination=\(session.destination.rawValue) target=\(session.target.bundleID)")
+            return session
+        }
+    }
+
+    public func bluetoothDidUpdateState(statusText: String, fingerprint: DeviceFingerprint, battery: Int?) {
+        self.statusText = statusText
+        if let battery { self.batteryLevel = battery }
+        if let peripheralUUID = fingerprint.peripheralUUID,
+           let expectedUUID = enrolledPeripheralUUID,
+           peripheralUUID == expectedUUID,
+           policy.qualificationTier == .logCompatibility,
+           !logMonitor.isRunning {
+            _ = logMonitor.start(enrolledPeripheralUUID: peripheralUUID)
+        }
+        rebuildMenu()
+    }
+
+    public func bluetoothDidReceiveCapabilities(_ caps: ATVVCapabilities, fingerprint: DeviceFingerprint) {
+        statusText = "ATVV v\(caps.versionString) 就绪"
+        asrClient.warmup()
+        logEvent("ATVV capabilities ready version=\(caps.versionString)")
+        rebuildMenu()
+    }
+
+    public func bluetoothDidStartVoiceStream(session: VoiceSessionAuthorization) {
+        asrClient.warmup()
+        lastVoiceEvent = "recording:\(session.destination.rawValue)"
+        logEvent("voice stream started sessionID=\(session.sessionID) destination=\(session.destination.rawValue)")
+        let startToast = (session.destination == .homeVoice)
+            ? "🔴 请按住语音键说话，松开执行"
+            : "🔴 请按住语音键听写，松开完成"
+        hud.refresh(policy: policy, toast: startToast)
+        rebuildMenu()
+    }
+
+    public func bluetoothDidUpdateVoiceLevel(rms: Double, durationSeconds: Double) {
+        hud.model.audioRMS = rms
+        hud.model.recordingDuration = durationSeconds
+    }
+
+    public func bluetoothDidFinishVoiceStream(
+        session: VoiceSessionAuthorization,
+        pcm16Samples: [Int16],
+        sampleRate: Int,
+        stopReason: String,
+        stats: VoiceProbeStats
+    ) {
+        guard policy.activeVoiceSession?.sessionID == session.sessionID else { return }
+        policy.beginVoiceTranscription(sessionID: session.sessionID)
+        let duration = Double(pcm16Samples.count) / Double(max(1, sampleRate))
+        logEvent("voice stream finished samples=\(pcm16Samples.count) duration=\(String(format: "%.2f", duration))s reason=\(stopReason) dropped=\(stats.droppedFrames)")
+        guard pcm16Samples.count >= 4800 else {
+            _ = policy.handleCompletedTranscription(
+                sessionID: session.sessionID,
+                rawText: "",
+                targetAtStart: session.target,
+                focusGenerationAtStart: session.focusGeneration
+            )
+            lastVoiceEvent = "too_short:\(pcm16Samples.count)"
+            hud.refresh(policy: policy, toast: "语音太短（请按住语音键说话，松开再执行）")
+            rebuildMenu()
+            return
+        }
+        hud.refresh(policy: policy, toast: "正在本地转写…")
+        rebuildMenu()
+        asrClient.transcribe(pcm16Samples: pcm16Samples, sampleRate: sampleRate) { [weak self] resp in
+            guard let self else { return }
+            self.syncForegroundTarget()
+            if resp.ok, let text = resp.text {
+                self.lastVoiceEvent = "asr_ok:\(text.count)chars"
+                self.logEvent("asr ok len=\(text.count) latencyMs=\(resp.latencyMs ?? 0)")
+                let res = self.policy.handleCompletedTranscription(
+                    sessionID: session.sessionID,
+                    rawText: text,
+                    targetAtStart: session.target,
+                    focusGenerationAtStart: session.focusGeneration
+                )
+                self.applyEffects(res.effects)
+            } else {
+                _ = self.policy.handleCompletedTranscription(
+                    sessionID: session.sessionID,
+                    rawText: "",
+                    targetAtStart: session.target,
+                    focusGenerationAtStart: session.focusGeneration
+                )
+                let err = resp.error ?? "unknown"
+                self.lastVoiceEvent = "asr_failed:\(err)"
+                self.logEvent("asr failed error=\(err) msg=\(resp.message ?? "")")
+                let toast: String
+                switch err {
+                case "model-not-found":
+                    toast = "Voice unavailable — ASR model not found"
+                case "timeout":
+                    toast = "本地语音识别超时，请重试"
+                case "worker-unavailable":
+                    toast = "本地语音引擎未就绪"
+                default:
+                    toast = "未识别到清晰语音，请靠近遥控器再试"
+                }
+                self.hud.refresh(policy: self.policy, toast: toast)
+                self.rebuildMenu()
+            }
+        }
+    }
+
+    public func bluetoothDidFailVoiceStream(session: VoiceSessionAuthorization?, reason: String) {
+        lastVoiceEvent = "failed:\(reason)"
+        logEvent("voice stream failed reason=\(reason)")
+        if let session {
+            let ownsSession = (policy.activeVoiceSession?.sessionID == session.sessionID) ||
+                (policy.pendingTranscriptionSessions[session.sessionID] != nil)
+            _ = policy.handleCompletedTranscription(
+                sessionID: session.sessionID,
+                rawText: "",
+                targetAtStart: session.target,
+                focusGenerationAtStart: session.focusGeneration
+            )
+            guard ownsSession else { return }
+        }
+        gestureFSM.invalidateActiveGestures()
+        hud.refresh(policy: policy, toast: "语音会话中断：\(reason)")
+        rebuildMenu()
+    }
+
+    // MARK: - HID & Log Monitor Delegates
+
+    public func hidDidMatchDevice(name: String, hidVersion: Int?, locationID: Int?, descriptor: Data?) {
+        activeSource = .iohid
+        logEvent("HID matched device=\(name) locationID=\(locationID.map(String.init) ?? "nil") seized=\(hidMonitor.isSeized)")
+        rebuildMenu()
+    }
+
+    public func hidDidFailExclusiveSeize(status: IOReturn) {
+        logEvent("HID exclusive seize failed status=\(status)")
+        hidMonitor.stop()
+        if policy.qualificationTier == .native {
+            policy.qualificationTier = .voiceOnly
+            let (withdrawnIDs, withdrawRes) = policy.withdrawAllPendingApprovals()
+            for reqID in withdrawnIDs {
+                approvalHookModes.removeValue(forKey: reqID)
+                ipcServer.resolveRaw(requestID: reqID, decision: "passthrough")
+            }
+            applyEffects(withdrawRes.effects)
+            applyEffects(policy.invalidateInputStateOnEnrollmentChange().effects)
+            hud.refresh(policy: policy, toast: "HID 独占接管失败（\(status)），已降级为仅语音模式")
+            rebuildMenu()
+        }
+    }
+
+    public func hidDidReceiveButtons(_ buttons: Set<RemoteButton>, reportID: UInt32, byteCount: Int, eventTimestamp: TimeInterval) {
+        activeSource = .iohid
+        policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
+        syncForegroundTarget()
+        let tickRes = policy.tick()
+        applyEffects(tickRes.effects)
+        syncGestureRepeatEnabled()
+        let events = gestureFSM.applySnapshot(buttons, source: .iohid, eventTimestamp: eventTimestamp)
+        for ev in events {
+            applyEffects(policy.handleGesture(ev).effects)
+        }
+    }
+
+    public func logMonitorDidDecodeButtons(_ buttons: Set<RemoteButton>, peripheralUUID: String) {
+        guard policy.qualificationTier == .logCompatibility else { return }
+        syncForegroundTarget()
+        let tickRes = policy.tick()
+        applyEffects(tickRes.effects)
+        syncGestureRepeatEnabled()
+        let events = gestureFSM.applySnapshot(buttons, source: .btleServerLog, eventTimestamp: ProcessInfo.processInfo.systemUptime)
+        for ev in events {
+            applyEffects(policy.handleGesture(ev).effects)
+        }
+    }
+
+    public func logMonitorDidPauseRedacted() {
+        gestureFSM.invalidateActiveGestures()
+        hud.refresh(policy: policy, toast: "蓝牙日志仍含 <private>，已安全暂停日志按键恢复")
+    }
+
+    public func logMonitorDidStopUnexpectedly() {
+        gestureFSM.invalidateActiveGestures()
+        hud.refresh(policy: policy, toast: "蓝牙日志监听意外中断，已退回语音模式")
+    }
+
+    // MARK: - ApprovalIPCServerDelegate
+
+    public func ipcStatusSnapshot() -> [String: Any] {
+        policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
+        let axTrusted = injector.hasAccessibilityPermission(prompt: false)
+        policy.accessibilityTrusted = axTrusted
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var snap: [String: Any] = [
+            "v": 1,
+            "ok": true,
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "tier": policy.qualificationTier.rawValue,
+            "armed": policy.armed,
+            "remote_mode": policy.workMode.rawValue,
+            "home_voice_available": policy.homeVoiceAvailable,
+            "hid_seized": hidMonitor.isSeized,
+            "hid_seize_requested": hidMonitor.isSeizeRequested,
+            "ble_status": statusText,
+            "battery": batteryLevel ?? NSNull(),
+            "accessibility_trusted": axTrusted,
+            "pre_tool_use_enabled": policy.preToolUseApprovalEnabled,
+            "catalog_count": policy.catalog.count,
+            "last_voice_event": lastVoiceEvent,
+            "log_path": "\(home)/Library/Logs/VibeRemote/vibe-remote.log"
+        ]
+        for (k, v) in bleManager.diagnosticSnapshot() {
+            snap[k] = v
+        }
+        return snap
+    }
+
+    public func ipcDidReceiveReopenPing() {
+        showStatusHUD(prefix: "VibeRemote 运行中")
+    }
+
+    public func ipcShouldAcceptApprovalRequest(_ request: ApprovalRequest, hookMode: String, source: String) -> Bool {
+        guard policy.armed, policy.qualificationTier == .native, !policy.secureInputActive else {
+            return false
+        }
+        if hookMode == "pre_tool_use" {
+            return policy.preToolUseApprovalEnabled && hidMonitor.isSeized
+        }
+        return true
+    }
+
+    public func ipcDidReceiveApprovalRequest(_ request: ApprovalRequest) {
+        approvalHookModes[request.requestID] = request.hookMode
+        let res = policy.presentApprovalRequest(request)
+        applyEffects(res.effects)
+    }
+
+    public func ipcDidExpireOrDisconnect(requestID: String) {
+        approvalHookModes.removeValue(forKey: requestID)
+        let res = policy.expireOrWithdrawApproval(requestID: requestID)
+        applyEffects(res.effects)
+    }
+}
+
+// MARK: - Headless Smoke Test & Entry Point
+
+@main
+enum VibeRemoteMain {
+    static func main() {
+        let args = CommandLine.arguments
+        if args.contains("--smoke-test") {
+            let exitCode = runSmokeTest()
+            exit(exitCode)
+        }
+        let app = NSApplication.shared
+        let delegate = VibeRemoteAppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+
+    private static func runSmokeTest() -> Int32 {
+        let shortID = String(UUID().uuidString.prefix(8))
+        let tmpDir = URL(fileURLWithPath: "/tmp/vr-smoke-\(shortID)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sockPath = tmpDir.appendingPathComponent("ipc.sock").path
+        let ipc = ApprovalIPCServer(socketPath: sockPath)
+        let ipcStarted = ipc.start()
+
+        let asr = ASRWorkerClient(callbackQueue: DispatchQueue.global(qos: .userInitiated))
+        let sema = DispatchSemaphore(value: 0)
+        var pingOK = false
+        var pingError: String?
+        asr.ping { resp in
+            pingOK = resp.ok
+            pingError = resp.error
+            sema.signal()
+        }
+        _ = sema.wait(timeout: .now() + 10.0)
+        asr.stop()
+        ipc.stop()
+
+        let policy = ActionPolicyEngine()
+        let summary: [String: Any] = [
+            "smoke_test": true,
+            "ipc_started": ipcStarted,
+            "asr_ping_ok": pingOK,
+            "asr_error": pingError ?? NSNull(),
+            "catalog_count": policy.catalog.count
+        ]
+        if let jsonData = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted]),
+           let jsonStr = String(data: jsonData, encoding: .utf8) {
+            print(jsonStr)
+        }
+        return (ipcStarted && pingOK) ? 0 : 1
+    }
+}

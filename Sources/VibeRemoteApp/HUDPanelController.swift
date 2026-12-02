@@ -1,0 +1,307 @@
+import AppKit
+import SwiftUI
+import VibeRemoteCore
+
+public final class HUDStateModel: ObservableObject {
+    @Published public var isRecording: Bool = false
+    @Published public var isHomeVoiceRecording: Bool = false
+    @Published public var audioRMS: Double = 0
+    @Published public var recordingDuration: Double = 0
+    @Published public var armed: Bool = true
+    @Published public var tuiArrowMode: Bool = false
+    @Published public var workMode: RemoteWorkMode = .auto
+    @Published public var toastMessage: String?
+    @Published public var overlay: OverlayMode = .none
+    @Published public var pendingApprovalCount: Int = 0
+    @Published public var targetName: String = "未聚焦编码窗口"
+}
+
+struct HUDOverlayView: View {
+    @ObservedObject var model: HUDStateModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            headerBar
+
+            if let toast = model.toastMessage, !toast.isEmpty {
+                Text(toast)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+            }
+
+            overlayContent
+        }
+        .padding(14)
+        .frame(width: 340)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        )
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(model.isRecording ? Color.red : (model.armed ? Color.green : Color.orange))
+                .frame(width: 9, height: 9)
+
+            if model.isRecording {
+                Text(
+                    model.isHomeVoiceRecording
+                        ? String(format: "正在听指令 %.1fs", model.recordingDuration)
+                        : String(format: "正在听写 %.1fs", model.recordingDuration)
+                )
+                .font(.system(size: 12, weight: .semibold))
+            } else if !model.armed {
+                Text("🔒 已锁定")
+                    .font(.system(size: 12, weight: .semibold))
+            } else if model.tuiArrowMode {
+                Text("↑↓ TUI · OK ↵")
+                    .font(.system(size: 12, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.22), in: Capsule())
+            } else if model.workMode == .homeVoice {
+                Text("🏠 家庭语音")
+                    .font(.system(size: 12, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.22), in: Capsule())
+            } else {
+                Text("VibeRemote")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+
+            Spacer()
+
+            Text(model.targetName)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var overlayContent: some View {
+        switch model.overlay {
+        case .none:
+            EmptyView()
+
+        case .approval(let req):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("\(sourceDisplayName(req.source)) · \(req.toolName)")
+                        .font(.system(size: 12, weight: .bold))
+                    Spacer()
+                    if model.pendingApprovalCount > 0 {
+                        Text("+\(model.pendingApprovalCount) 排队")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                    }
+                    Text(riskBadge(req.risk))
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(riskColor(req.risk).opacity(0.22), in: Capsule())
+                }
+                Text("📁 \(req.workspace?.isEmpty == false ? req.workspace! : "未知工作区")")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(req.summary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(approvalHint(req.risk))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+
+        case .appSwitcher(let selectedIndex, let apps):
+            VStack(alignment: .leading, spacing: 4) {
+                Text("切换编码窗口（↑↓ 选择 · OK 切换）")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(apps.enumerated()), id: \.offset) { idx, app in
+                    Text(app.displayName)
+                        .font(.system(size: 12, weight: idx == selectedIndex ? .bold : .regular))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(idx == selectedIndex ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+
+        case .cannedPrompts(let selectedIndex, let prompts):
+            VStack(alignment: .leading, spacing: 4) {
+                Text("预设草稿（↑↓ 选择 · OK 插入不自动发送）")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(prompts.enumerated()), id: \.offset) { idx, item in
+                    Text("\(item.title)：\(item.text)")
+                        .font(.system(size: 12, weight: idx == selectedIndex ? .bold : .regular))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(idx == selectedIndex ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+
+        case .homeQuickActions(let selectedIndex, let actions):
+            VStack(alignment: .leading, spacing: 4) {
+                Text("🏠 家庭快捷指令（↑↓ 选择 · OK 执行）")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(actions.enumerated()), id: \.offset) { idx, item in
+                    Text(item.title)
+                        .font(.system(size: 12, weight: idx == selectedIndex ? .bold : .regular))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(idx == selectedIndex ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+
+        case .cheatsheet:
+            VStack(alignment: .leading, spacing: 3) {
+                Text("G9N9N 按键速查（按任意确认/返回关闭）")
+                    .font(.system(size: 11, weight: .bold))
+                Text("Mic：编码/家居自动分流（说“助手…”直达家居）")
+                    .font(.system(size: 11))
+                Text("OK：发草稿/确认 · Back：取消/Esc（长按 Ctrl+C）")
+                    .font(.system(size: 11))
+                Text("Input：切家庭模式（长按快捷指令）· 音量/Mute/Power：控家居")
+                    .font(.system(size: 11))
+                Text("Home：切应用 · YouTube：预设草稿 · Netflix：TUI 模式")
+                    .font(.system(size: 11))
+            }
+        }
+    }
+
+    private func riskBadge(_ risk: ApprovalRiskLevel) -> String {
+        switch risk {
+        case .low: return "LOW"
+        case .elevated: return "ELEVATED"
+        case .destructive: return "HIGH RISK"
+        case .unknown: return "UNKNOWN"
+        }
+    }
+
+    private func riskColor(_ risk: ApprovalRiskLevel) -> Color {
+        switch risk {
+        case .low: return .green
+        case .elevated: return .orange
+        case .destructive, .unknown: return .red
+        }
+    }
+
+    private func sourceDisplayName(_ source: String) -> String {
+        switch source {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "agy": return "Antigravity"
+        case "cursor": return "Cursor"
+        default: return source
+        }
+    }
+
+    private func approvalHint(_ risk: ApprovalRiskLevel) -> String {
+        switch risk {
+        case .low: return "原生 OK 单按批准 · Back 拒绝"
+        case .elevated: return "原生 OK 长按 ≥0.8s 后松开批准 · Back 拒绝"
+        case .destructive, .unknown: return "禁止遥控批准，请回键盘确认 · Back 可拒绝"
+        }
+    }
+}
+
+public final class HUDPanelController {
+    private let panel: NSPanel
+    public let model = HUDStateModel()
+    private var hideWorkItem: DispatchWorkItem?
+    private var toastClearWorkItem: DispatchWorkItem?
+
+    public init() {
+        panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: 120),
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.contentView = NSHostingView(rootView: HUDOverlayView(model: model))
+    }
+
+    public func refresh(policy: ActionPolicyEngine, toast: String? = nil) {
+        model.isRecording = policy.isRecording
+        model.isHomeVoiceRecording = (policy.activeVoiceSession?.destination == .homeVoice)
+        model.armed = policy.armed
+        model.tuiArrowMode = policy.tuiArrowMode
+        model.workMode = policy.workMode
+        model.overlay = policy.overlay
+        model.pendingApprovalCount = policy.pendingApprovalQueue.count
+        if let toast {
+            model.toastMessage = toast
+            toastClearWorkItem?.cancel()
+            let clearItem = DispatchWorkItem { [weak self] in
+                self?.model.toastMessage = nil
+            }
+            toastClearWorkItem = clearItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: clearItem)
+        }
+        if policy.workMode == .homeVoice {
+            model.targetName = "家庭语音助理"
+        } else if let target = policy.currentTarget {
+            model.targetName = policy.catalog[target.bundleID]?.displayName ?? target.bundleID
+        } else if policy.workMode == .auto && policy.homeVoiceAvailable {
+            model.targetName = "自动 → 家庭语音"
+        } else if policy.workMode == .codingOnly {
+            model.targetName = "仅编程模式（未聚焦目标）"
+        } else {
+            model.targetName = "未聚焦编码窗口"
+        }
+
+        let shouldStayVisible = policy.isRecording || policy.overlay != .none || policy.tuiArrowMode || !policy.armed || (toast != nil)
+        if shouldStayVisible {
+            positionTopRight()
+            panel.orderFront(nil)
+            hideWorkItem?.cancel()
+            if !policy.isRecording && policy.overlay == .none && !policy.tuiArrowMode && policy.armed {
+                let item = DispatchWorkItem { [weak self] in
+                    self?.model.toastMessage = nil
+                    self?.panel.orderOut(nil)
+                }
+                hideWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+            }
+        } else {
+            panel.orderOut(nil)
+        }
+    }
+
+    private func positionTopRight() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let frame = screen.visibleFrame
+        let size = panel.contentView?.fittingSize ?? NSSize(width: 340, height: 110)
+        panel.setFrame(
+            NSRect(
+                x: frame.maxX - size.width - 20,
+                y: frame.maxY - size.height - 20,
+                width: size.width,
+                height: size.height
+            ),
+            display: true
+        )
+    }
+}

@@ -1,0 +1,70 @@
+# VibeRemote 技术方案与安全边界
+
+## 1. 目标与架构总览
+
+将 **Google Chromecast Voice Remote（型号 G9N9N，VID `0x18D1` / PID `0x9450`）** 改造为 Apple Silicon macOS（macOS 14+）上的 **Vibe Coding 语音与审批控制器**。
+
+- **纯原生 Swift 菜单栏控制面（`VibeRemoteApp`）+ 本地常驻 MLX ASR Worker（`worker/asr_worker.py`）**：
+  - 通过 CoreBluetooth 直连 G9N9N 的 ATVV（Android TV Voice）GATT 服务，解码 IMA-ADPCM 16kHz 单声道音频，直接经私有 `stdin/stdout` JSONL 管道送入本地离线 Qwen3-ASR 0.6B（默认路径 `~/.local/share/vibe-remote-asr/qwen-0.6b`，可用环境变量覆盖）。
+  - **零虚拟声卡驱动**：不安装 BlackHole，不修改系统默认麦克风与音频输出设置。
+  - **5 分钟空闲自动卸载**：Worker 在空闲 300s 后卸载模型并清理 MLX cache；若本地 ASR 模型目录缺失，立即返回 `model-not-found` 并完整保留遥控器导航、AI 审批与按键功能。
+
+```text
+G9N9N 语音键 ──(CoreBluetooth ATVV)──▶ IMA-ADPCM 解码 (16kHz PCM16) ──▶ asr_worker.py (MLX Qwen3-ASR 0.6B)
+                                                                                 │
+G9N9N 14 键  ──(IOHID 或 opt-in BTLEServer log)──▶ GestureStateMachine ──▶ ActionPolicy (Layer A + Layer B)
+                                                                                 │
+AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────────────────────────────────┘
+```
+
+## 2. G9N9N 硬件批次兼容与能力探针
+
+| 批次特征 | 按键 HID 格式 | macOS 原生 IOHID 表现 | 接入策略 |
+|---|---|---|---|
+| `HID 0x0110 / FW 26.2` | Report ID `1`（2 字节索引） | 完整到达 | `native`：原生 `IOHIDManager` |
+| `DIS A0 / FW 26.7` | Report ID `1`（单键 1 字节短包） | 单键被 `BTLEServer` 丢弃 | `logCompatibility`：按需安装最小 `.mobileconfig` 从 `com.apple.bluetooth` 日志 100ms 归因恢复 |
+| `HID 0x0110 / FW 26.0` | Report ID `1`（单键未进公开 IOHID） | 单键丢弃 | `logCompatibility`：同上 |
+| `HID 0x011B`（兼容批次） | Report ID `2`（2 字节 LE usage） | 全键丢弃；语音约 60s 断流 | `logCompatibility`（按键）+ 语音 60s 安全停麦保稿 |
+
+**安全原则**：
+1. 不按固件号硬编码路由，以 `vibe-remote-probe qualify` 实测能力为准。
+2. `.mobileconfig` 默认关闭，仅针对 `com.apple.bluetooth` 开启 `Enable-Private-Data` + `Level=Debug`（不持久化写盘）。
+3. 100ms 关联窗口内若出现多外设并发派发、`redacted`（`<private>`）或目标外设未登记，严格 Fail-Closed 丢弃事件。
+4. 日志恢复通道禁止直接授予 Layer A 结构化审批；仅在通过 14 键验收且显式开启 opt-in 后允许驱动 Layer B。
+
+## 3. 双层批准/发送与 15 键人体工学布局
+
+### Layer A — 多 AI 客户端结构化审批（Unix Socket `~/.cache/vibe-remote/ipc.sock`）
+- 目录 `0700`，Socket `0600`，校验对端 `UID == getuid()`。
+- `integrations/claude-hook.py` 接入 Claude Code / Codex CLI / ChatGPT / Antigravity / Cursor / Orca 的工具审批或执行前 Hook，按风险分级：
+  - `low`（只读工具）：原生 HID 单按 `OK` 批准一次；`Back` 拒绝。
+  - `elevated`（写文件 / 一般命令）：原生 HID 长按 `OK >= 0.8s` 后松开批准一次。
+  - `destructive` / `unknown`（高危删除、提权、强制推送、敏感路径等）：**拒绝遥控批准**，强制回到键盘确认（`PreToolUse` 通道瞬时放行给原生确认框）。
+- 永不返回永久通配放行；超时或断连直接交还原生弹窗。
+
+### Layer B — 交互式编码控制与语音直达
+支持终端与编辑器白名单（Ghostty、Cursor、Antigravity、Claude、ChatGPT / Codex、Orca 等）及可选本地家庭语音 Socket 桥接：
+
+| 按键 | 短按 / 默认 | 长按 / 说明 |
+|---|---|---|
+| **Mic** | 按住说话，松开转写并插入草稿（永不自动发送） | 可在菜单栏切为点按免提切换；60s 安全停麦保留草稿 |
+| **Up / Down** | 滚动视图（Ghostty 发 `Shift+PageUp`/`Shift+PageDown` 防误入备用屏历史；可连发） | HUD 打开或进入 TUI 模式时改为上下方向键（不连发） |
+| **Left / Right** | 仅 HUD 内部切换，或家庭语音模式下切歌 | 不向未打开浮层的前台编码窗口泄漏 |
+| **OK** | HUD 确认；或紧跟草稿插入后 / TUI 箭头模式下发单次 `Return` | Layer A `elevated` 需长按 `>=0.8s` 松开；空闲态不盲发回车 |
+| **Back** | 取消录音 / 关闭 HUD / 退出 TUI 模式；否则发单次 `Esc` | 长按 `>=0.8s` 在终端白名单应用下发 `Ctrl+C` |
+| **Home** | 打开运行中编码应用切换浮层 | — |
+| **YouTube** | 打开预设草稿菜单（`继续` / `跑测试并验证` 等，仅插入草稿） | — |
+| **Netflix** | 切换临时 `↑↓ TUI · OK ↵` 模式（OK/Back/15s 空闲/切窗自动退出） | 长按显示快捷键速查浮窗 |
+| **Input** | 切换 `🏠 随时控机（homeVoice）` 与 `💻+🏠 智能联动（auto）` | 长按 `>=0.8s` 打开家庭快捷指令菜单 |
+| **Vol+ / Vol-** | 通过可选家庭语音 Socket 调节音量 | 默认被 IOHID 独占拦截，不泄漏系统按键 |
+| **Mute** | 智能打断播报或暂停/继续播放 | 长按 `>=0.8s` 一键锁定/暂停遥控器（`🔒 已锁定`） |
+| **Power** | 切换远场唤醒静音状态 | — |
+
+## 4. 信任边界与安全保护
+- Secure Input（`IsSecureEventInputEnabled`）或 `AXSecureTextField` 激活时立即锁定并拦截文本注入。
+- 剪贴板粘贴路径先剥离控制字符和尾部换行，检查 `NSPasteboard.changeCount` 确认所有权后才还原剪贴板。
+- 焦点变化（含终端切 Tab / 分屏、窗口标题变化）立即取消在途草稿写入与 TUI 模式，物理长按跨模式切换时通过 `generation` 抑制二次触发。
+
+## 5. 两阶段验收标准
+- **Phase 1（配对前离线验证）**：`swift test` 单元测试（ADPCM 黄金向量、HID/BTLEServer 解析与 100ms 歧义丢弃、假时钟手势与跨模式防重入、双层策略）、本地 ASR 静音与缺模型降级测试、AI Hook 集成测试、`package-app.sh` 签名校验与 `--smoke-test` 无聚焦冒烟。
+- **Phase 2（遥控器物理配对后）**：`vibe-remote-probe qualify --no-output` 真机按键与语音验收 + `scripts/acceptance.sh` 真机闭环。
