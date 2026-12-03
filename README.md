@@ -12,7 +12,7 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 - **Two-Layer AI Coding Approval & Safe Control**:
   - **Layer A (Multi-Client AI Approval Hooks)**: `scripts/install-ai-hooks.py` installs `integrations/claude-hook.py` across **Claude Code**, **Codex CLI / ChatGPT Desktop**, **Antigravity (`agy`)**, **Cursor**, and sessions running inside **Orca** via an owner-only Unix domain socket (`~/.cache/vibe-remote/ipc.sock`). `low`-risk read actions approve with a single `OK` click; `elevated` edits/commands require holding `OK >= 0.8s`; `destructive` commands are blocked from remote approval and handed back to the keyboard.
   - **Layer B (Allowlisted Coding Apps + Safe Drafts)**: Supports Ghostty, Cursor, Antigravity, Claude, ChatGPT / Codex, Orca, and more. Voice transcripts paste safely as drafts (never auto-submitting `Enter`), `TUI Arrow Mode` (`Netflix`) lets you pick interactive terminal options, and long-press `Mute >= 0.8s` locks the remote immediately.
-- **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) so macOS Bluetooth & Accessibility permissions don't re-prompt across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
+- **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) to reduce repeated macOS Bluetooth & Accessibility prompts across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
 - **Smart Auto Mode (`auto` by default) & Optional Home Voice Bridge**: Launches in `auto` mode by default—dictating coding drafts when an allowlisted coding input is focused and Accessibility is granted, while seamlessly falling back to any compatible owner-only Unix socket (`VIBE_REMOTE_HOME_VOICE_SOCK`) with configurable wake-word prefixes (`VIBE_REMOTE_WAKE_PREFIXES`) in non-coding windows or whenever coding input is not ready. Remote voice commands also execute transparently even when far-field listening is paused (automatically restoring the prior pause state afterward).
 
 ---
@@ -26,8 +26,8 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - `elevated` 风险（修改文件 / 常规命令）：长按 `OK ≥ 0.8s` 松开批准；
   - `destructive` / `unknown`（`rm -rf`、`sudo`、强制推送、敏感路径等）：禁止遥控批准，强制回键盘确认。
 - **专注防误触与默认智能联动（`auto`）**：默认启动即处于 `💻+🏠 智能联动` 模式——编码输入框就绪时听写草稿（不自动回车），未授辅助功能或非编码窗口自动转入家庭语音通道，即使远场麦克风处于暂停状态也能通过遥控器透明执行并在完成后恢复原暂停状态。空态按 `OK` 不发盲目回车；密码/安全输入框（Secure Input）自动静默拦截；切窗或切 Tab 立即作废未完成手势与草稿。
-- **稳定签名 + 开机自启**：自动复用或生成本地 10 年代码签名证书 `VibeRemote Local Signing`，重建后无需反复重新授权蓝牙/辅助功能；支持 `LaunchAgent` 登录自启、崩溃拉起与单实例唤醒右上角浮层。
-- **兼容全批次 G9N9N 硬件**：通过能力探针 `vibe-remote-probe` 自动区分原生 `IOHID` 批次与需要按需 `.mobileconfig` 日志恢复的短包批次。
+- **稳定签名 + 开机自启**：自动复用或生成本地 10 年代码签名证书 `VibeRemote Local Signing`，以减少重建时重复申请蓝牙和辅助功能权限；支持 `LaunchAgent` 登录自启、崩溃拉起与单实例唤醒右上角浮层。
+- **区分已记录的 G9N9N 固件类型**：通过能力探针 `vibe-remote-probe` 自动区分原生 `IOHID` 批次与需要按需 `.mobileconfig` 日志恢复的短包批次。
 
 ---
 
@@ -35,21 +35,26 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 
 - **Mac**: Apple Silicon macOS 14.0+，Xcode Command Line Tools（Swift 6.0+）
 - **遥控器**: Google TV / Chromecast Voice Remote (**G9N9N**，VID `0x18D1` / PID `0x9450`)
-- **语音识别（可选）**: Python 3.10+ 与本地离线 MLX Qwen3-ASR 0.6B 环境（未配置 ASR 时，导航、滚动、TUI 菜单与 AI 审批仍完整可用）
+- **语音识别（可选）**: Python 3.10+ 与本地离线 MLX Qwen3-ASR 0.6B 环境（ASR 不是导航或审批的前置条件；没有 ASR 时不验证听写，导航和审批仍各自受硬件验收级别、权限和会话状态限制）
 
 ---
 
 ## 快速开始 / Quick Start
 
-### 1. 离线构建与单元测试（无需硬件）
+### 1. 无硬件单元测试 / Unit tests without hardware
+
+在 Apple Silicon Mac 上从仓库根目录运行。使用没有配置本地模型的 Python 3 环境即可运行不依赖模型的用例：
 
 ```bash
 swift test
 python3 -m unittest discover -s Tests/PythonTests -v
-./scripts/acceptance.sh --phase1
 ```
 
-> `scripts/package-app.sh` 会将应用打包并签名到 `~/Applications/VibeRemote.app`，同时将硬件探针 CLI 编译到 `./dist/vibe-remote-probe`。
+Swift 测试覆盖音频解码、按键解析和权限策略；Python 测试使用本地临时文件和替身配置验证缺模型降级及审批边界。没有本地模型时，真实转写测试会跳过。单测不代表实机、语音模型或签名通过，也不会启动应用或安装宿主 Hook。
+
+[Phase 1 完整验收](scripts/acceptance.sh)（`./scripts/acceptance.sh --phase1`）与上面的单测不同。它会读取 [WAV 基准清单](Tests/Fixtures/asr/manifest.json)，运行真实转写、打包、签名验证和应用冒烟检查。清单引用本机路径，不随仓库提供语音样本。运行前应在隔离副本里确认清单仅指向自己有权使用的测试样本，且不会写入原始资料。真实转写需要兼容的 Apple Silicon Python 环境、`mlx`、`mlx-audio`、NumPy、SciPy、WebRTC VAD 和 OpenCC，以及包含 `config.json` 与 `model.safetensors` 的本地 Qwen3-ASR 目录。不同版本的兼容性没有在仓库锁定。
+
+[打包脚本](scripts/package-app.sh) 不是只读检查。它会复用或创建签名身份，将应用装到 `~/Applications/VibeRemote.app`，并写入 `dist/vibe-remote-probe`。如果不准备改动本机应用或钥匙串，请停在单测层。
 
 ### 2. 配对遥控器并运行硬件能力验收（Phase 2）
 
@@ -60,7 +65,11 @@ python3 -m unittest discover -s Tests/PythonTests -v
 ./scripts/run-phase2.sh
 ```
 
-> 若遇到特定短包固件批次（原生 `IOHID` 未收到 14 颗普通键），可按需双击安装 `Resources/VibeRemote-G9N9N-BluetoothLogging.mobileconfig`，然后改用 `./dist/vibe-remote-probe qualify --no-output --source btle-log --button-trials 3 --voice-seconds 5 --json /tmp/g9n9n.json` 完成验收（可随时在「系统设置 → 通用 → 设备管理」移除该描述文件）。
+探针需要系统蓝牙权限。若报告提示无法观察系统按键穿透，请先检查探针的「输入监控」或「辅助功能」授权，再验收，不要把缺少观测数据当作通过。`run-phase2.sh` 会录制测试音频、调用本地 ASR，并在验证后写入本机资格报告。只有按键响应或只有语音转写都不等于完整验收。
+
+使用短包固件时，如果原生通道未覆盖全部 14 个按键，请参考 [短包诊断与日志通道](docs/TECH.md)，不要用原生批次的结果代替。日志描述文件会更改系统蓝牙日志设置，不是单测所需。探针的 `btle-log` 验收仍需按键和语音样本，生成的报告须交给 [验收脚本的 `--qualification` 路径](scripts/acceptance.sh) 校验和保存。日志通道不能批准 Layer A。即使日志验收通过，交互按键也需在应用菜单中另行启用，该选项不会跨应用重启保留。
+
+验收报告保存后，已在运行的应用需要在菜单栏选择「重新读取验收报告」，或在下次启动时重新读取。用菜单显示的验收级别确认是否生效。首次启动是 `auto`；当白名单编码输入未就绪时，只有已配置且可用的家庭语音服务才是回退路径。
 
 ### 3. 安装开机自启后台服务与 AI 审批 Hook
 
@@ -70,7 +79,8 @@ python3 -m unittest discover -s Tests/PythonTests -v
 /usr/bin/python3 ./integrations/claude-hook.py --status
 ```
 
-- 首次使用编码草稿输入（Layer B）时，在菜单栏图标中授权 **辅助功能（Accessibility）** 权限，并允许 **蓝牙** 权限。
+- 上述命令会分别修改用户级后台服务和支持的客户端 Hook 配置，不用于单测。更新打包产物、用户授权或配置后，分别检查应用、探针和客户端，不把其中一项当作其余项已通过。
+- 如果要用编码草稿、滚动或导航，确认运行中的 **应用** 获得辅助功能权限，且蓝牙权限已授予对应进程。自定义 ASR 路径必须对应用进程可见，终端里临时设置的变量不会由默认 LaunchAgent 自动写入。
 - 卸载与清理：
 
 ```bash
@@ -115,4 +125,4 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 
 ## 更多技术细节 / Documentation
 
-完整协议分析、状态机与安全设计见 [docs/TECH.md](docs/TECH.md)。
+完整协议分析、状态机与安全设计见 [docs/TECH.md](docs/TECH.md)。Swift 入口和最低版本见 [Package.swift](Package.swift)，两套测试在 [Swift 核心测试](Tests/VibeRemoteCoreTests/) 和 [Python 测试](Tests/PythonTests/)。仓库采用 [MIT 许可证](LICENSE)。
