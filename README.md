@@ -33,7 +33,7 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 
 ## 环境要求 / Requirements
 
-- **Mac**: Apple Silicon macOS 14.0+，Xcode Command Line Tools（Swift 5.9+）
+- **Mac**: Apple Silicon macOS 14.0+，Xcode Command Line Tools（Swift 6.0+）
 - **遥控器**: Google TV / Chromecast Voice Remote (**G9N9N**，VID `0x18D1` / PID `0x9450`)
 - **语音识别（可选）**: Python 3.10+ 与本地离线 MLX Qwen3-ASR 0.6B 环境（未配置 ASR 时，导航、滚动、TUI 菜单与 AI 审批仍完整可用）
 

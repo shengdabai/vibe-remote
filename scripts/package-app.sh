@@ -131,7 +131,6 @@ codesign --verify --deep --strict "${APP_DEST}"
 if [[ -L "${DIST_DIR}" ]]; then
   rm -f "${DIST_DIR}"
 fi
-rm -rf "${ROOT_DIR}/dist.nosync"
 mkdir -p "${DIST_DIR}"
 cp "${STAGE_DIR}/vibe-remote-probe" "${DIST_DIR}/vibe-remote-probe"
 codesign --force --sign "${IDENTITY}" "${DIST_DIR}/vibe-remote-probe"
