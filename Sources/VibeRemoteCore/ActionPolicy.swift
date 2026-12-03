@@ -706,14 +706,14 @@ public final class ActionPolicyEngine {
             chosenDestination = .codingDraft
             chosenTarget = target
         case .auto:
-            if let current = currentTarget, catalog[current.bundleID] != nil {
-                guard accessibilityTrusted else { return .failure(.accessibilityRequired) }
-                guard let target = verifiedAllowlistedTarget() else { return .failure(.codingFocusUnresolved) }
+            if accessibilityTrusted, let target = verifiedAllowlistedTarget() {
                 chosenDestination = .codingDraft
                 chosenTarget = target
             } else if homeVoiceAvailable {
                 chosenDestination = .homeVoice
                 chosenTarget = Self.homeVoiceTarget
+            } else if let current = currentTarget, catalog[current.bundleID] != nil {
+                return .failure(accessibilityTrusted ? .codingFocusUnresolved : .accessibilityRequired)
             } else {
                 return .failure(.homeVoiceUnavailable)
             }

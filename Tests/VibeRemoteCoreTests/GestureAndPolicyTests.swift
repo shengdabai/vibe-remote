@@ -275,10 +275,16 @@ final class GestureAndPolicyTests: XCTestCase {
         _ = policy.setArmed(false)
         _ = policy.setArmed(true)
 
-        // 2c. Unresolved coding focus in auto mode MUST return nil (no accidental Home Voice fallback)
+        // 2c. Unresolved coding focus in auto mode falls back to Home Voice when available,
+        // and rejects with .codingFocusUnresolved when Home Voice is unavailable
         let unresolvedGhostty = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 4242, windowTitle: "", focusedElementFingerprint: "", focusResolved: false, isSecureField: false)
         _ = policy.updateTarget(unresolvedGhostty)
-        XCTAssertNil(policy.authorizeIncomingVoiceStream())
+        let fallbackHome = policy.authorizeIncomingVoiceStream()
+        XCTAssertEqual(fallbackHome?.destination, .homeVoice)
+        policy.cancelActiveVoiceAuthorization(sessionID: fallbackHome!.sessionID)
+        policy.homeVoiceAvailable = false
+        XCTAssertEqual(policy.authorizeIncomingVoiceStream(), nil)
+        policy.homeVoiceAvailable = true
         _ = policy.updateTarget(ghostty)
 
         // 2d. Layer A approval modal blocks voice start AND cancels in-flight voice
@@ -505,20 +511,41 @@ final class GestureAndPolicyTests: XCTestCase {
             isSecureField: true
         )
 
-        // 1. Auto mode + accessibilityTrusted == false + coding app frontmost -> fail-closed (.accessibilityRequired)
+        // 1. Auto mode + homeVoiceAvailable == true + coding app not ready -> falls back cleanly to .homeVoice
         policy.workMode = .auto
         policy.accessibilityTrusted = false
         _ = policy.updateTarget(unresolvedGhostty)
-        XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.accessibilityRequired))
+        switch policy.authorizeIncomingVoiceStreamResult() {
+        case .success(let session):
+            XCTAssertEqual(session.destination, .homeVoice)
+            policy.cancelActiveVoiceAuthorization(sessionID: session.sessionID)
+        case .failure(let reason):
+            XCTFail("Expected .homeVoice fallback in auto mode when accessibility is false, got \(reason)")
+        }
 
-        // 2. Auto mode + accessibilityTrusted == true + unresolved coding app -> codingFocusUnresolved
+        policy.accessibilityTrusted = true
+        switch policy.authorizeIncomingVoiceStreamResult() {
+        case .success(let session):
+            XCTAssertEqual(session.destination, .homeVoice)
+            policy.cancelActiveVoiceAuthorization(sessionID: session.sessionID)
+        case .failure(let reason):
+            XCTFail("Expected .homeVoice fallback in auto mode when coding focus is unresolved, got \(reason)")
+        }
+
+        // 2. Auto mode + homeVoiceAvailable == false + coding app frontmost -> preserves exact coding error reason
+        policy.homeVoiceAvailable = false
+        policy.accessibilityTrusted = false
+        XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.accessibilityRequired))
         policy.accessibilityTrusted = true
         XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.codingFocusUnresolved))
+        policy.homeVoiceAvailable = true
 
-        // 3. Coding-only mode + accessibilityTrusted == false -> accessibilityRequired
+        // 3. Coding-only mode stays strictly fail-closed even when Home Voice is available
         policy.workMode = .codingOnly
         policy.accessibilityTrusted = false
         XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.accessibilityRequired))
+        policy.accessibilityTrusted = true
+        XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.codingFocusUnresolved))
 
         // 4. HomeVoice mode authorizes from any focused non-secure app, while blocking secure input / fields
         policy.workMode = .homeVoice

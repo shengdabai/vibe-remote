@@ -13,7 +13,7 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - **Layer A (Multi-Client AI Approval Hooks)**: `scripts/install-ai-hooks.py` installs `integrations/claude-hook.py` across **Claude Code**, **Codex CLI / ChatGPT Desktop**, **Antigravity (`agy`)**, **Cursor**, and sessions running inside **Orca** via an owner-only Unix domain socket (`~/.cache/vibe-remote/ipc.sock`). `low`-risk read actions approve with a single `OK` click; `elevated` edits/commands require holding `OK >= 0.8s`; `destructive` commands are blocked from remote approval and handed back to the keyboard.
   - **Layer B (Allowlisted Coding Apps + Safe Drafts)**: Supports Ghostty, Cursor, Antigravity, Claude, ChatGPT / Codex, Orca, and more. Voice transcripts paste safely as drafts (never auto-submitting `Enter`), `TUI Arrow Mode` (`Netflix`) lets you pick interactive terminal options, and long-press `Mute >= 0.8s` locks the remote immediately.
 - **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) so macOS Bluetooth & Accessibility permissions don't re-prompt across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
-- **Optional Local Home Voice Bridge**: Connects to any compatible owner-only Unix socket (`VIBE_REMOTE_HOME_VOICE_SOCK`) with configurable wake-word prefixes (`VIBE_REMOTE_WAKE_PREFIXES`) and two switchable modes (`auto` vs. `homeVoice`).
+- **Smart Auto Mode (`auto` by default) & Optional Home Voice Bridge**: Launches in `auto` mode by default—dictating coding drafts when an allowlisted coding input is focused and Accessibility is granted, while seamlessly falling back to any compatible owner-only Unix socket (`VIBE_REMOTE_HOME_VOICE_SOCK`) with configurable wake-word prefixes (`VIBE_REMOTE_WAKE_PREFIXES`) in non-coding windows or whenever coding input is not ready. Remote voice commands also execute transparently even when far-field listening is paused (automatically restoring the prior pause state afterward).
 
 ---
 
@@ -25,7 +25,7 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - `low` 风险（只读查询）：短按 `OK` 单次批准，`Back` 拒绝；
   - `elevated` 风险（修改文件 / 常规命令）：长按 `OK ≥ 0.8s` 松开批准；
   - `destructive` / `unknown`（`rm -rf`、`sudo`、强制推送、敏感路径等）：禁止遥控批准，强制回键盘确认。
-- **专注防误触设计**：语音只粘贴为草稿、不自动回车；空态按 `OK` 不发盲目回车；密码/安全输入框（Secure Input）自动静默拦截；切窗或切 Tab 立即作废未完成手势与草稿。
+- **专注防误触与默认智能联动（`auto`）**：默认启动即处于 `💻+🏠 智能联动` 模式——编码输入框就绪时听写草稿（不自动回车），未授辅助功能或非编码窗口自动转入家庭语音通道，即使远场麦克风处于暂停状态也能通过遥控器透明执行并在完成后恢复原暂停状态。空态按 `OK` 不发盲目回车；密码/安全输入框（Secure Input）自动静默拦截；切窗或切 Tab 立即作废未完成手势与草稿。
 - **稳定签名 + 开机自启**：自动复用或生成本地 10 年代码签名证书 `VibeRemote Local Signing`，重建后无需反复重新授权蓝牙/辅助功能；支持 `LaunchAgent` 登录自启、崩溃拉起与单实例唤醒右上角浮层。
 - **兼容全批次 G9N9N 硬件**：通过能力探针 `vibe-remote-probe` 自动区分原生 `IOHID` 批次与需要按需 `.mobileconfig` 日志恢复的短包批次。
 
@@ -92,7 +92,7 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 | **Home** | 打开白名单应用切换浮层 | — |
 | **YouTube** | 打开预设编程短语草稿菜单 | — |
 | **Netflix** | 切换临时 `TUI 方向键` 模式 | 打开按键速查卡片 |
-| **Input** | 切换 `随时控机` / `智能联动` 模式 | ≥ 0.8s 打开语音快捷指令卡片 |
+| **Input** | 切换 `智能联动（默认）` / `随时控机` 模式 | ≥ 0.8s 打开语音快捷指令卡片 |
 | **Vol+ / Vol- / Mute / Power** | 家庭语音 Socket 音量 / 静音暂停 / 远场切换 | 长按 `Mute ≥ 0.8s` 一键锁定遥控器 |
 
 ---

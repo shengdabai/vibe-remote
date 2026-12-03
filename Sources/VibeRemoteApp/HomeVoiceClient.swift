@@ -10,6 +10,7 @@ public final class HomeVoiceClient {
     private let stateLock = NSLock()
     private var musicPausedToggle = false
     private var askGeneration: UInt64 = 0
+    private var farFieldToggleSeq: UInt64 = 0
 
     public init(socketPath: String = HomeVoiceClient.defaultSocketPath()) {
         self.socketPath = socketPath
@@ -104,7 +105,28 @@ public final class HomeVoiceClient {
                 "audible": audible,
                 "channel": "local"
             ]
-            let resp = self.sendRequest(payload, timeoutSeconds: 60.0)
+            var resp = self.sendRequest(payload, timeoutSeconds: 60.0)
+            if let firstResp = resp,
+               (firstResp["ok"] as? Bool) != true,
+               self.stateLock.withLock({ self.askGeneration }) == capturedGen,
+               let status = self.sendRequest(["command": "status"], timeoutSeconds: 1.5),
+               (status["ok"] as? Bool) == true,
+               (status["paused"] as? Bool) == true,
+               (status["working"] as? Bool) == false {
+                let toggleSeqBefore = self.stateLock.withLock { self.farFieldToggleSeq }
+                if self.stateLock.withLock({ self.askGeneration }) == capturedGen,
+                   let resumeResp = self.sendRequest(["command": "resume"], timeoutSeconds: 2.0),
+                   (resumeResp["ok"] as? Bool) == true {
+                    defer {
+                        if self.stateLock.withLock({ self.farFieldToggleSeq == toggleSeqBefore }) {
+                            _ = self.sendRequest(["command": "pause"], timeoutSeconds: 2.0)
+                        }
+                    }
+                    if self.stateLock.withLock({ self.askGeneration }) == capturedGen {
+                        resp = self.sendRequest(payload, timeoutSeconds: 60.0)
+                    }
+                }
+            }
             guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else {
                 return
             }
@@ -139,6 +161,9 @@ public final class HomeVoiceClient {
             }
             let currentlyPaused = (status["paused"] as? Bool) ?? false
             let cmd = currentlyPaused ? "resume" : "pause"
+            self.stateLock.withLock {
+                self.farFieldToggleSeq &+= 1
+            }
             let res = self.sendRequest(["command": cmd], timeoutSeconds: 2.0)
             guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
             let ok = (res?["ok"] as? Bool) ?? false
@@ -158,7 +183,7 @@ public final class HomeVoiceClient {
                 guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
                 let working = (status["working"] as? Bool) ?? false
                 let state = (status["state"] as? String) ?? "idle"
-                if working || state != "idle" {
+                if working || (state != "idle" && state != "paused") {
                     let postGen: UInt64? = self.stateLock.withLock {
                         guard self.askGeneration == capturedGen else { return nil }
                         self.askGeneration &+= 1

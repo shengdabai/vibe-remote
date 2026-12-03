@@ -35,7 +35,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     private var approvalHookModes: [String: String] = [:]
     private var tickTimer: Timer?
     private var focusObserver: NSObjectProtocol?
-    private var lastPersistedWorkMode: RemoteWorkMode = .homeVoice
+    private var lastPersistedWorkMode: RemoteWorkMode = .auto
     private var lastVoiceEvent: String = "none"
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -53,7 +53,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         let initialPreToolUse = UserDefaults.standard.object(forKey: Self.preToolUsePrefKey) as? Bool ?? true
         _ = policy.setPreToolUseApprovalEnabled(initialPreToolUse)
         let savedWorkModeRaw = UserDefaults.standard.string(forKey: Self.workModePrefKey)
-        let initialWorkMode = savedWorkModeRaw.flatMap(RemoteWorkMode.init(rawValue:)) ?? .homeVoice
+        let initialWorkMode = savedWorkModeRaw.flatMap(RemoteWorkMode.init(rawValue:)) ?? .auto
         policy.workMode = initialWorkMode
         lastPersistedWorkMode = initialWorkMode
         loadQualificationIfPresent()
@@ -176,9 +176,9 @@ public final class VibeRemoteAppDelegate: NSObject,
 
         let workTitle: String
         switch policy.workMode {
-        case .auto: workTitle = "联动模式：💻+🏠 智能联动（点击切仅编程）"
-        case .homeVoice: workTitle = "联动模式：🏠 随时控机（家庭语音 · 点击切智能联动）"
-        case .codingOnly: workTitle = "联动模式：💻 仅编程（点击切随时控机）"
+        case .auto: workTitle = "联动模式：💻+🏠 智能联动（点击切随时控机）"
+        case .homeVoice: workTitle = "联动模式：🏠 随时控机（家庭语音 · 点击切仅编程）"
+        case .codingOnly: workTitle = "联动模式：💻 仅编程（点击切智能联动）"
         }
         let workItem = NSMenuItem(title: workTitle, action: #selector(cycleWorkMode), keyEquivalent: "")
         workItem.target = self
@@ -527,9 +527,16 @@ public final class VibeRemoteAppDelegate: NSObject,
         asrClient.warmup()
         lastVoiceEvent = "recording:\(session.destination.rawValue)"
         logEvent("voice stream started sessionID=\(session.sessionID) destination=\(session.destination.rawValue)")
-        let startToast = (session.destination == .homeVoice)
-            ? "🔴 请按住语音键说话，松开执行"
-            : "🔴 请按住语音键听写，松开完成"
+        let startToast: String
+        if session.destination == .homeVoice {
+            if policy.workMode == .auto && !policy.accessibilityTrusted && policy.currentTarget.flatMap({ policy.catalog[$0.bundleID] }) != nil {
+                startToast = "🔴 正在听家居指令（编码听写请在菜单栏授权辅助功能）"
+            } else {
+                startToast = "🔴 请按住语音键说话，松开执行"
+            }
+        } else {
+            startToast = "🔴 请按住语音键听写，松开完成"
+        }
         hud.refresh(policy: policy, toast: startToast)
         rebuildMenu()
     }

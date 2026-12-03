@@ -260,16 +260,28 @@ public final class HUDPanelController {
             toastClearWorkItem = clearItem
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: clearItem)
         }
-        if policy.workMode == .homeVoice {
+        switch policy.workMode {
+        case .homeVoice:
             model.targetName = "家庭语音助理"
-        } else if let target = policy.currentTarget {
-            model.targetName = policy.catalog[target.bundleID]?.displayName ?? target.bundleID
-        } else if policy.workMode == .auto && policy.homeVoiceAvailable {
-            model.targetName = "自动 → 家庭语音"
-        } else if policy.workMode == .codingOnly {
-            model.targetName = "仅编程模式（未聚焦目标）"
-        } else {
-            model.targetName = "未聚焦编码窗口"
+        case .auto:
+            if policy.accessibilityTrusted,
+               let target = policy.currentTarget,
+               target.focusResolved,
+               !target.isSecureField,
+               let profile = policy.catalog[target.bundleID],
+               profile.allowInteractiveLayerB {
+                model.targetName = profile.displayName
+            } else if policy.homeVoiceAvailable {
+                model.targetName = "自动 → 家庭语音"
+            } else {
+                model.targetName = "未聚焦编码窗口"
+            }
+        case .codingOnly:
+            if let target = policy.currentTarget {
+                model.targetName = policy.catalog[target.bundleID]?.displayName ?? target.bundleID
+            } else {
+                model.targetName = "仅编程模式（未聚焦目标）"
+            }
         }
 
         let shouldStayVisible = policy.isRecording || policy.overlay != .none || policy.tuiArrowMode || !policy.armed || (toast != nil)
