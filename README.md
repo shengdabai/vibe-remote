@@ -10,8 +10,8 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 
 - **Direct BLE ATVV Audio + Offline Local ASR**: Connects to the remote's Android TV Voice (ATVV) GATT service over CoreBluetooth, decodes 16 kHz IMA-ADPCM audio in-process, and sends PCM directly to a local offline MLX Qwen3-ASR Python worker (`worker/asr_worker.py`) — **no virtual audio drivers (no BlackHole) and no changes to your system microphone/speaker defaults**.
 - **Two-Layer AI Coding Approval & Safe Control**:
-  - **Layer A (Multi-Client AI Approval Hooks)**: `scripts/install-ai-hooks.py` installs `integrations/claude-hook.py` across **Claude Code**, **Codex CLI / ChatGPT Desktop**, **Antigravity (`agy`)**, **Cursor**, and sessions running inside **Orca** via an owner-only Unix domain socket (`~/.cache/vibe-remote/ipc.sock`). `low`-risk read actions approve with a single `OK` click; `elevated` edits/commands require holding `OK >= 0.8s`; `destructive` commands are blocked from remote approval and handed back to the keyboard.
-  - **Layer B (Allowlisted Coding Apps + Safe Drafts)**: Supports Ghostty, Cursor, Antigravity, Claude, ChatGPT / Codex, Orca, and more. Voice transcripts paste safely as drafts (never auto-submitting `Enter`), `TUI Arrow Mode` (`Netflix`) lets you pick interactive terminal options, and long-press `Mute >= 0.8s` locks the remote immediately.
+  - **Layer A (Full-Terminal AI Approval Hooks)**: `scripts/install-ai-hooks.py` installs `integrations/claude-hook.py` across **Claude Code**, **Codex CLI / ChatGPT Desktop**, **Antigravity (`agy`)**, **Cursor**, and sessions running inside **Orca** or any macOS terminal via an owner-only Unix domain socket (`~/.cache/vibe-remote/ipc.sock`, 45–50s default timeout / up to 90s TTL). `LOW`-risk reads approve with a single `OK` tap (or hold); `ELEVATED` edits/dev commands/MCP tools and `HIGH RISK` / `UNKNOWN` requests approve by holding `OK >= 0.8s` until the green release banner appears; `Back` denies immediately. An optional menu bar toggle or `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` restores strict keyboard-only mode for high-risk/unknown actions.
+  - **Layer B (16 Allowlisted Terminals & IDEs + Safe Drafts)**: Supports Ghostty, Terminal, iTerm2, Warp, WezTerm, Kitty, Cursor, Antigravity, Claude, ChatGPT / Codex, Gemini, Orca, Claudepot, VS Code, Zed, and Xcode. Voice transcripts paste safely as drafts (never auto-submitting `Enter`), `TUI Arrow Mode` (`Netflix`) lets you pick interactive terminal options, and long-press `Mute >= 0.8s` locks the remote immediately.
 - **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) to reduce repeated macOS Bluetooth & Accessibility prompts across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
 - **Smart Auto Mode (`auto` by default) & Optional Home Voice Bridge**: Launches in `auto` mode by default—dictating coding drafts when an allowlisted coding input is focused and Accessibility is granted, while seamlessly falling back to any compatible owner-only Unix socket (`VIBE_REMOTE_HOME_VOICE_SOCK`) with configurable wake-word prefixes (`VIBE_REMOTE_WAKE_PREFIXES`) in non-coding windows or whenever coding input is not ready. Remote voice commands also execute transparently even when far-field listening is paused (automatically restoring the prior pause state afterward).
 
@@ -20,11 +20,13 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 ## 核心特性（简体中文）
 
 - **蓝牙直连语音流，不动系统音频设备**：通过 CoreBluetooth 直连 G9N9N 的 ATVV 服务并解码 16 kHz IMA-ADPCM，由本地 `worker/asr_worker.py` 离线转写，不安装虚拟声卡，不影响 Mac 原有麦克风与扬声器。
-- **支持主流桌面 AI 编码工具链**：一键接入 Claude Code (`PermissionRequest`)、Codex CLI / ChatGPT Desktop (`PermissionRequest`)、Antigravity (`PreToolUse`)、Cursor (`beforeShellExecution` / `beforeMCPExecution`) 以及在 Orca 终端内运行的会话。
-- **双层安全审批，绝不盲目放行高危操作**：
-  - `low` 风险（只读查询）：短按 `OK` 单次批准，`Back` 拒绝；
-  - `elevated` 风险（修改文件 / 常规命令）：长按 `OK ≥ 0.8s` 松开批准；
-  - `destructive` / `unknown`（`rm -rf`、`sudo`、强制推送、敏感路径等）：禁止遥控批准，强制回键盘确认。
+- **支持主流桌面 AI 编码工具链与全终端直接审批**：一键接入 Claude Code (`PermissionRequest`)、Codex CLI / ChatGPT Desktop (`PermissionRequest`)、Antigravity (`PreToolUse`，含 `call_mcp_tool`)、Cursor (`beforeShellExecution` / `beforeMCPExecution`)，无论运行在 Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Orca 还是 IDE 内置终端，均可直接用遥控器完成审批（默认超时 45–50s，浮窗右上角实时倒计时）。
+- **风险分级与防误触审批手势**（保留原生 HID 独占与「新请求出现后重新按下」防重入校验）：
+  - **`LOW`（绿色，只读查询/只读 git 命令）**：短按 `OK` 单次批准（长按 ≥ 0.8s 后松开亦可）；
+  - **`ELEVATED`（橙色，文件编辑/测试构建命令/MCP 工具）**：长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准；
+  - **`HIGH RISK` / `UNKNOWN`（红色，变更命令/敏感路径/未知工具）**：默认支持长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准（短按不误放行）；也可在菜单栏关闭「遥控直接批准全部终端请求」或设置 `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 回退为仅键盘确认；
+  - **拒绝**：任意风险等级短按 `Back` 立即拒绝。
+- **16 款白名单终端与编码应用**：支持 Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode；长按 `Back ≥ 0.8s` 向当前终端发送 `Ctrl+C`。
 - **专注防误触与默认智能联动（`auto`）**：默认启动即处于 `💻+🏠 智能联动` 模式——编码输入框就绪时听写草稿（不自动回车），未授辅助功能或非编码窗口自动转入家庭语音通道，即使远场麦克风处于暂停状态也能通过遥控器透明执行并在完成后恢复原暂停状态。空态按 `OK` 不发盲目回车；密码/安全输入框（Secure Input）自动静默拦截；切窗或切 Tab 立即作废未完成手势与草稿。
 - **稳定签名 + 开机自启**：自动复用或生成本地 10 年代码签名证书 `VibeRemote Local Signing`，以减少重建时重复申请蓝牙和辅助功能权限；支持 `LaunchAgent` 登录自启、崩溃拉起与单实例唤醒右上角浮层。
 - **区分已记录的 G9N9N 固件类型**：通过能力探针 `vibe-remote-probe` 自动区分原生 `IOHID` 批次与需要按需 `.mobileconfig` 日志恢复的短包批次。
@@ -90,20 +92,43 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 
 ---
 
+## 审批风险分级与手势速查 / Approval Risk Tiers & Gestures
+
+| 风险徽标 / Risk Badge | 典型工具或命令 / Typical Tools & Commands | 批准手势 / Approve Gesture | 拒绝 / Deny |
+|---|---|---|---|
+| `LOW`（绿） | 内置只读工具（`Read` / `Glob` / `Grep`）、`pwd` / `ls` / `which` / `git status` / `git diff` / `git log` | **短按 `OK`**（或长按 ≥ 0.8s 松开） | 短按 **`Back`** |
+| `ELEVATED`（橙） | 文件编辑（`Edit` / `Write` / `apply_patch`）、标准测试构建（`swift test` / `pytest` / `npm` / `cargo` / `go`）、MCP 工具 | **长按 `OK ≥ 0.8s`** 见绿条后松开 | 短按 **`Back`** |
+| `HIGH RISK` / `UNKNOWN`（红） | 变更/危险 Shell 命令、管道重定向、敏感路径（`.env` / `.ssh` / 密钥等）、未知工具 | **长按 `OK ≥ 0.8s`** 见绿条后松开（严格模式禁批） | 短按 **`Back`** |
+
+---
+
+## 菜单栏常用开关 / Menu Bar Controls
+
+点击顶部菜单栏图标（`🎙` / `🏠` / `🔴` / `🔒`）可即时切换与诊断：
+
+- **辅助功能权限**：授权后解锁 16 款编码窗口的听写插稿与滚动/按键控制。
+- **锁定 / 解锁遥控器**：长按 `Mute ≥ 0.8s` 可一键锁定防误触；锁定后在此点击解锁。
+- **联动模式**：在 `💻+🏠 智能联动（auto）` → `🏠 随时控机（homeVoice）` → `💻 仅编程（codingOnly）` 间切换。
+- **语音模式**：在「按住说话」与「点按免提」间切换。
+- **拦截 Antigravity / Cursor 工具前审批（PreToolUse）**：控制是否将 `PreToolUse` 钩子接入遥控器审批。
+- **遥控直接批准全部终端请求（高危长按 OK）**：控制是否允许长按 `OK` 批准 `HIGH RISK` / `UNKNOWN` 请求。
+
+---
+
 ## 按键映射一览 / Remote Button Map
 
 | 按键 / Button | 短按 / Short Press | 长按 / Long Press |
 |---|---|---|
-| **Mic** | 按住说话，松开插入草稿（或免提点按） | 最长 60s 安全停麦保稿 |
-| **OK** | 批准 `low` 风险审批 / HUD 确认 / 草稿后确认 | ≥ 0.8s 批准 `elevated` 风险审批 |
-| **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` | ≥ 0.8s 在终端发 `Ctrl+C` |
-| **Up / Down** | 页面滚动（HUD/TUI 下为方向键） | 连续滚动（非 TUI 模式） |
+| **Mic** | 按住说话，松开插入草稿（或免提点按） | 最长 310s（兼容批次 60s）安全停麦 |
+| **OK** | 批准 `LOW` 审批 / HUD 确认 / 草稿后发回车 / 家庭模式暂停继续 | ≥ 0.8s 见绿色确认条后松开，批准全部审批（含 `ELEVATED` / 高危） |
+| **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` / 家庭模式退回智能联动 | ≥ 0.8s 在任意白名单终端内发 `Ctrl+C` |
+| **Up / Down** | 页面滚动（HUD/TUI 下为方向键，家庭模式调音量） | 连续滚动（编码滚动模式） |
 | **Left / Right** | HUD 左右切换 / 家庭模式切歌 | — |
 | **Home** | 打开白名单应用切换浮层 | — |
 | **YouTube** | 打开预设编程短语草稿菜单 | — |
-| **Netflix** | 切换临时 `TUI 方向键` 模式 | 打开按键速查卡片 |
-| **Input** | 切换 `智能联动（默认）` / `随时控机` 模式 | ≥ 0.8s 打开语音快捷指令卡片 |
-| **Vol+ / Vol- / Mute / Power** | 家庭语音 Socket 音量 / 静音暂停 / 远场切换 | 长按 `Mute ≥ 0.8s` 一键锁定遥控器 |
+| **Netflix** | 切换临时 `TUI 方向键` 模式（15s 自动退出） | ≥ 0.55s 打开按键速查卡片 |
+| **Input** | 切换 `智能联动（默认）` / `随时控机` 模式 | ≥ 0.8s 打开家庭语音快捷指令卡片 |
+| **Vol+ / Vol- / Mute / Power** | 家庭语音 Socket 调音量 / 智能打断播控 / 远场开关 | 长按 `Mute ≥ 0.8s` 一键锁定遥控器 |
 
 ---
 
@@ -119,6 +144,8 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 | `VIBE_REMOTE_HOME_VOICE_SOCK` | 可选家庭语音助理 Unix Socket 路径 | `~/.local/share/home-voice/run/assistant.sock` |
 | `VIBE_REMOTE_WAKE_PREFIXES` | 逗号分隔的语音直达唤醒前缀 | `家庭语音助手,家庭助手,语音助手,hey assistant,assistant` |
 | `VIBE_REMOTE_IPC_SOCKET` | AI 审批 Hook 通信 Socket 路径 | `~/.cache/vibe-remote/ipc.sock` |
+| `VIBE_REMOTE_HOOK_TIMEOUT` | 自定义审批 Hook 等待秒数 | `45`（PreToolUse）/ `50`（PermissionRequest） |
+| `VIBE_REMOTE_STRICT_KEYBOARD_ONLY` | 设为 `1` 时禁止遥控批准高危/未知请求（强制回键盘） | 未设置（默认允许长按 `OK` 批准） |
 | `VIBE_REMOTE_DISABLE_PRETOOL` | 设为 `1` 时跳过 `PreToolUse` 远程审批拦截 | 未设置 |
 
 ---

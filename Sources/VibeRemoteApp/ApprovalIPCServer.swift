@@ -499,7 +499,7 @@ public final class ApprovalIPCServer {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let ttl = min(max(wire.timeout_seconds ?? 25.0, 2.0), 60.0)
+        let ttl = min(max(wire.timeout_seconds ?? 45.0, 2.0), 90.0)
         let risk = ApprovalRiskLevel(rawValue: riskStr) ?? .unknown
         let hookMode = wire.hook_mode ?? "permission_request"
         let source = wire.source ?? "claude"

@@ -77,6 +77,62 @@ public struct AppSurfaceProfile: Codable, Equatable, Sendable {
             isTerminal: false,
             avoidAXSelectedText: false,
             allowInteractiveLayerB: true
+        ),
+        "com.apple.Terminal": AppSurfaceProfile(
+            bundleID: "com.apple.Terminal",
+            displayName: "Terminal",
+            isTerminal: true,
+            avoidAXSelectedText: true,
+            allowInteractiveLayerB: true
+        ),
+        "com.googlecode.iterm2": AppSurfaceProfile(
+            bundleID: "com.googlecode.iterm2",
+            displayName: "iTerm2",
+            isTerminal: true,
+            avoidAXSelectedText: true,
+            allowInteractiveLayerB: true
+        ),
+        "dev.warp.Warp-Stable": AppSurfaceProfile(
+            bundleID: "dev.warp.Warp-Stable",
+            displayName: "Warp",
+            isTerminal: true,
+            avoidAXSelectedText: true,
+            allowInteractiveLayerB: true
+        ),
+        "com.github.wez.wezterm": AppSurfaceProfile(
+            bundleID: "com.github.wez.wezterm",
+            displayName: "WezTerm",
+            isTerminal: true,
+            avoidAXSelectedText: true,
+            allowInteractiveLayerB: true
+        ),
+        "net.kovidgoyal.kitty": AppSurfaceProfile(
+            bundleID: "net.kovidgoyal.kitty",
+            displayName: "Kitty",
+            isTerminal: true,
+            avoidAXSelectedText: true,
+            allowInteractiveLayerB: true
+        ),
+        "com.microsoft.VSCode": AppSurfaceProfile(
+            bundleID: "com.microsoft.VSCode",
+            displayName: "VS Code",
+            isTerminal: false,
+            avoidAXSelectedText: false,
+            allowInteractiveLayerB: true
+        ),
+        "dev.zed.Zed": AppSurfaceProfile(
+            bundleID: "dev.zed.Zed",
+            displayName: "Zed",
+            isTerminal: false,
+            avoidAXSelectedText: false,
+            allowInteractiveLayerB: true
+        ),
+        "com.apple.dt.Xcode": AppSurfaceProfile(
+            bundleID: "com.apple.dt.Xcode",
+            displayName: "Xcode",
+            isTerminal: false,
+            avoidAXSelectedText: false,
+            allowInteractiveLayerB: true
         )
     ]
 }
@@ -334,6 +390,7 @@ public final class ActionPolicyEngine {
     public var accessibilityTrusted: Bool = true
     public private(set) var preToolUseApprovalEnabled: Bool = true
     public var qualificationTier: QualificationTier = .notQualified
+    public var allowAllRemoteApprovals: Bool = true
     public var logRecoveryLayerBOptIn: Bool = false
     public var tuiArrowTimeoutSeconds: TimeInterval = 15.0
     public var draftReturnWindowSeconds: TimeInterval = 30.0
@@ -365,6 +422,10 @@ public final class ActionPolicyEngine {
     // Layer A button-down binding: an OK or Back press must originate AFTER the current request was displayed.
     private var boundApprovalDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64, elevatedThresholdMet: Bool)?
     private var boundApprovalBackDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64)?
+
+    public var isApprovalHoldReady: Bool {
+        boundApprovalDown?.elevatedThresholdMet == true
+    }
 
     public init(
         catalog: [String: AppSurfaceProfile] = AppSurfaceProfile.defaultCatalog,
@@ -1137,14 +1198,14 @@ public final class ActionPolicyEngine {
                       threshold >= elevatedHoldRequiredSeconds else {
                     return PolicyResult(effects: [.showToast(message: "请在新请求出现后重新长按 OK ≥0.8s")])
                 }
-                if req.risk == .elevated {
+                let riskAllowed = (req.risk == .low || req.risk == .elevated)
+                    || (allowAllRemoteApprovals && (req.risk == .destructive || req.risk == .unknown))
+                if riskAllowed {
                     boundApprovalDown = (bound.requestID, bound.source, bound.gestureGen, true)
-                    return PolicyResult(effects: [.showToast(message: "松开 OK 即批准本次高权限操作")])
+                    return PolicyResult(effects: [.showToast(message: "✓ 已达长按阈值，松开 OK 即批准（\(req.toolName)）"), .updateHUD])
                 }
-                if req.risk == .destructive || req.risk == .unknown {
-                    boundApprovalDown = nil
-                    return PolicyResult(effects: [.showToast(message: "高危操作禁止遥控批准，请回键盘确认")])
-                }
+                boundApprovalDown = nil
+                return PolicyResult(effects: [.showToast(message: "高危/未知操作禁止遥控批准，请在菜单栏开启全终端批准或回键盘确认"), .updateHUD])
             }
             return PolicyResult()
 
@@ -1182,7 +1243,7 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .sendCtrlC(target: target),
-                .showToast(message: "⌃C 中断 → Ghostty"),
+                .showToast(message: "⌃C 中断 → \(displayName(target))"),
                 .updateHUD
             ])
         }
@@ -1195,10 +1256,12 @@ public final class ActionPolicyEngine {
             let bound = boundApprovalDown
             boundApprovalDown = nil
             boundApprovalBackDown = nil
+            let riskAllowed = (req.risk == .low || req.risk == .elevated)
+                || (allowAllRemoteApprovals && (req.risk == .destructive || req.risk == .unknown))
             guard qualificationTier == .native,
                   source == .iohid,
                   armed, !secureInputActive, currentTarget?.isSecureField != true,
-                  req.risk == .elevated,
+                  riskAllowed,
                   !(req.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled),
                   let bound,
                   bound.requestID == req.requestID,
@@ -1214,7 +1277,7 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: req.requestID, decision: .allow),
-                .showToast(message: "✓ 已批准高权限请求（\(req.toolName)）"),
+                .showToast(message: "✓ 已批准请求（\(req.toolName)）"),
                 .updateHUD
             ])
         }
@@ -1304,9 +1367,12 @@ public final class ActionPolicyEngine {
                     .updateHUD
                 ])
             case .elevated:
-                return PolicyResult(effects: [.showToast(message: "高权限请求请长按 OK ≥0.8s 批准")])
+                return PolicyResult(effects: [.showToast(message: "请长按 OK ≥0.8s 后松开批准（\(request.toolName)）")])
             case .destructive, .unknown:
-                return PolicyResult(effects: [.showToast(message: "高危/未知操作禁止遥控批准，请回键盘")])
+                if allowAllRemoteApprovals {
+                    return PolicyResult(effects: [.showToast(message: "高危/未知操作请长按 OK ≥0.8s 后松开批准（\(request.toolName)）")])
+                }
+                return PolicyResult(effects: [.showToast(message: "高危/未知操作禁止遥控批准，请回键盘确认")])
             }
         default:
             return PolicyResult()

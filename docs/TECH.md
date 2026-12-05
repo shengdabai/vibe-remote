@@ -34,24 +34,24 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 
 ## 3. 双层批准/发送与 15 键人体工学布局
 
-### Layer A — 多 AI 客户端结构化审批（Unix Socket `~/.cache/vibe-remote/ipc.sock`）
-- 目录 `0700`，Socket `0600`，校验对端 `UID == getuid()`。
-- `integrations/claude-hook.py` 接入 Claude Code / Codex CLI / ChatGPT / Antigravity / Cursor / Orca 的工具审批或执行前 Hook，按风险分级：
-  - `low`（只读工具）：原生 HID 单按 `OK` 批准一次；`Back` 拒绝。
-  - `elevated`（写文件 / 一般命令）：原生 HID 长按 `OK >= 0.8s` 后松开批准一次。
-  - `destructive` / `unknown`（高危删除、提权、强制推送、敏感路径等）：**拒绝遥控批准**，强制回到键盘确认（`PreToolUse` 通道瞬时放行给原生确认框）。
-- 永不返回永久通配放行；超时或断连直接交还原生弹窗。
+### Layer A — 全终端多 AI 客户端结构化审批（Unix Socket `~/.cache/vibe-remote/ipc.sock`）
+- 目录 `0700`，Socket `0600`，校验对端 `UID == getuid()`；IPC 默认超时 45s、上限 90s（`claude`/`codex` Hook 默认 50s，`agy`/`cursor` 默认 45s），HUD 审批卡片右上角实时显示剩余秒数倒计时（≤ 5s 变红）。
+- `integrations/claude-hook.py` 接入 Claude Code / Codex CLI / ChatGPT / Antigravity（含 `call_mcp_tool`） / Cursor / Orca 及各类 macOS 终端内运行的会话，按 4 级风险分类并要求原生 HID 独占 + **新请求展示后重新按下 `OK`/`Back`** 绑定校验：
+  - `low`（内置只读工具与只读 Shell/Git 命令）：短按 `OK` 批准（长按 ≥ 0.8s 松开亦可）；`Back` 拒绝。
+  - `elevated`（文件编辑、常规构建测试命令、非敏感路径 MCP 工具）：长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准。
+  - `destructive` / `unknown`（危险命令、管道/元字符、敏感路径 `.env`/`.ssh`/密钥等、未识别工具）：默认在开启「遥控直接批准全部终端请求」时允许长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准（短按不误放行）；关闭菜单开关或设置 `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 时立即回退为仅键盘确认（`PreToolUse` 通道下 0ms 瞬时放行给原生界面）。
+- 永不返回永久通配放行；超时、锁定、Secure Input 或断连直接交还原生弹窗。
 
-### Layer B — 交互式编码控制与语音直达
-支持终端与编辑器白名单（Ghostty、Cursor、Antigravity、Claude、ChatGPT / Codex、Orca 等）及可选本地家庭语音 Socket 桥接：
+### Layer B — 16 款交互式终端/编码窗口控制与智能联动语音
+支持 16 款白名单终端与编码应用（Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode）及可选本地家庭语音 Socket 桥接（默认 `auto` 智能联动模式：焦点与辅助功能就绪时听写编码草稿，否则无缝降级至家庭语音，且远场暂停时透明执行后自动恢复原暂停状态）：
 
 | 按键 | 短按 / 默认 | 长按 / 说明 |
 |---|---|---|
-| **Mic** | 按住说话，松开转写并插入草稿（永不自动发送） | 可在菜单栏切为点按免提切换；60s 安全停麦保留草稿 |
-| **Up / Down** | 滚动视图（Ghostty 发 `Shift+PageUp`/`Shift+PageDown` 防误入备用屏历史；可连发） | HUD 打开或进入 TUI 模式时改为上下方向键（不连发） |
+| **Mic** | 按住说话，松开转写并插入草稿（永不自动发送） | 可在菜单栏切为点按免提切换；兼容批次 60s 安全停麦保留草稿 |
+| **Up / Down** | 滚动视图（终端应用发 `Shift+PageUp`/`Shift+PageDown` 防误入备用屏历史；可连发） | HUD 打开或进入 TUI 模式时改为上下方向键（不连发） |
 | **Left / Right** | 仅 HUD 内部切换，或家庭语音模式下切歌 | 不向未打开浮层的前台编码窗口泄漏 |
-| **OK** | HUD 确认；或紧跟草稿插入后 / TUI 箭头模式下发单次 `Return` | Layer A `elevated` 需长按 `>=0.8s` 松开；空闲态不盲发回车 |
-| **Back** | 取消录音 / 关闭 HUD / 退出 TUI 模式；否则发单次 `Esc` | 长按 `>=0.8s` 在终端白名单应用下发 `Ctrl+C` |
+| **OK** | HUD 确认；审批 `low` 单按批准；草稿后 / TUI 模式下发单次 `Return` | Layer A 审批长按 `>=0.8s` 见绿条松开批准（全风险等级可用）；空闲态不盲发回车 |
+| **Back** | 拒绝审批 / 取消录音 / 关闭 HUD / 退出 TUI / 家庭模式退回 `auto`；否则发 `Esc` | 长按 `>=0.8s` 在白名单终端内发 `Ctrl+C`（动态提示当前终端名称） |
 | **Home** | 打开运行中编码应用切换浮层 | — |
 | **YouTube** | 打开预设草稿菜单（`继续` / `跑测试并验证` 等，仅插入草稿） | — |
 | **Netflix** | 切换临时 `↑↓ TUI · OK ↵` 模式（OK/Back/15s 空闲/切窗自动退出） | 长按显示快捷键速查浮窗 |

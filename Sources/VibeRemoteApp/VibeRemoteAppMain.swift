@@ -31,6 +31,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         return "\(home)/.cache/vibe-remote/qualification.json"
     }
     private static let preToolUsePrefKey = "VibeRemotePreToolUseApprovalEnabled"
+    private static let allowAllApprovalsPrefKey = "VibeRemoteAllowAllApprovals"
     private static let workModePrefKey = "VibeRemoteWorkMode"
     private var approvalHookModes: [String: String] = [:]
     private var tickTimer: Timer?
@@ -52,6 +53,8 @@ public final class VibeRemoteAppDelegate: NSObject,
 
         let initialPreToolUse = UserDefaults.standard.object(forKey: Self.preToolUsePrefKey) as? Bool ?? true
         _ = policy.setPreToolUseApprovalEnabled(initialPreToolUse)
+        let initialAllowAll = UserDefaults.standard.object(forKey: Self.allowAllApprovalsPrefKey) as? Bool ?? true
+        policy.allowAllRemoteApprovals = initialAllowAll
         let savedWorkModeRaw = UserDefaults.standard.string(forKey: Self.workModePrefKey)
         let initialWorkMode = savedWorkModeRaw.flatMap(RemoteWorkMode.init(rawValue:)) ?? .auto
         policy.workMode = initialWorkMode
@@ -194,6 +197,11 @@ public final class VibeRemoteAppDelegate: NSObject,
         preToolItem.target = self
         menu.addItem(preToolItem)
 
+        let allowAllTitle = policy.allowAllRemoteApprovals ? "✓ 遥控直接批准全部终端请求（高危长按 OK）" : "遥控直接批准全部终端请求（高危长按 OK）"
+        let allowAllItem = NSMenuItem(title: allowAllTitle, action: #selector(toggleAllowAllApprovals), keyEquivalent: "")
+        allowAllItem.target = self
+        menu.addItem(allowAllItem)
+
         let logOptInTitle = policy.logRecoveryLayerBOptIn ? "✓ 已允许日志恢复批次控制交互按键" : "允许日志恢复批次控制交互按键"
         let logItem = NSMenuItem(title: logOptInTitle, action: #selector(toggleLogRecoveryOptIn), keyEquivalent: "")
         logItem.target = self
@@ -282,6 +290,14 @@ public final class VibeRemoteAppDelegate: NSObject,
         rebuildMenu()
     }
 
+    @objc private func toggleAllowAllApprovals() {
+        policy.allowAllRemoteApprovals.toggle()
+        UserDefaults.standard.set(policy.allowAllRemoteApprovals, forKey: Self.allowAllApprovalsPrefKey)
+        let toast = policy.allowAllRemoteApprovals ? "✓ 已授权遥控直接批准全部终端请求" : "已切换为仅低/中风险可遥控批准"
+        hud.refresh(policy: policy, toast: toast)
+        rebuildMenu()
+    }
+
     @objc private func showStatusFromMenu() {
         showStatusHUD(prefix: "VibeRemote 运行中")
     }
@@ -347,6 +363,12 @@ public final class VibeRemoteAppDelegate: NSObject,
         for ev in gestureEvents {
             let res = policy.handleGesture(ev)
             applyEffects(res.effects)
+        }
+        if case .approval(let req) = policy.overlay {
+            let rem = max(0, Int(ceil(req.expiresAt - ProcessInfo.processInfo.systemUptime)))
+            if hud.model.approvalRemainingSeconds != rem {
+                hud.model.approvalRemainingSeconds = rem
+            }
         }
     }
 
@@ -711,6 +733,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             "battery": batteryLevel ?? NSNull(),
             "accessibility_trusted": axTrusted,
             "pre_tool_use_enabled": policy.preToolUseApprovalEnabled,
+            "allow_all_approvals": policy.allowAllRemoteApprovals,
             "catalog_count": policy.catalog.count,
             "last_voice_event": lastVoiceEvent,
             "log_path": "\(home)/Library/Logs/VibeRemote/vibe-remote.log"
@@ -730,7 +753,13 @@ public final class VibeRemoteAppDelegate: NSObject,
             return false
         }
         if hookMode == "pre_tool_use" {
-            return policy.preToolUseApprovalEnabled && hidMonitor.isSeized
+            guard policy.preToolUseApprovalEnabled && hidMonitor.isSeized else {
+                return false
+            }
+            if !policy.allowAllRemoteApprovals && (request.risk == .destructive || request.risk == .unknown) {
+                return false
+            }
+            return true
         }
         return true
     }

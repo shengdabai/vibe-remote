@@ -238,8 +238,8 @@ def install_claude(path: Path) -> str:
         "hooks": [
             {
                 "type": "command",
-                "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source claude',
-                "timeout": 30,
+                "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source claude --timeout 50',
+                "timeout": 55,
             }
         ],
     }
@@ -261,9 +261,9 @@ def install_codex(path: Path) -> str:
     desired = {
         "hooks": [
             {
-                "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source codex',
+                "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source codex --timeout 50',
                 "statusMessage": "Waiting for VibeRemote G9N9N approval",
-                "timeout": 30,
+                "timeout": 55,
                 "type": "command",
             }
         ],
@@ -284,12 +284,12 @@ def install_codex(path: Path) -> str:
 
 def install_agy(path: Path) -> str:
     desired_group = {
-        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|call_mcp_tool",
         "hooks": [
             {
                 "type": "command",
-                "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source agy --timeout 12',
-                "timeout": 20,
+                "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source agy --timeout 45',
+                "timeout": 55,
             }
         ],
     }
@@ -311,8 +311,8 @@ def install_agy(path: Path) -> str:
 
 def install_cursor(path: Path) -> str:
     desired = {
-        "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source cursor --timeout 12',
-        "timeout": 20,
+        "command": f'/usr/bin/python3 "{HOOK_SCRIPT}" --source cursor --timeout 45',
+        "timeout": 55,
     }
 
     def mutate(data: dict) -> tuple[str, bool]:

@@ -109,13 +109,69 @@ def _contains_sensitive_path(strings: list[str], base_dirs: list[str] | None = N
 
 
 def _is_safe_read_only_bash(tokens: list[str]) -> bool:
-    """Strictly validates zero-config read-only commands and flags; rejects git/mutating commands."""
+    """Validates read-only commands without mutating or destructive flags."""
     if not tokens:
         return False
-    if tokens in (["pwd"], ["ls"], ["ls", "-la"], ["ls", "-l"]):
+    cmd = tokens[0]
+    args = tokens[1:]
+    if cmd in ("pwd", "whoami", "date"):
+        return len(args) == 0
+    if cmd == "uname":
+        return all(a in ("-a", "-m", "-n", "-p", "-r", "-s", "-v") for a in args)
+    if cmd == "which":
+        return len(args) == 1 and bool(re.fullmatch(r"[A-Za-z0-9._-]+", args[0]))
+    if cmd == "ls":
+        return all(
+            (not a.startswith("-")) or a in ("-l", "-a", "-la", "-al", "-h", "-lh", "-hl", "-1", "-F", "-G")
+            for a in args
+        )
+    if cmd in ("wc", "cat", "head", "tail", "rg"):
+        return not any(a in ("-i", "--in-place") for a in args)
+    if cmd == "git" and args:
+        sub = args[0]
+        rest = args[1:]
+        if sub == "status":
+            return all(a in ("-s", "--short", "-b", "--branch", "-sb", "--porcelain", "-u", "-uno") or not a.startswith("-") for a in rest)
+        if sub in ("log", "show", "rev-parse"):
+            return True
+        if sub == "diff":
+            return not any(a == "--output" or a.startswith("--output=") for a in rest)
+        if sub == "branch":
+            forbidden = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--force", "--move", "--copy"}
+            return not any(a in forbidden for a in rest)
+    return False
+
+
+def _is_standard_dev_bash(tokens: list[str]) -> bool:
+    """Validates common non-destructive dev/build/test/git-local commands as elevated."""
+    if not tokens:
+        return False
+    cmd = tokens[0]
+    args = tokens[1:]
+    forbidden_flags = {"-rf", "-fr", "--force", "-f", "--hard", "--delete", "-D"}
+    if any(a in forbidden_flags for a in args):
+        return False
+    if cmd == "swift" and args and args[0] in ("test", "build", "package"):
         return True
-    if len(tokens) == 2 and tokens[0] == "which" and re.fullmatch(r"[A-Za-z0-9._-]+", tokens[1]):
+    if cmd in ("pytest", "make"):
         return True
+    if cmd in ("python", "python3") and len(args) >= 2 and args[0] == "-m" and args[1] in ("unittest", "pytest"):
+        return True
+    if cmd in ("npm", "pnpm", "yarn", "bun") and args and args[0] in ("test", "run", "build", "lint", "check", "typecheck", "dev"):
+        return True
+    if cmd == "cargo" and args and args[0] in ("test", "build", "check", "clippy", "fmt"):
+        return True
+    if cmd == "go" and args and args[0] in ("test", "build", "vet", "fmt"):
+        return True
+    if cmd in ("mkdir", "touch", "cp"):
+        return True
+    if cmd == "git" and args:
+        sub = args[0]
+        rest = args[1:]
+        if sub in ("add", "commit", "fetch", "checkout", "switch"):
+            return True
+        if sub == "stash" and not any(a in ("drop", "clear") for a in rest):
+            return True
     return False
 
 
@@ -222,15 +278,11 @@ def classify_risk(payload: dict) -> tuple[str, str, str]:
         display_summary = str(tool_input)
     display_summary = str(display_summary)
 
-    # 1. Any sensitive path (including bare relative files or symlinks) -> destructive (keyboard-only)
+    # 1. Any sensitive path (including bare relative files or symlinks) -> destructive
     if _contains_sensitive_path(all_strings, base_dirs=base_dirs):
         return tool_name, display_summary, "destructive"
 
-    # 2. If full serialized input exceeds HUD safe display budget -> keyboard-only
-    if len(full_serialized) > 300:
-        return tool_name, display_summary[:300], "unknown"
-
-    # 2b. External / MCP tools never match built-in read-only allowlist (prevent name collisions like MCP "Read")
+    # 2. External / MCP tools: classify as elevated (sensitive paths already checked above)
     if (
         payload.get("_is_mcp")
         or payload.get("hook_event_name") == "beforeMCPExecution"
@@ -238,7 +290,8 @@ def classify_risk(payload: dict) -> tuple[str, str, str]:
         or tool_name == "call_mcp_tool"
         or tool_name.startswith("mcp__")
     ):
-        return tool_name, display_summary, "unknown"
+        mcp_summary = display_summary if display_summary.startswith("[MCP] ") else f"[MCP] {display_summary}"
+        return tool_name, mcp_summary, "elevated"
 
     # 3. Read-only tools (must carry explicit non-empty path/query/pattern target in dict)
     if tool_name in LOW_RISK_TOOLS:
@@ -257,7 +310,7 @@ def classify_risk(payload: dict) -> tuple[str, str, str]:
     if tool_name in ELEVATED_FILE_TOOLS:
         return tool_name, display_summary, "elevated"
 
-    # 5. Shell / Bash: fail-closed strict command+flag allowlist! Also tokenize operands for symlink check.
+    # 5. Shell / Bash: parse operands safely; read-only -> low, standard dev -> elevated, other/meta -> destructive
     if tool_name in SHELL_TOOLS:
         raw_cmd = _extract_shell_command(tool_input)
         if isinstance(raw_cmd, list):
@@ -284,6 +337,8 @@ def classify_risk(payload: dict) -> tuple[str, str, str]:
         if _contains_sensitive_path(tokens, base_dirs=base_dirs):
             return tool_name, cmd_display, "destructive"
         if _is_safe_read_only_bash(tokens):
+            return tool_name, cmd_display, "low"
+        if _is_standard_dev_bash(tokens):
             return tool_name, cmd_display, "elevated"
         return tool_name, cmd_display, "destructive"
 
@@ -464,9 +519,10 @@ def request_remote_decision(
             return {"decision": "ask", "reason": "VibeRemote daemon unavailable"}
         return None
 
-    # In PreToolUse mode (Antigravity / Cursor), never block destructive/unknown commands waiting on IPC:
-    # return explicit fail-safe prompt decision in 0ms so the agent's native UI handles confirmation.
-    if mode == "pre_tool_use" and risk not in ("low", "elevated"):
+    strict_keyboard_only = os.environ.get("VIBE_REMOTE_STRICT_KEYBOARD_ONLY") == "1"
+
+    # When strict keyboard-only mode is requested, return 0ms passthrough for destructive/unknown in PreToolUse mode.
+    if strict_keyboard_only and mode == "pre_tool_use" and risk not in ("low", "elevated"):
         if source == "agy":
             return {"decision": "force_ask", "reason": "High-risk/unknown tool requires keyboard confirmation"}
         return None
@@ -495,7 +551,7 @@ def request_remote_decision(
             return agy_ask
         if decision not in ("allow", "deny"):
             return agy_ask
-        if decision == "allow" and risk not in ("low", "elevated"):
+        if decision == "allow" and strict_keyboard_only and risk not in ("low", "elevated"):
             return {"decision": "force_ask", "reason": "High-risk/unknown tool requires keyboard confirmation"} if source == "agy" else None
         return format_source_output(decision, source)
     except (OSError, json.JSONDecodeError):
@@ -542,7 +598,7 @@ def main():
             print(json.dumps({"decision": "force_ask", "reason": "Invalid hook payload"}))
         return
 
-    default_timeout = 12.0 if SOURCE_HOOK_MODES.get(args.source) == "pre_tool_use" else 25.0
+    default_timeout = 45.0 if SOURCE_HOOK_MODES.get(args.source) == "pre_tool_use" else 50.0
     timeout = args.timeout if args.timeout is not None else float(os.environ.get("VIBE_REMOTE_HOOK_TIMEOUT", str(default_timeout)))
     out = request_remote_decision(payload, socket_path=sock_path, timeout_seconds=timeout, source=args.source)
     if out is not None:

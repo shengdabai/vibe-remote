@@ -145,7 +145,8 @@ final class GestureAndPolicyTests: XCTestCase {
         }
         XCTAssertTrue(approved3)
 
-        // 6. Destructive request NEVER remotely approved
+        // 6. Strict mode (allowAllRemoteApprovals == false) blocks destructive/unknown remote approval
+        policy.allowAllRemoteApprovals = false
         let req4 = ApprovalRequest(requestID: "req-4", sessionID: "s1", toolName: "Bash", summary: "rm -rf /tmp/x", risk: .destructive, createdAt: now, expiresAt: now + 20)
         _ = policy.presentApprovalRequest(req4)
         for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
@@ -154,6 +155,57 @@ final class GestureAndPolicyTests: XCTestCase {
         for ev in fsm.applySnapshot([], source: .iohid) {
             XCTAssertFalse(policy.handleGesture(ev).effects.contains(.resolveApproval(requestID: "req-4", decision: .allow)))
         }
+        _ = policy.expireOrWithdrawApproval(requestID: "req-4")
+
+        // 7. Full-terminal approval mode (default allowAllRemoteApprovals == true):
+        //    short press OK does NOT approve destructive/unknown, while fresh hold OK >= 0.80s sets isApprovalHoldReady and approves on release
+        policy.allowAllRemoteApprovals = true
+        let req5 = ApprovalRequest(requestID: "req-5", sessionID: "s1", toolName: "Bash", summary: "rm -rf /tmp/x", risk: .destructive, createdAt: now, expiresAt: now + 20)
+        _ = policy.presentApprovalRequest(req5)
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.10
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            XCTAssertFalse(policy.handleGesture(ev).effects.contains(.resolveApproval(requestID: "req-5", decision: .allow)))
+        }
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        XCTAssertTrue(policy.isApprovalHoldReady)
+        var approved5 = false
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            if policy.handleGesture(ev).effects.contains(.resolveApproval(requestID: "req-5", decision: .allow)) {
+                approved5 = true
+            }
+        }
+        XCTAssertTrue(approved5)
+        XCTAssertFalse(policy.isApprovalHoldReady)
+
+        // 8. Holding OK >= 0.80s on a low-risk request also approves cleanly
+        now += 0.10
+        let req6 = ApprovalRequest(requestID: "req-6", sessionID: "s1", toolName: "Read", summary: "README.md", risk: .low, createdAt: now, expiresAt: now + 20)
+        _ = policy.presentApprovalRequest(req6)
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        var approved6 = false
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            if policy.handleGesture(ev).effects.contains(.resolveApproval(requestID: "req-6", decision: .allow)) {
+                approved6 = true
+            }
+        }
+        XCTAssertTrue(approved6)
+
+        // 9. Expanded catalog covers all 16 terminals/IDEs and Ctrl+C toast names the active terminal
+        XCTAssertEqual(AppSurfaceProfile.defaultCatalog.count, 16)
+        for bid in ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.github.wez.wezterm", "net.kovidgoyal.kitty", "com.microsoft.VSCode", "dev.zed.Zed", "com.apple.dt.Xcode"] {
+            XCTAssertNotNil(AppSurfaceProfile.defaultCatalog[bid], "Missing \(bid)")
+        }
+        let appleTerm = TargetSnapshot(bundleID: "com.apple.Terminal", pid: 7777, windowTitle: "zsh", focusedElementFingerprint: "AXTextArea||", focusResolved: true, isSecureField: false)
+        _ = policy.updateTarget(appleTerm)
+        let ctrlCRes = policy.handleGesture(.longPressTriggered(button: .back, threshold: 0.80, source: .iohid, generation: fsm.currentGeneration))
+        XCTAssertTrue(ctrlCRes.effects.contains(.sendCtrlC(target: appleTerm)))
+        XCTAssertTrue(ctrlCRes.effects.contains(.showToast(message: "⌃C 中断 → Terminal")))
     }
 
     func testConfirmedInsertionRequiredBeforeArmingReturnAndABAValidation() {

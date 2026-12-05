@@ -13,6 +13,9 @@ public final class HUDStateModel: ObservableObject {
     @Published public var toastMessage: String?
     @Published public var overlay: OverlayMode = .none
     @Published public var pendingApprovalCount: Int = 0
+    @Published public var approvalRemainingSeconds: Int = 0
+    @Published public var approvalHoldReady: Bool = false
+    @Published public var allowAllRemoteApprovals: Bool = true
     @Published public var targetName: String = "未聚焦编码窗口"
 }
 
@@ -102,6 +105,14 @@ struct HUDOverlayView: View {
                             .padding(.vertical, 2)
                             .background(Color.accentColor.opacity(0.18), in: Capsule())
                     }
+                    if model.approvalRemainingSeconds > 0 {
+                        Text("\(model.approvalRemainingSeconds)s")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(model.approvalRemainingSeconds <= 5 ? .red : .secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                    }
                     Text(riskBadge(req.risk))
                         .font(.system(size: 10, weight: .bold))
                         .padding(.horizontal, 6)
@@ -116,9 +127,15 @@ struct HUDOverlayView: View {
                 Text(req.summary)
                     .font(.system(size: 11, design: .monospaced))
                     .fixedSize(horizontal: false, vertical: true)
-                Text(approvalHint(req.risk))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                if model.approvalHoldReady {
+                    Text("✓ 已达长按阈值，松开 OK 即批准")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.green)
+                } else {
+                    Text(approvalHint(req.risk))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(8)
             .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
@@ -174,7 +191,7 @@ struct HUDOverlayView: View {
                     .font(.system(size: 11, weight: .bold))
                 Text("Mic：编码/家居自动分流（说“助手…”直达家居）")
                     .font(.system(size: 11))
-                Text("OK：发草稿/确认 · Back：取消/Esc（长按 Ctrl+C）")
+                Text("OK：短按批低危 / 长按≥0.8s批全部审批 / 发草稿 · Back：取消/Esc（长按 Ctrl+C）")
                     .font(.system(size: 11))
                 Text("Input：切家庭模式（长按快捷指令）· 音量/Mute/Power：控家居")
                     .font(.system(size: 11))
@@ -213,9 +230,12 @@ struct HUDOverlayView: View {
 
     private func approvalHint(_ risk: ApprovalRiskLevel) -> String {
         switch risk {
-        case .low: return "原生 OK 单按批准 · Back 拒绝"
-        case .elevated: return "原生 OK 长按 ≥0.8s 后松开批准 · Back 拒绝"
-        case .destructive, .unknown: return "禁止遥控批准，请回键盘确认 · Back 可拒绝"
+        case .low: return "短按 OK 批准（长按亦可）· Back 拒绝"
+        case .elevated: return "长按 OK ≥0.8s 松开批准 · Back 拒绝"
+        case .destructive, .unknown:
+            return model.allowAllRemoteApprovals
+                ? "高危确认：长按 OK ≥0.8s 松开批准 · Back 拒绝"
+                : "禁止遥控批准，请回键盘确认 · Back 可拒绝"
         }
     }
 }
@@ -251,6 +271,13 @@ public final class HUDPanelController {
         model.workMode = policy.workMode
         model.overlay = policy.overlay
         model.pendingApprovalCount = policy.pendingApprovalQueue.count
+        model.approvalHoldReady = policy.isApprovalHoldReady
+        model.allowAllRemoteApprovals = policy.allowAllRemoteApprovals
+        if case .approval(let req) = policy.overlay {
+            model.approvalRemainingSeconds = max(0, Int(ceil(req.expiresAt - ProcessInfo.processInfo.systemUptime)))
+        } else {
+            model.approvalRemainingSeconds = 0
+        }
         if let toast {
             model.toastMessage = toast
             toastClearWorkItem?.cancel()
