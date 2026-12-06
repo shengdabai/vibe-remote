@@ -19,11 +19,16 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
 try:
     from .ir_protocols import (
+        PANASONIC_MODELS,
         encode_aux_ac_ir,
         encode_panasonic_ac_ir,
         encode_xiaomi_tv_ir,
@@ -31,6 +36,7 @@ try:
 except ImportError:  # Executed directly as script
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from ir_protocols import (  # type: ignore
+        PANASONIC_MODELS,
         encode_aux_ac_ir,
         encode_panasonic_ac_ir,
         encode_xiaomi_tv_ir,
@@ -60,10 +66,14 @@ CHINESE_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "�
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "android_ir_serial": "",
+    "power_target": "ac_aux",
     "tv": {
         "subnet": "192.168.1",
+        "subnets": ["192.168.1"],
         "port": 5555,
         "model": "",
+        "miremote_name": "智能电视",
+        "ir_backend": "",
         "streams": {"primary": "DesktopHost", "secondary": "LaptopHost"},
         "stream_app": "Desktop",
         "ir_wake": True,
@@ -103,22 +113,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ac_panasonic_1": {
             "name": "松下空调 1",
             "brand": "panasonic",
+            "ir_model": "dke",
             "backend": "android_ir",
+            "miremote_name": "松下空调 1",
             "mijia_did": "",
             "default_mode": "cool",
             "default_temp": 26,
-            "aliases": ["松下1", "松下一", "松下空调1", "松下一号", "松下1号", "主卧空调", "卧室空调", "松下空调", "松下"],
+            "aliases": ["松下空调1", "松下一号", "松下1号", "松下1", "松下一", "房间a空调", "房间 a 空调", "卧室空调", "松下空调", "松下"],
         },
         "ac_panasonic_2": {
             "name": "松下空调 2",
             "brand": "panasonic",
+            "ir_model": "dke",
             "backend": "android_ir",
+            "miremote_name": "松下空调 2",
             "mijia_did": "",
             "default_mode": "cool",
             "default_temp": 26,
-            "aliases": ["松下2", "松下二", "松下空调2", "松下二号", "松下2号", "次卧空调", "书房空调"],
+            "aliases": ["松下空调2", "松下二号", "松下2号", "松下2", "松下二", "房间b空调", "房间 b 空调", "书房空调"],
         },
     },
+    "custom_devices": {},
     "mijia": {
         "auth_path": str(DEFAULT_MIJIA_AUTH_PATH),
     },
@@ -486,11 +501,289 @@ class HomeDevicesController:
 
         raise DeviceError(f"未知屏幕目标：{target}")
 
-    # --- Smart TV (ADB + Android IR) ---
+    # --- Android Mi Remote UI Bridge (com.duokan.phone.remotecontroller) ---
+
+    MIREMOTE_LIST_ACTIVITY = (
+        "com.duokan.phone.remotecontroller/com.xiaomi.mitv.phone.remotecontroller.HoriWidgetMainActivityV2"
+    )
+    MIREMOTE_RES_PREFIX = "com.duokan.phone.remotecontroller:id/"
+
+    def _android_serial_required(self) -> str:
+        serial = str(self.config.get("android_ir_serial") or "").strip()
+        if not serial:
+            raise DeviceError("未配置 Android 设备 ADB 序列号（devices.json -> android_ir_serial）")
+        return serial
+
+    def _adb_miremote_dump(self, serial: str) -> ET.Element:
+        dump_cmd = (
+            "uiautomator dump /sdcard/vr_ui_tmp.xml >/dev/null 2>&1 && "
+            "cat /sdcard/vr_ui_tmp.xml; rm -f /sdcard/vr_ui_tmp.xml"
+        )
+        code, out = self._cmd([ADB_BIN, "-s", serial, "shell", dump_cmd], timeout=8.0)
+        m = re.search(r"(<\?xml.*?</hierarchy>)", out, flags=re.DOTALL)
+        if not m:
+            raise DeviceError("手机万能遥控界面读取失败，请确认手机已解锁并保持 USB 连接")
+        try:
+            return ET.fromstring(m.group(1))
+        except ET.ParseError as exc:
+            raise DeviceError("手机界面结构解析失败") from exc
+
+    @staticmethod
+    def _parse_bounds_center(bounds: str) -> tuple[int, int] | None:
+        m = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds.strip())
+        if not m:
+            return None
+        x1, y1, x2, y2 = (int(m.group(i)) for i in range(1, 5))
+        return ((x1 + x2) // 2, (y1 + y2) // 2)
+
+    @classmethod
+    def _find_ui_node(
+        cls,
+        root: ET.Element,
+        *,
+        resource_id: str | None = None,
+        text: str | None = None,
+        desc: str | None = None,
+    ) -> ET.Element | None:
+        target_id = f"{cls.MIREMOTE_RES_PREFIX}{resource_id}" if (resource_id and ":" not in resource_id) else resource_id
+        for node in root.iter("node"):
+            if target_id and node.attrib.get("resource-id") != target_id:
+                continue
+            if text is not None and node.attrib.get("text", "") != text:
+                continue
+            if desc is not None and node.attrib.get("content-desc", "") != desc:
+                continue
+            return node
+        if text is not None:
+            for node in root.iter("node"):
+                if text in node.attrib.get("text", ""):
+                    return node
+        return None
+
+    def _tap_ui_node(
+        self,
+        serial: str,
+        root: ET.Element,
+        *,
+        resource_id: str | None = None,
+        text: str | None = None,
+        desc: str | None = None,
+        wait_after: float = 0.25,
+    ) -> bool:
+        node = self._find_ui_node(root, resource_id=resource_id, text=text, desc=desc)
+        if node is None:
+            return False
+        center = self._parse_bounds_center(node.attrib.get("bounds", ""))
+        if center is None:
+            return False
+        code, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "input", "tap", str(center[0]), str(center[1])], timeout=4.0)
+        if code != 0:
+            raise DeviceError("手机模拟点击失败")
+        if wait_after > 0:
+            self.sleep(wait_after)
+        return True
+
+    def _open_miremote_panel(self, remote_name: str, *, expected_button_id: str) -> tuple[str, ET.Element]:
+        serial = self._android_serial_required()
+        self._cmd([ADB_BIN, "-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=4.0)
+
+        code, act_out = self._cmd(
+            [ADB_BIN, "-s", serial, "shell", "dumpsys", "activity", "activities"],
+            timeout=5.0,
+        )
+        resumed = ""
+        for line in act_out.splitlines():
+            if "ResumedActivity" in line:
+                resumed = line
+                break
+
+        if "com.duokan.phone.remotecontroller" in resumed and "HoriWidgetMainActivityV2" not in resumed:
+            root = self._adb_miremote_dump(serial)
+            title_node = self._find_ui_node(root, resource_id="tv_title")
+            btn_node = self._find_ui_node(root, resource_id=expected_button_id)
+            if title_node is not None and btn_node is not None and remote_name in title_node.attrib.get("text", ""):
+                return serial, root
+
+        launch_code, _ = self._cmd(
+            [ADB_BIN, "-s", serial, "shell", "am", "start", "-W", "-n", self.MIREMOTE_LIST_ACTIVITY],
+            timeout=6.0,
+        )
+        if launch_code != 0:
+            raise DeviceError("无法打开手机上的万能遥控 App")
+        self.sleep(0.5)
+        list_root = self._adb_miremote_dump(serial)
+        if not self._tap_ui_node(serial, list_root, text=remote_name, wait_after=0.75):
+            raise DeviceError(f"在手机万能遥控里未找到「{remote_name}」")
+        panel_root = self._adb_miremote_dump(serial)
+        if self._find_ui_node(panel_root, resource_id=expected_button_id) is None:
+            raise DeviceError(f"打开「{remote_name}」面板失败，请检查手机屏幕是否已解锁")
+        return serial, panel_root
+
+    @classmethod
+    def _read_ac_ui_state(cls, root: ET.Element) -> dict[str, Any]:
+        pwr_node = cls._find_ui_node(root, resource_id="ac_command_power")
+        pwr_desc = pwr_node.attrib.get("content-desc", "") if pwr_node is not None else ""
+        deg_node = cls._find_ui_node(root, resource_id="ac_state_degree")
+        mode_node = cls._find_ui_node(root, resource_id="ac_state_model")
+        fan_node = cls._find_ui_node(root, resource_id="ac_state_wind_speed")
+        sweep_node = cls._find_ui_node(root, resource_id="ac_state_sweep_wind")
+        if "打开" in pwr_desc:
+            is_on = True
+        elif "关闭" in pwr_desc:
+            is_on = False
+        else:
+            is_on = deg_node is not None and bool(deg_node.attrib.get("text", "").strip())
+        deg_txt = deg_node.attrib.get("text", "").strip() if deg_node is not None else ""
+        temp_val = int(deg_txt) if deg_txt.isdigit() else None
+        return {
+            "power": is_on,
+            "mode_text": mode_node.attrib.get("text", "").strip() if mode_node is not None else "",
+            "temp": temp_val,
+            "fan_text": fan_node.attrib.get("text", "").strip() if fan_node is not None else "",
+            "sweep_text": sweep_node.attrib.get("text", "").strip() if sweep_node is not None else "",
+        }
+
+    def _miremote_control_ac(
+        self,
+        ac_cfg: dict[str, Any],
+        op: str,
+        *,
+        mode: str | None = None,
+        temp: int | None = None,
+        fan: str | None = None,
+        swing: str | None = None,
+    ) -> dict[str, Any]:
+        remote_name = str(ac_cfg.get("miremote_name") or ac_cfg["name"])
+        dev_name = str(ac_cfg["name"])
+        serial, root = self._open_miremote_panel(remote_name, expected_button_id="ac_command_power")
+        ui = self._read_ac_ui_state(root)
+
+        if op == "toggle":
+            if not self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.45):
+                raise DeviceError(f"{dev_name} 电源按钮未响应")
+            root = self._adb_miremote_dump(serial)
+            ui = self._read_ac_ui_state(root)
+            if not ui["power"]:
+                return {"ok": True, "speech": f"❄️ {dev_name}：已关机", "state": ui}
+            return {
+                "ok": True,
+                "speech": f"❄️ {dev_name}：已开机（{ui['mode_text'] or '制冷'} {ui['temp'] or 26}°C）",
+                "state": ui,
+            }
+
+        if op == "off":
+            if ui["power"]:
+                self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
+            else:
+                self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
+                self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
+            return {"ok": True, "speech": f"❄️ {dev_name}：已关机", "state": {"power": False}}
+
+        if not ui["power"]:
+            if not self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.45):
+                raise DeviceError(f"{dev_name} 开机失败")
+            root = self._adb_miremote_dump(serial)
+            ui = self._read_ac_ui_state(root)
+
+        if mode is not None:
+            want_label = _mode_label(mode)
+            for _ in range(5):
+                if ui["mode_text"] == want_label:
+                    break
+                if not self._tap_ui_node(serial, root, resource_id="ac_command_model", wait_after=0.30):
+                    break
+                root = self._adb_miremote_dump(serial)
+                ui = self._read_ac_ui_state(root)
+
+        if op == "temp_up":
+            self._tap_ui_node(serial, root, resource_id="ac_command_heat_up", wait_after=0.25)
+            root = self._adb_miremote_dump(serial)
+            ui = self._read_ac_ui_state(root)
+        elif op == "temp_down":
+            self._tap_ui_node(serial, root, resource_id="ac_command_heat_down", wait_after=0.25)
+            root = self._adb_miremote_dump(serial)
+            ui = self._read_ac_ui_state(root)
+        elif temp is not None:
+            cur_t = ui["temp"]
+            if cur_t is not None:
+                delta = max(-16, min(16, int(temp) - cur_t))
+                btn_id = "ac_command_heat_up" if delta > 0 else "ac_command_heat_down"
+                for _ in range(abs(delta)):
+                    self._tap_ui_node(serial, root, resource_id=btn_id, wait_after=0.14)
+                if delta != 0:
+                    self.sleep(0.20)
+                    root = self._adb_miremote_dump(serial)
+                    ui = self._read_ac_ui_state(root)
+
+        if fan is not None:
+            fan_map = {"auto": "自动", "low": "低", "medium": "中", "high": "高"}
+            if fan == "cycle" or fan not in fan_map:
+                self._tap_ui_node(serial, root, resource_id="ac_command_wind_speed", wait_after=0.30)
+                root = self._adb_miremote_dump(serial)
+                ui = self._read_ac_ui_state(root)
+            else:
+                want_fan = fan_map[fan]
+                for _ in range(4):
+                    if want_fan in ui["fan_text"]:
+                        break
+                    if not self._tap_ui_node(serial, root, resource_id="ac_command_wind_speed", wait_after=0.30):
+                        break
+                    root = self._adb_miremote_dump(serial)
+                    ui = self._read_ac_ui_state(root)
+
+        if swing is not None:
+            if swing == "direct":
+                self._tap_ui_node(serial, root, resource_id="ac_command_wind_direct", wait_after=0.30)
+            elif swing == "off":
+                if any(k in ui["sweep_text"] for k in ("扫风", "上下", "左右")):
+                    self._tap_ui_node(serial, root, resource_id="ac_command_sweep_wind", wait_after=0.30)
+            else:
+                self._tap_ui_node(serial, root, resource_id="ac_command_sweep_wind", wait_after=0.30)
+            root = self._adb_miremote_dump(serial)
+            ui = self._read_ac_ui_state(root)
+
+        parts = [p for p in [ui["mode_text"], f"{ui['temp']}°C" if ui["temp"] else "", ui["fan_text"], ui["sweep_text"]] if p]
+        summary = " · ".join(parts) if parts else "已调节"
+        return {"ok": True, "speech": f"❄️ {dev_name}：{summary}", "state": ui}
+
+    def _miremote_control_tv(self, remote_name: str, op: str) -> dict[str, Any]:
+        btn_map = {
+            "on": ("btn_power", 1, "已发送电视开机信号"),
+            "off": ("btn_power", 1, "已发送电视关机信号"),
+            "power": ("btn_power", 1, "已切换电视电源"),
+            "volume_up": ("btn_volume_up", 3, "电视音量已调大"),
+            "volume_down": ("btn_volume_down", 3, "电视音量已调小"),
+            "mute": ("btn_mute", 1, "已切换电视静音"),
+            "home": ("btn_home", 1, "电视已返回主页"),
+            "back": ("btn_back", 1, "电视已返回"),
+            "menu": ("btn_menu", 1, "已打开电视菜单"),
+            "source": ("btn_source", 1, "已切换电视输入源"),
+            "ok": ("btn_ok", 1, "已确认"),
+            "up": ("btn_dpad_up", 1, "上"),
+            "down": ("btn_dpad_down", 1, "下"),
+            "left": ("btn_dpad_left", 1, "左"),
+            "right": ("btn_dpad_right", 1, "右"),
+        }
+        if op not in btn_map:
+            raise DeviceError(f"电视遥控暂不支持：{op}")
+        btn_id, repeat, speech = btn_map[op]
+        serial, root = self._open_miremote_panel(remote_name, expected_button_id="btn_power")
+        for _ in range(repeat):
+            if not self._tap_ui_node(serial, root, resource_id=btn_id, wait_after=0.18):
+                raise DeviceError(f"电视遥控未找到按钮：{btn_id}")
+        return {"ok": True, "speech": f"📺 {speech}（万能遥控）"}
+
+    # --- Smart TV (ADB + Android Mi Remote + Android IR) ---
 
     def _adb_tv_serial(self, deadline_seconds: float = 3.0) -> str | None:
         tv_cfg = self.config["tv"]
-        subnet = str(tv_cfg.get("subnet") or "192.168.1")
+        primary_subnet = str(tv_cfg.get("subnet") or "192.168.1").strip()
+        raw_subnets = tv_cfg.get("subnets")
+        subnets: list[str] = []
+        for s in ([primary_subnet] + (list(raw_subnets) if isinstance(raw_subnets, list) else [])):
+            ss = str(s or "").strip()
+            if ss and ss not in subnets:
+                subnets.append(ss)
         port = int(tv_cfg.get("port") or 5555)
         model = str(tv_cfg.get("model") or "").strip()
 
@@ -501,7 +794,7 @@ class HomeDevicesController:
             if self.port_open(host, port, 0.3):
                 candidates.append(host)
         if not candidates:
-            hosts = [f"{subnet}.{i}" for i in range(2, 255)]
+            hosts = [f"{sub}.{i}" for sub in subnets for i in range(2, 255)]
             with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
                 results = pool.map(lambda h: self.port_open(h, port, 0.25), hosts)
                 candidates = [h for h, is_open in zip(hosts, results) if is_open]
@@ -537,6 +830,25 @@ class HomeDevicesController:
 
     def handle_tv(self, op: str) -> dict[str, Any]:
         tv_cfg = self.config["tv"]
+        miremote_name = str(tv_cfg.get("miremote_name") or "").strip()
+        ir_backend = str(tv_cfg.get("ir_backend") or "").lower()
+
+        if op == "power":
+            serial = self._adb_tv_serial(deadline_seconds=1.5)
+            if serial:
+                awake = self._tv_awake(serial)
+                self._tv_adb_key(serial, 223 if awake else 224)
+                return {"ok": True, "speech": "📺 智能电视已关机" if awake else "📺 已唤醒智能电视"}
+            if ir_backend == "android_miremote" and miremote_name and self.config.get("android_ir_serial"):
+                return self._miremote_control_tv(miremote_name, "power")
+            if tv_cfg.get("ir_wake", True):
+                freq, pattern = encode_xiaomi_tv_ir("power")
+                self.transmit_android_ir(freq, pattern, "智能电视电源键")
+                return {"ok": True, "speech": "📺 已发送电视电源红外信号"}
+            if miremote_name and self.config.get("android_ir_serial"):
+                return self._miremote_control_tv(miremote_name, "power")
+            raise DeviceError("智能电视未响应且未配置红外唤醒")
+
         if op == "on":
             serial = self._adb_tv_serial(deadline_seconds=2.5)
             if serial:
@@ -545,10 +857,14 @@ class HomeDevicesController:
                     return {"ok": True, "speech": "📺 智能电视已经是开启状态"}
                 self._tv_adb_key(serial, 224)
                 return {"ok": True, "speech": "📺 已通过 ADB 唤醒智能电视"}
+            if ir_backend == "android_miremote" and miremote_name and self.config.get("android_ir_serial"):
+                return self._miremote_control_tv(miremote_name, "on")
             if tv_cfg.get("ir_wake", True):
                 freq, pattern = encode_xiaomi_tv_ir("power")
                 self.transmit_android_ir(freq, pattern, "智能电视开机")
                 return {"ok": True, "speech": "📺 已通过红外发送电视开机信号"}
+            if miremote_name and self.config.get("android_ir_serial"):
+                return self._miremote_control_tv(miremote_name, "on")
             raise DeviceError("智能电视离线且未开启红外开机")
 
         if op == "off":
@@ -558,14 +874,20 @@ class HomeDevicesController:
                     return {"ok": True, "speech": "📺 智能电视已处于待机"}
                 self._tv_adb_key(serial, 223)
                 return {"ok": True, "speech": "📺 智能电视已关机"}
+            if ir_backend == "android_miremote" and miremote_name and self.config.get("android_ir_serial"):
+                return self._miremote_control_tv(miremote_name, "off")
             if tv_cfg.get("ir_wake", True):
                 freq, pattern = encode_xiaomi_tv_ir("power")
                 self.transmit_android_ir(freq, pattern, "智能电视电源键")
                 return {"ok": True, "speech": "📺 电视未连 Wi-Fi，已发送红外电源键"}
+            if miremote_name and self.config.get("android_ir_serial"):
+                return self._miremote_control_tv(miremote_name, "off")
             raise DeviceError("智能电视未响应，可能已关机")
 
-        serial = self._adb_tv_serial(deadline_seconds=3.0)
+        serial = self._adb_tv_serial(deadline_seconds=2.5)
         if not serial:
+            if miremote_name and op in ("volume_up", "volume_down", "mute", "home", "back", "menu", "source", "ok", "up", "down", "left", "right"):
+                return self._miremote_control_tv(miremote_name, op)
             raise DeviceError("智能电视未响应（请先按开机唤醒电视）")
 
         if op == "volume_up":
@@ -628,16 +950,23 @@ class HomeDevicesController:
             return {"ok": True, "speech": f"❄️ {dev_name} 已关机（米家）"}
         return {"ok": True, "speech": f"❄️ {dev_name}：{_mode_label(mode)} {temp}°C（米家）"}
 
-    def handle_ac(self, ac_id: str, op: str, mode: str | None = None, temp: int | None = None) -> dict[str, Any]:
+    def handle_ac(
+        self,
+        ac_id: str,
+        op: str,
+        mode: str | None = None,
+        temp: int | None = None,
+        fan: str | None = None,
+        swing: str | None = None,
+    ) -> dict[str, Any]:
         if ac_id == "ac_all":
             if op != "off" and op != "on":
                 raise DeviceError("全部空调暂支持一键开机或一键关机")
             results = []
-            for key in ("ac_aux", "ac_panasonic_1", "ac_panasonic_2"):
-                if key in self.config["air_conditioners"]:
-                    res = self.handle_ac(key, op, mode=mode, temp=temp)
-                    results.append(res)
-                    self.sleep(0.25)
+            for key in self.config["air_conditioners"]:
+                res = self.handle_ac(key, op, mode=mode, temp=temp, fan=fan, swing=swing)
+                results.append(res)
+                self.sleep(0.25)
             verb = "关闭" if op == "off" else "开启"
             return {"ok": True, "speech": f"❄️ 已向 {len(results)} 台空调发送{verb}指令"}
 
@@ -645,7 +974,7 @@ class HomeDevicesController:
         if ac_id not in acs:
             raise DeviceError(f"未找到空调配置：{ac_id}")
         ac_cfg = acs[ac_id]
-        brand = str(ac_cfg["brand"]).lower()
+        brand = str(ac_cfg.get("brand") or "").lower()
         name = str(ac_cfg["name"])
         max_temp = 32 if brand == "aux" else 30
 
@@ -655,7 +984,9 @@ class HomeDevicesController:
 
         if op == "off":
             power = False
-        elif op == "on":
+        elif op == "toggle":
+            power = not bool(cur_state.get("power", False))
+        elif op in ("on", "fan_speed", "swing"):
             power = True
         elif op in ("cool", "heat", "auto", "dry", "fan"):
             power = True
@@ -674,39 +1005,134 @@ class HomeDevicesController:
         else:
             raise DeviceError(f"不支持空调操作：{op}")
 
-        if op != "off" and temp is not None:
+        if op not in ("off", "toggle") and temp is not None:
             cur_temp = max(16, min(max_temp, int(temp)))
 
         backend = str(ac_cfg.get("backend") or "android_ir").lower()
+        requested_mode = mode or (op if op in ("cool", "heat", "auto", "dry", "fan") else None)
+        if backend == "android_miremote":
+            res = self._miremote_control_ac(ac_cfg, op, mode=requested_mode, temp=temp, fan=fan, swing=swing)
+            st = res.get("state") or {}
+            self.state["ac"][ac_id] = {
+                "power": bool(st.get("power", power)),
+                "mode": requested_mode or cur_mode,
+                "temp": st.get("temp") or cur_temp,
+            }
+            self.state["last_ac"] = ac_id
+            self._save_state()
+            return res
+
         if backend == "mijia":
             res = self._mijia_control_ac(ac_cfg, op, {"power": power, "mode": cur_mode, "temp": cur_temp})
             self.state["ac"][ac_id] = {"power": power, "mode": cur_mode, "temp": cur_temp}
+            self.state["last_ac"] = ac_id
             self._save_state()
             return res
 
         if brand == "aux":
             freq, pattern = encode_aux_ac_ir(power=power, mode=cur_mode, temp=cur_temp)
         elif brand == "panasonic":
-            freq, pattern = encode_panasonic_ac_ir(power=power, mode=cur_mode, temp=cur_temp)
+            ir_model = str(ac_cfg.get("ir_model") or "dke")
+            freq, pattern = encode_panasonic_ac_ir(power=power, mode=cur_mode, temp=cur_temp, model=ir_model)
         else:
             raise DeviceError(f"不支持的空调品牌协议：{brand}")
 
         self.transmit_android_ir(freq, pattern, name)
         self.state["ac"][ac_id] = {"power": power, "mode": cur_mode, "temp": cur_temp}
+        self.state["last_ac"] = ac_id
         self._save_state()
         if not power:
             return {"ok": True, "speech": f"❄️ 已发送红外：{name} 关机"}
         return {"ok": True, "speech": f"❄️ 已发送红外：{name} {_mode_label(cur_mode)} {cur_temp}°C"}
 
+    # --- Generic Custom Devices Registry (HTTP Webhook / Raw IR / Android Mi Remote) ---
+
+    def handle_custom_device(self, dev_id: str, op: str) -> dict[str, Any]:
+        custom = self.config.get("custom_devices") or {}
+        if dev_id not in custom:
+            raise DeviceError(f"未找到自定义设备：{dev_id}")
+        cfg = custom[dev_id]
+        name = str(cfg.get("name") or dev_id)
+        backend = str(cfg.get("backend") or "http_webhook").lower()
+        actions = cfg.get("actions") or {}
+        payload = actions.get(op)
+        if not isinstance(payload, dict):
+            raise DeviceError(f"{name} 未配置操作：{op}")
+
+        if backend == "raw_ir":
+            freq = int(payload.get("freq") or 38000)
+            pattern = [int(x) for x in (payload.get("pattern") or [])]
+            if not pattern:
+                raise DeviceError(f"{name} 缺少红外 pattern")
+            self.transmit_android_ir(freq, pattern, name)
+            return {"ok": True, "speech": f"📡 {name}：{op}"}
+
+        if backend == "android_miremote":
+            remote_name = str(payload.get("remote_name") or cfg.get("miremote_name") or name)
+            btn_id = payload.get("button_id")
+            btn_text = payload.get("button_text")
+            btn_desc = payload.get("button_desc")
+            expected = str(btn_id or cfg.get("expected_button_id") or "btn_power")
+            serial, root = self._open_miremote_panel(remote_name, expected_button_id=expected)
+            if not self._tap_ui_node(serial, root, resource_id=btn_id, text=btn_text, desc=btn_desc, wait_after=0.25):
+                raise DeviceError(f"{name} 找不到按钮：{btn_id or btn_text or btn_desc}")
+            return {"ok": True, "speech": f"📱 {name}：{op}"}
+
+        if backend == "http_webhook":
+            url = str(payload.get("url") or "").strip()
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise DeviceError(f"{name} 的 webhook URL 无效")
+            method = str(payload.get("method") or "POST").upper()
+            if method not in ("GET", "POST", "PUT"):
+                raise DeviceError(f"不支持的 HTTP 方法：{method}")
+            headers = {str(k): str(v) for k, v in (payload.get("headers") or {}).items()}
+            body = payload.get("body")
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode("utf-8") if isinstance(body, (dict, list)) else str(body).encode("utf-8")
+                headers.setdefault("Content-Type", "application/json")
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    if not (200 <= resp.status < 300):
+                        raise DeviceError(f"{name} HTTP 返回状态 {resp.status}")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise DeviceError(f"{name} 网络请求失败：{type(exc).__name__}") from exc
+            speech = str(payload.get("speech") or f"🏠 {name}：{op}")
+            return {"ok": True, "speech": speech}
+
+        raise DeviceError(f"{name} 不支持后端类型：{backend}")
+
     # --- Unified Action Dispatch & Voice Parser ---
 
-    def execute_action(self, target: str, op: str, mode: str | None = None, temp: int | None = None, value: int | None = None) -> dict[str, Any]:
+    def execute_action(
+        self,
+        target: str,
+        op: str,
+        mode: str | None = None,
+        temp: int | None = None,
+        value: int | None = None,
+        fan: str | None = None,
+        swing: str | None = None,
+    ) -> dict[str, Any]:
+        if target == "power":
+            default_ac = str(self.config.get("power_target") or next(iter(self.config["air_conditioners"]), "ac_aux"))
+            if default_ac in self.config["air_conditioners"]:
+                return self.handle_ac(default_ac, op, mode=mode, temp=temp, fan=fan, swing=swing)
+            if default_ac == "tv":
+                return self.handle_tv(op)
+            if default_ac in (self.config.get("custom_devices") or {}):
+                return self.handle_custom_device(default_ac, op)
+            raise DeviceError(f"未知电源目标：{default_ac}")
         if target == "tv":
             return self.handle_tv(op)
         if target in ("primary", "secondary", "local_all", "remote_mac"):
             return self.handle_display(target, op, value=value)
-        if target in ("ac_aux", "ac_panasonic_1", "ac_panasonic_2", "ac_all"):
-            return self.handle_ac(target, op, mode=mode, temp=temp)
+        if target == "ac_all" or target in self.config["air_conditioners"]:
+            return self.handle_ac(target, op, mode=mode, temp=temp, fan=fan, swing=swing)
+        if target in (self.config.get("custom_devices") or {}):
+            return self.handle_custom_device(target, op)
         raise DeviceError(f"未知设备：{target}")
 
     def parse_voice_command(self, text: str) -> tuple[str, str, dict[str, Any]] | None:
@@ -759,16 +1185,50 @@ class HomeDevicesController:
             if "远程" in dev_raw:
                 return ("remote_mac", op, {})
 
-        # 3. Air Conditioners (AUX / Panasonic 1 & 2 / All)
-        if "空调" in lower or re.search(r"aux|奥克斯|松下", lower):
+        # 3. Air Conditioners (explicit AC name/word OR standalone HVAC controls like "制冷26度" / "高风" / "打开扫风")
+        has_ac_noun = ("空调" in lower) or bool(re.search(r"aux|奥克斯|松下", lower)) or (self._match_configured_ac_alias(lower) is not None)
+        has_hvac_kw = bool(re.search(r"制冷|制热|暖风|除湿|扫风|风向|风速|低风|中风|高风|强风|弱风", lower))
+        has_temp_phrase = bool(re.search(r"(?:温度|升温|降温)|(?:调到|调成|设为|开到)(?:\d{2}|[一二三]十[零〇一二三四五六七八九]?)度", lower))
+        if has_ac_noun or has_hvac_kw or has_temp_phrase:
             ac_id = self._resolve_ac_alias(lower)
             if ac_id:
-                if any(w in lower for w in ("关闭", "关掉", "关上", "关空调")) or lower.startswith("关"):
+                if any(w in lower for w in ("关闭", "关掉", "关上", "关空调")) and "扫风" not in lower:
                     return (ac_id, "off", {})
+                if has_ac_noun and lower.startswith("关") and "扫风" not in lower:
+                    return (ac_id, "off", {})
+
+                fan: str | None = None
+                if any(w in lower for w in ("高风", "大风", "强风", "风速高", "风速大", "风速最大", "最大风")):
+                    fan = "high"
+                elif any(w in lower for w in ("中风", "风速中", "中等风")):
+                    fan = "medium"
+                elif any(w in lower for w in ("低风", "小风", "弱风", "轻风", "风速小", "风速低", "最小风")):
+                    fan = "low"
+                elif any(w in lower for w in ("自动风", "风速自动")):
+                    fan = "auto"
+                elif "风速" in lower or (("调风" in lower or "换风" in lower) and "风向" not in lower):
+                    fan = "cycle"
+
+                swing: str | None = None
+                if "风向" in lower:
+                    swing = "direct"
+                elif "扫风" in lower:
+                    if any(w in lower for w in ("关闭扫风", "关掉扫风", "关了扫风", "停扫风", "停止扫风", "取消扫风")):
+                        swing = "off"
+                    else:
+                        swing = "on"
+
+                extra: dict[str, Any] = {}
+                if fan is not None:
+                    extra["fan"] = fan
+                if swing is not None:
+                    extra["swing"] = swing
+
                 if any(w in lower for w in ("升温", "调高", "高一点", "热一点", "加一度")):
-                    return (ac_id, "temp_up", {})
+                    return (ac_id, "temp_up", extra)
                 if any(w in lower for w in ("降温", "调低", "低一点", "冷一点", "减一度")):
-                    return (ac_id, "temp_down", {})
+                    return (ac_id, "temp_down", extra)
+
                 mode = None
                 for zh, code in (("制冷", "cool"), ("制热", "heat"), ("暖风", "heat"), ("除湿", "dry"), ("自动", "auto"), ("送风", "fan")):
                     if zh in lower:
@@ -777,25 +1237,63 @@ class HomeDevicesController:
                 temp_match = re.search(r"(?P<t>\d{2}|[一二三][十][零〇一二三四五六七八九]?)(?:度|°c|c)?", lower)
                 temp = parse_spoken_int(temp_match.group("t")) if temp_match else None
                 if temp is not None and 16 <= temp <= 32:
-                    return (ac_id, mode or "set_temp", {"mode": mode, "temp": temp})
+                    return (ac_id, mode or "set_temp", {"mode": mode, "temp": temp, **extra})
                 if mode is not None:
-                    return (ac_id, mode, {"mode": mode})
+                    return (ac_id, mode, {"mode": mode, **extra})
+                if fan is not None:
+                    return (ac_id, "fan_speed", extra)
+                if swing is not None:
+                    return (ac_id, "swing", extra)
+                if any(w in lower for w in ("开关", "切换电源", "切换开关")):
+                    return (ac_id, "toggle", {})
                 if any(w in lower for w in ("打开", "开启", "开空调")) or lower.startswith("开"):
                     return (ac_id, "on", {})
+
+        # 4. Generic custom_devices aliases (universal webhooks / raw IR / Mi Remote)
+        for dev_id, cfg in (self.config.get("custom_devices") or {}).items():
+            aliases = [str(cfg.get("name") or dev_id)] + [str(a) for a in (cfg.get("aliases") or [])]
+            matched_alias = next((a.lower() for a in sorted(aliases, key=len, reverse=True) if a and a.lower() in lower), None)
+            if not matched_alias:
+                continue
+            actions = cfg.get("actions") or {}
+            if any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关")) and "off" in actions:
+                return (dev_id, "off", {})
+            if any(w in lower for w in ("打开", "开启", "开", "启动")) and "on" in actions:
+                return (dev_id, "on", {})
+            if "toggle" in actions:
+                return (dev_id, "toggle", {})
         return None
 
+    def _match_configured_ac_alias(self, lower: str) -> str | None:
+        best_match: tuple[int, str] | None = None
+        for ac_id, cfg in self.config["air_conditioners"].items():
+            candidates = [str(cfg.get("name") or ac_id)] + [str(a) for a in (cfg.get("aliases") or [])]
+            for alias in candidates:
+                al = alias.strip().lower()
+                if al and al in lower:
+                    if best_match is None or len(al) > best_match[0]:
+                        best_match = (len(al), ac_id)
+        return best_match[1] if best_match else None
+
     def _resolve_ac_alias(self, lower: str) -> str | None:
-        if any(w in lower for w in ("全部空调", "所有空调", "三个空调", "三台空调")):
+        if any(w in lower for w in ("全部空调", "所有空调", "三个空调", "三台空调", "全屋空调")):
             return "ac_all"
-        if any(w in lower for w in ("aux", "奥克斯", "客厅")):
+        matched = self._match_configured_ac_alias(lower)
+        if matched is not None:
+            return matched
+        if any(w in lower for w in ("aux", "奥克斯", "客厅")) and "ac_aux" in self.config["air_conditioners"]:
             return "ac_aux"
-        if any(w in lower for w in ("松下2", "松下二", "松下空调2", "松下二号", "松下2号", "次卧", "书房")):
+        if any(w in lower for w in ("松下2", "松下二", "松下空调2", "松下二号", "松下2号", "房间b", "书房")) and "ac_panasonic_2" in self.config["air_conditioners"]:
             return "ac_panasonic_2"
-        if any(w in lower for w in ("松下", "主卧", "卧室")):
+        if any(w in lower for w in ("松下", "房间a", "卧室")) and "ac_panasonic_1" in self.config["air_conditioners"]:
             return "ac_panasonic_1"
-        if "空调" in lower:
-            return "ac_aux"
-        return None
+        last_ac = str(self.state.get("last_ac") or "")
+        if last_ac in self.config["air_conditioners"]:
+            return last_ac
+        power_target = str(self.config.get("power_target") or "")
+        if power_target in self.config["air_conditioners"]:
+            return power_target
+        return next(iter(self.config["air_conditioners"]), None)
 
     def handle_voice(self, text: str) -> dict[str, Any]:
         parsed = self.parse_voice_command(text)
@@ -922,11 +1420,18 @@ def main(argv: list[str] | None = None) -> int:
     p_act.add_argument("--mode", default=None)
     p_act.add_argument("--temp", type=int, default=None)
     p_act.add_argument("--value", type=int, default=None)
+    p_act.add_argument("--fan", default=None)
+    p_act.add_argument("--swing", default=None)
 
     p_voice = sub.add_parser("voice", help="Match and execute deterministic voice device command")
     p_voice.add_argument("text")
 
     sub.add_parser("mijia-login", help="Interactive Mi Home QR login for cross-room devices")
+
+    p_probe = sub.add_parser("probe-panasonic", help="Send a single Panasonic IR model frame to test AC compatibility")
+    p_probe.add_argument("--model", choices=PANASONIC_MODELS, default=None)
+    p_probe.add_argument("--op", choices=("on", "off", "cool", "heat"), default="cool")
+    p_probe.add_argument("--temp", type=int, default=26)
 
     args = parser.parse_args(argv)
     ctrl = HomeDevicesController()
@@ -939,7 +1444,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "action":
         try:
-            res = ctrl.execute_action(args.target, args.op, mode=args.mode, temp=args.temp, value=args.value)
+            res = ctrl.execute_action(
+                args.target,
+                args.op,
+                mode=args.mode,
+                temp=args.temp,
+                value=args.value,
+                fan=args.fan,
+                swing=args.swing,
+            )
             print(json.dumps(res, ensure_ascii=False))
             return 0
         except DeviceError as exc:
@@ -947,6 +1460,20 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.cmd == "mijia-login":
         return run_mijia_login(Path(str(ctrl.config.get("mijia", {}).get("auth_path") or DEFAULT_MIJIA_AUTH_PATH)).expanduser())
+    if args.cmd == "probe-panasonic":
+        if not args.model:
+            print(json.dumps({"ok": True, "models": list(PANASONIC_MODELS)}, ensure_ascii=False))
+            return 0
+        power = args.op != "off"
+        mode = "heat" if args.op == "heat" else "cool"
+        try:
+            freq, pattern = encode_panasonic_ac_ir(power=power, mode=mode, temp=args.temp, model=args.model)
+            ctrl.transmit_android_ir(freq, pattern, f"松下({args.model})")
+            print(json.dumps({"ok": True, "model": args.model, "op": args.op, "temp": args.temp, "freq": freq}, ensure_ascii=False))
+            return 0
+        except DeviceError as exc:
+            print(json.dumps({"ok": False, "model": args.model, "speech": exc.speech}, ensure_ascii=False))
+            return 1
     return 1
 
 

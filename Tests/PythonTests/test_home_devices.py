@@ -216,6 +216,146 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertEqual(ctrl.state["ac"], {})
             self.assertFalse((tmp / "device-state.json").exists())
 
+    def test_standalone_hvac_voice_and_custom_devices_and_miremote(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            screen = {"mode": "自动", "temp": 24, "power": False, "fan": "风速 中", "sweep": "自动风向"}
+            activity = {"name": "HoriWidgetMainActivityV2"}
+
+            def make_list_xml() -> str:
+                return (
+                    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+                    "<hierarchy rotation=\"0\">"
+                    "<node text=\"房间空调 1\" resource-id=\"com.duokan.phone.remotecontroller:id/title\" "
+                    "content-desc=\"\" clickable=\"false\" bounds=\"[234,1296][594,1357]\" />"
+                    "</hierarchy>"
+                )
+
+            def make_ac_xml() -> str:
+                pwr_desc = "开关打开状态" if screen["power"] else "开关关闭状态"
+                return (
+                    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+                    "<hierarchy rotation=\"0\">"
+                    "<node text=\"房间空调 1\" resource-id=\"com.duokan.phone.remotecontroller:id/tv_title\" bounds=\"[135,104][940,284]\" />"
+                    f"<node text=\"\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_command_power\" content-desc=\"{pwr_desc}\" clickable=\"true\" bounds=\"[0,1028][539,1355]\" />"
+                    "<node text=\"模式\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_command_model\" content-desc=\"\" clickable=\"true\" bounds=\"[541,1028][1080,1355]\" />"
+                    "<node text=\"风速\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_command_wind_speed\" content-desc=\"\" clickable=\"true\" bounds=\"[0,1357][359,1684]\" />"
+                    "<node text=\"风向\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_command_wind_direct\" content-desc=\"\" clickable=\"true\" bounds=\"[361,1357][720,1684]\" />"
+                    "<node text=\"扫风\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_command_sweep_wind\" content-desc=\"\" clickable=\"true\" bounds=\"[722,1357][1080,1684]\" />"
+                    "<node text=\"\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_command_heat_down\" content-desc=\"制冷减\" clickable=\"true\" bounds=\"[0,1686][360,2012]\" />"
+                    "<node text=\"\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_command_heat_up\" content-desc=\"制冷加\" clickable=\"true\" bounds=\"[720,1686][1080,2012]\" />"
+                    f"<node text=\"{screen['temp']}\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_state_degree\" content-desc=\"\" bounds=\"[329,400][693,775]\" />"
+                    f"<node text=\"{screen['mode']}\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_state_model\" content-desc=\"\" bounds=\"[762,688][858,745]\" />"
+                    f"<node text=\"{screen['fan']}\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_state_wind_speed\" content-desc=\"\" bounds=\"[156,870][274,919]\" />"
+                    f"<node text=\"{screen['sweep']}\" resource-id=\"com.duokan.phone.remotecontroller:id/ac_state_sweep_wind\" content-desc=\"\" bounds=\"[876,870][1020,919]\" />"
+                    "</hierarchy>"
+                )
+
+            calls: list[list[str]] = []
+
+            def fake_run(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+                calls.append(list(argv))
+                joined = " ".join(argv)
+                if "content" in argv and "transmit" in argv:
+                    return _ok('Result: Bundle[{json={"ok":true,"freq":38000,"pulses":4}}]')
+                if "dumpsys" in joined:
+                    return _ok(f"mResumedActivity: ActivityRecord{{1 u0 com.duokan.phone.remotecontroller/.{activity['name']} t1}}")
+                if "HoriWidgetMainActivityV2" in joined:
+                    activity["name"] = "HoriWidgetMainActivityV2"
+                    return _ok("Starting")
+                if "uiautomator dump" in joined:
+                    return _ok(make_list_xml() if activity["name"] == "HoriWidgetMainActivityV2" else make_ac_xml())
+                if "input" in joined and "tap" in joined:
+                    x, y = int(argv[-2]), int(argv[-1])
+                    if activity["name"] == "HoriWidgetMainActivityV2":
+                        activity["name"] = "ACRCActivityKK"
+                    elif x < 540 and 1028 <= y <= 1355:
+                        screen["power"] = not screen["power"]
+                    elif x >= 540 and 1028 <= y <= 1355:
+                        modes = ["自动", "制冷", "除湿", "送风", "制热"]
+                        screen["mode"] = modes[(modes.index(screen["mode"]) + 1) % len(modes)]
+                    elif x < 360 and 1357 <= y <= 1684:
+                        fans = ["风速 自动", "风速 低", "风速 中", "风速 高"]
+                        screen["fan"] = fans[(fans.index(screen["fan"]) + 1) % len(fans)]
+                    elif 361 <= x <= 720 and 1357 <= y <= 1684:
+                        screen["sweep"] = "手动风向"
+                    elif x < 360 and y >= 1686:
+                        screen["temp"] -= 1
+                    elif x >= 720 and y >= 1686:
+                        screen["temp"] += 1
+                    return _ok()
+                return _ok()
+
+            cfg_path = tmp / "devices.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "android_ir_serial": "DEMO_SERIAL_01",
+                        "power_target": "ac_panasonic_1",
+                        "air_conditioners": {
+                            "ac_panasonic_1": {
+                                "name": "松下空调 1",
+                                "brand": "panasonic",
+                                "backend": "android_miremote",
+                                "miremote_name": "房间空调 1",
+                            }
+                        },
+                        "custom_devices": {
+                            "fan_living": {
+                                "name": "客厅风扇",
+                                "backend": "raw_ir",
+                                "aliases": ["风扇", "电风扇"],
+                                "actions": {
+                                    "on": {"freq": 38000, "pattern": [9000, 4500, 560, 560]},
+                                    "off": {"freq": 38000, "pattern": [9000, 4500, 560, 1690]},
+                                },
+                            },
+                            "bad_hook": {
+                                "name": "无效钩子",
+                                "backend": "http_webhook",
+                                "aliases": ["测试钩子"],
+                                "actions": {"on": {"url": "file:///etc/passwd", "method": "GET"}},
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            ctrl = self._make_controller(tmp, fake_run)
+
+            cases = [
+                ("制冷26度", ("ac_panasonic_1", "cool", {"mode": "cool", "temp": 26})),
+                ("制热24度", ("ac_panasonic_1", "heat", {"mode": "heat", "temp": 24})),
+                ("切换制热", ("ac_panasonic_1", "heat", {"mode": "heat"})),
+                ("切换风速", ("ac_panasonic_1", "fan_speed", {"fan": "cycle"})),
+                ("高风", ("ac_panasonic_1", "fan_speed", {"fan": "high"})),
+                ("低风", ("ac_panasonic_1", "fan_speed", {"fan": "low"})),
+                ("打开扫风", ("ac_panasonic_1", "swing", {"swing": "on"})),
+                ("调风向", ("ac_panasonic_1", "swing", {"swing": "direct"})),
+                ("打开客厅风扇", ("fan_living", "on", {})),
+                ("关电风扇", ("fan_living", "off", {})),
+            ]
+            for text, want in cases:
+                self.assertEqual(ctrl.parse_voice_command(text), want, msg=text)
+
+            fan_res = ctrl.handle_voice("打开客厅风扇")
+            self.assertTrue(fan_res["matched"] and fan_res["ok"])
+            self.assertTrue(any("pattern_csv:s:9000,4500,560,560" in c for c in calls))
+
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("bad_hook", "on")
+
+            res = ctrl.execute_action("ac_panasonic_1", "cool", temp=26, fan="high", swing="direct")
+            self.assertTrue(res["ok"])
+            self.assertTrue(screen["power"])
+            self.assertEqual(screen["mode"], "制冷")
+            self.assertEqual(screen["temp"], 26)
+            self.assertEqual(screen["fan"], "风速 高")
+            self.assertEqual(screen["sweep"], "手动风向")
+            self.assertTrue(ctrl.execute_action("power", "toggle")["ok"])
+            self.assertFalse(screen["power"])
+
 
 if __name__ == "__main__":
     unittest.main()

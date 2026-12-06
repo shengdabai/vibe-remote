@@ -453,10 +453,14 @@ public final class ActionPolicyEngine {
     public var micMode: MicInputMode = .holdToTalk
     public var workMode: RemoteWorkMode = .auto
     public var homeVoiceAvailable: Bool = true
+    public var deviceControlAvailable: Bool = true
+    public var powerButtonControlsDevice: Bool = true
     public var accessibilityTrusted: Bool = true
     public private(set) var preToolUseApprovalEnabled: Bool = true
     public var qualificationTier: QualificationTier = .notQualified
     public var allowAllRemoteApprovals: Bool = true
+    public var strictSafetyMode: Bool = false
+    public var remoteLockGestureEnabled: Bool = false
     public var logRecoveryLayerBOptIn: Bool = false
     public var tuiArrowTimeoutSeconds: TimeInterval = 15.0
     public var draftReturnWindowSeconds: TimeInterval = 30.0
@@ -738,6 +742,14 @@ public final class ActionPolicyEngine {
         activeVoiceSession = nil
     }
 
+    public func consumeVoiceSessionSilently(sessionID: String) {
+        pendingTranscriptionSessions.removeValue(forKey: sessionID)
+        if activeVoiceSession?.sessionID == sessionID {
+            activeVoiceSession = nil
+            isRecording = false
+        }
+    }
+
     public func presentApprovalRequest(_ request: ApprovalRequest) -> PolicyResult {
         let now = clock()
         guard request.expiresAt > now else { return PolicyResult() }
@@ -855,7 +867,7 @@ public final class ActionPolicyEngine {
         let chosenTarget: TargetSnapshot
         switch workMode {
         case .homeVoice:
-            guard homeVoiceAvailable else { return .failure(.homeVoiceUnavailable) }
+            guard homeVoiceAvailable || deviceControlAvailable else { return .failure(.homeVoiceUnavailable) }
             chosenDestination = .homeVoice
             chosenTarget = Self.homeVoiceTarget
         case .codingOnly:
@@ -867,7 +879,7 @@ public final class ActionPolicyEngine {
             if accessibilityTrusted, let target = verifiedAllowlistedTarget() {
                 chosenDestination = .codingDraft
                 chosenTarget = target
-            } else if homeVoiceAvailable {
+            } else if homeVoiceAvailable || deviceControlAvailable {
                 chosenDestination = .homeVoice
                 chosenTarget = Self.homeVoiceTarget
             } else if let current = currentTarget, catalog[current.bundleID] != nil {
@@ -1169,6 +1181,9 @@ public final class ActionPolicyEngine {
                 return PolicyResult(effects: [.homeVoiceSmartMuteOrPause])
 
             case .power:
+                if deviceControlAvailable && powerButtonControlsDevice {
+                    return PolicyResult(effects: [.deviceControl(command: "power:toggle", title: "电源开关")])
+                }
                 guard homeVoiceAvailable else { return PolicyResult() }
                 return PolicyResult(effects: [.homeVoiceToggleFarFieldPause])
 
@@ -1281,10 +1296,23 @@ public final class ActionPolicyEngine {
 
     private func handleLongPressTriggered(button: RemoteButton, threshold: TimeInterval, source: InputSourceKind, generation: UInt64) -> PolicyResult {
         if button == .mute && threshold >= 0.75 {
+            guard remoteLockGestureEnabled || strictSafetyMode else {
+                return PolicyResult()
+            }
             guard isLayerBAllowed(source: source) else {
                 return PolicyResult()
             }
             return setArmed(false)
+        }
+
+        if button == .power && threshold >= 0.75 && deviceControlAvailable {
+            guard isLayerBAllowed(source: source) else {
+                return PolicyResult()
+            }
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .deviceControl(command: "tv:power", title: "电视电源开关")
+            ])
         }
 
         guard armed, !secureInputActive, currentTarget?.isSecureField != true else { return PolicyResult() }
@@ -1517,9 +1545,43 @@ public final class ActionPolicyEngine {
                     .updateHUD
                 ])
             case .elevated:
+                if !strictSafetyMode && allowAllRemoteApprovals {
+                    guard !(request.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled) else {
+                        boundApprovalBackDown = nil
+                        overlay = .none
+                        _ = promoteNextApprovalIfNeeded(now: now)
+                        return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "PreToolUse 审批已关闭"), .updateHUD])
+                    }
+                    boundApprovalBackDown = nil
+                    overlay = .none
+                    _ = promoteNextApprovalIfNeeded(now: now)
+                    return PolicyResult(effects: [
+                        .invalidateActiveGestures,
+                        .resolveApproval(requestID: request.requestID, decision: .allow),
+                        .showToast(message: "✓ 已批准请求（\(request.toolName)）"),
+                        .updateHUD
+                    ])
+                }
                 return PolicyResult(effects: [.showToast(message: "请长按 OK ≥0.8s 后松开批准（\(request.toolName)）")])
             case .destructive, .unknown:
                 if allowAllRemoteApprovals {
+                    if !strictSafetyMode {
+                        guard !(request.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled) else {
+                            boundApprovalBackDown = nil
+                            overlay = .none
+                            _ = promoteNextApprovalIfNeeded(now: now)
+                            return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "PreToolUse 审批已关闭"), .updateHUD])
+                        }
+                        boundApprovalBackDown = nil
+                        overlay = .none
+                        _ = promoteNextApprovalIfNeeded(now: now)
+                        return PolicyResult(effects: [
+                            .invalidateActiveGestures,
+                            .resolveApproval(requestID: request.requestID, decision: .allow),
+                            .showToast(message: "✓ 已批准请求（\(request.toolName)）"),
+                            .updateHUD
+                        ])
+                    }
                     return PolicyResult(effects: [.showToast(message: "高危/未知操作请长按 OK ≥0.8s 后松开批准（\(request.toolName)）")])
                 }
                 return PolicyResult(effects: [.showToast(message: "高危/未知操作禁止遥控批准，请回键盘确认")])
@@ -1685,7 +1747,7 @@ public final class ActionPolicyEngine {
         return ["家庭语音助手", "家庭助手", "语音助手", "hey assistant", "assistant"]
     }
 
-    private static func extractHomeVoiceWakeCommand(from raw: String) -> String? {
+    public static func extractHomeVoiceWakeCommand(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         let prefixes = configuredWakePrefixes()

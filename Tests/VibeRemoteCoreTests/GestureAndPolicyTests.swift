@@ -114,7 +114,8 @@ final class GestureAndPolicyTests: XCTestCase {
         }
         XCTAssertTrue(approved)
 
-        // 5. Elevated request: queuing req-3 while req-2 is held does NOT approve req-3; requires fresh >= 0.80s hold once req-3 is promoted
+        // 5. Strict safety mode: elevated & destructive require >= 0.80s hold; queue promotion blocks stale OK press
+        policy.strictSafetyMode = true
         let req2 = ApprovalRequest(requestID: "req-2", sessionID: "s1", toolName: "Bash", summary: "swift test", risk: .elevated, createdAt: now, expiresAt: now + 20)
         _ = policy.presentApprovalRequest(req2)
         for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
@@ -195,6 +196,26 @@ final class GestureAndPolicyTests: XCTestCase {
             }
         }
         XCTAssertTrue(approved6)
+
+        // 8b. Default frictionless mode (strictSafetyMode == false):
+        //     short press OK immediately approves elevated & destructive, and long press Mute does NOT lock!
+        policy.strictSafetyMode = false
+        policy.remoteLockGestureEnabled = false
+        now += 0.10
+        let reqFast = ApprovalRequest(requestID: "req-fast", sessionID: "s1", toolName: "Bash", summary: "deploy", risk: .destructive, createdAt: now, expiresAt: now + 20)
+        _ = policy.presentApprovalRequest(reqFast)
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.10
+        var fastApproved = false
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            if policy.handleGesture(ev).effects.contains(.resolveApproval(requestID: "req-fast", decision: .allow)) {
+                fastApproved = true
+            }
+        }
+        XCTAssertTrue(fastApproved)
+        let muteHold = policy.handleGesture(.longPressTriggered(button: .mute, threshold: 0.80, source: .iohid, generation: fsm.currentGeneration))
+        XCTAssertTrue(policy.armed)
+        XCTAssertTrue(muteHold.effects.isEmpty)
 
         // 9. Expanded catalog covers all 16 terminals/IDEs and Ctrl+C toast names the active terminal
         XCTAssertEqual(AppSurfaceProfile.defaultCatalog.count, 16)
@@ -335,8 +356,10 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertEqual(fallbackHome?.destination, .homeVoice)
         policy.cancelActiveVoiceAuthorization(sessionID: fallbackHome!.sessionID)
         policy.homeVoiceAvailable = false
+        policy.deviceControlAvailable = false
         XCTAssertEqual(policy.authorizeIncomingVoiceStream(), nil)
         policy.homeVoiceAvailable = true
+        policy.deviceControlAvailable = true
         _ = policy.updateTarget(ghostty)
 
         // 2d. Layer A approval modal blocks voice start AND cancels in-flight voice
@@ -362,7 +385,12 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceAsk(text: "暂停播放", audible: false)))
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceAsk(text: "音量调大一点", audible: false)))
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceSmartMuteOrPause))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .power, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+        policy.powerButtonControlsDevice = false
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .power, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceToggleFarFieldPause))
+        policy.powerButtonControlsDevice = true
+        let longPower = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 1))
+        XCTAssertTrue(longPower.effects.contains(.deviceControl(command: "tv:power", title: "电视电源开关")))
         let backHome = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 1, holdDuration: 0.1))
         XCTAssertTrue(backHome.effects.contains(.homeVoiceStandDown))
         XCTAssertEqual(policy.workMode, .auto)
@@ -630,13 +658,24 @@ final class GestureAndPolicyTests: XCTestCase {
             XCTFail("Expected .homeVoice fallback in auto mode when coding focus is unresolved, got \(reason)")
         }
 
-        // 2. Auto mode + homeVoiceAvailable == false + coding app frontmost -> preserves exact coding error reason
+        // 2. Auto mode + homeVoiceAvailable == false + deviceControlAvailable == false + coding app frontmost -> preserves exact coding error reason;
+        //    with deviceControlAvailable == true, standalone home/appliance voice control still works without Home Voice daemon!
         policy.homeVoiceAvailable = false
+        policy.deviceControlAvailable = true
+        switch policy.authorizeIncomingVoiceStreamResult() {
+        case .success(let session):
+            XCTAssertEqual(session.destination, .homeVoice)
+            policy.cancelActiveVoiceAuthorization(sessionID: session.sessionID)
+        case .failure(let reason):
+            XCTFail("Expected standalone deviceControl voice fallback, got \(reason)")
+        }
+        policy.deviceControlAvailable = false
         policy.accessibilityTrusted = false
         XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.accessibilityRequired))
         policy.accessibilityTrusted = true
         XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.codingFocusUnresolved))
         policy.homeVoiceAvailable = true
+        policy.deviceControlAvailable = true
 
         // 3. Coding-only mode stays strictly fail-closed even when Home Voice is available
         policy.workMode = .codingOnly
@@ -676,9 +715,11 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.overlayActive))
         _ = policy.expireOrWithdrawApproval(requestID: "req-hv")
 
-        // Home Voice unavailable
+        // Home Voice & Device Control unavailable
         policy.homeVoiceAvailable = false
+        policy.deviceControlAvailable = false
         XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.homeVoiceUnavailable))
+        policy.deviceControlAvailable = true
     }
 
     func testOverlappingTranscriptionAndSecondVoiceSessionPreservesBoth() {

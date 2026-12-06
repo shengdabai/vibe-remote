@@ -60,13 +60,17 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 | **Mute** | 智能打断播报或暂停/继续播放 | 长按 `>=0.8s` 一键锁定/暂停遥控器（`🔒 已锁定`） |
 | **Power** | 切换远场唤醒静音状态 | — |
 
-### 可选扩展：全屋设备与 Android 红外桥接（`worker/home_devices.py`）
-- **配置与状态隔离**：默认配置文件 `~/.local/share/vibe-remote/devices.json` 与状态文件 `device-state.json` 均以 `0600` 权限创建；所有子进程调用使用固定 `argv` 列表（禁止 `shell=True`），SSH 主机名与别名经过安全正则校验并强制 `BatchMode=yes`。
-- **电视 / 屏幕 / 空调后端**：
+- **安全模式对比（默认家庭顺滑模式 vs 可选安全限制模式 `VIBE_REMOTE_STRICT_SAFETY=1`）**：
+  - 默认家庭单人使用时：禁用长按 `Mute` 锁屏，短按 `OK` 即批准各风险审批（仍要求请求出现后重新按下 `OK` 的 Layer A 绑定校验），`Power` 短按切换 `power_target` 设备（长按切换电视电源），语音可独立直控电视/屏幕/空调/`custom_devices`。
+  - 开启菜单「安全限制模式」或设置 `VIBE_REMOTE_STRICT_SAFETY=1` 后：`ELEVATED`/`HIGH RISK` 需长按 `OK ≥ 0.8s` 确认，允许长按 `Mute ≥ 0.8s` 锁屏，配合 `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 可禁止高危遥控审批。
+
+### 通用全屋设备与多后端控制（`worker/home_devices.py`）
+- **配置与状态隔离**：默认配置文件 `~/.local/share/vibe-remote/devices.json` 与状态文件 `device-state.json` 均以 `0600` 权限创建；所有子进程调用使用固定 `argv` 列表（禁止 `shell=True`），SSH 与 Webhook URL 均经过严格校验（HTTP/HTTPS 仅限安全方案）。
+- **电视 / 屏幕 / 空调 / `custom_devices` 后端**：
   - 本地与远程屏幕通过 BetterDisplay CLI（DDC/亮度）及 `BatchMode=yes` SSH 控制；
-  - 智能电视优先走局域网 Wi-Fi ADB，待机不可达时可回退至 USB 红外桥；
-  - 红外桥接（`android/home-remote-ir/`）通过 `adb shell content call` 调用同步 `IrContentProvider`（兼容 Android O+ 后台限制，保留 `IrBroadcastReceiver` 兜底与 `WakeActivity` 解除安装停止态）；
-  - 跨房间空调支持可选 `home_devices.py mijia-login` 绑定小米/米家设备 DID，且仅在指令发送成功后落盘状态。
+  - 智能电视优先走多网段局域网 Wi-Fi ADB，待机不可达时回退至 `android_miremote`（Android 万能遥控 UI 闭环）或 Android USB 红外桥；
+  - 红外桥接（`android/home-remote-ir/`）通过 `adb shell content call` 调用同步 `IrContentProvider`（兼容 Android O+ 后台限制，保留 `IrBroadcastReceiver` 兜底与 `WakeActivity` 解除安装停止态）；支持 `probe-panasonic` 遍历松下多机型码库；
+  - 空调与通用设备支持 `android_miremote` 闭环读取并调节开关、模式（制冷/制热/除湿/送风/自动）、温度、风速（高/中/低/自动）与风向/扫风，支持 `custom_devices` 接入任意 `raw_ir`、`android_miremote`、`mijia` 或 `http_webhook`（Home Assistant 等）。
 
 ## 4. 信任边界与安全保护
 - Secure Input（`IsSecureEventInputEnabled`）或 `AXSecureTextField` 激活时立即锁定并拦截文本注入。

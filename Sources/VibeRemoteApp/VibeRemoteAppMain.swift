@@ -33,6 +33,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
     private static let preToolUsePrefKey = "VibeRemotePreToolUseApprovalEnabled"
     private static let allowAllApprovalsPrefKey = "VibeRemoteAllowAllApprovals"
+    private static let strictSafetyPrefKey = "VibeRemoteStrictSafetyMode"
     private static let workModePrefKey = "VibeRemoteWorkMode"
     private var approvalHookModes: [String: String] = [:]
     private var tickTimer: Timer?
@@ -57,6 +58,13 @@ public final class VibeRemoteAppDelegate: NSObject,
         _ = policy.setPreToolUseApprovalEnabled(initialPreToolUse)
         let initialAllowAll = UserDefaults.standard.object(forKey: Self.allowAllApprovalsPrefKey) as? Bool ?? true
         policy.allowAllRemoteApprovals = initialAllowAll
+        let envStrictSafety = ProcessInfo.processInfo.environment["VIBE_REMOTE_STRICT_SAFETY"] == "1"
+        let envLockGesture = ProcessInfo.processInfo.environment["VIBE_REMOTE_ENABLE_LOCK_GESTURE"] == "1"
+        let savedStrictSafety = UserDefaults.standard.object(forKey: Self.strictSafetyPrefKey) as? Bool ?? false
+        policy.strictSafetyMode = envStrictSafety || savedStrictSafety
+        policy.remoteLockGestureEnabled = envLockGesture || policy.strictSafetyMode
+        policy.deviceControlAvailable = true
+        policy.powerButtonControlsDevice = true
         let savedWorkModeRaw = UserDefaults.standard.string(forKey: Self.workModePrefKey)
         let initialWorkMode = savedWorkModeRaw.flatMap(RemoteWorkMode.init(rawValue:)) ?? .auto
         policy.workMode = initialWorkMode
@@ -174,10 +182,12 @@ public final class VibeRemoteAppDelegate: NSObject,
         menu.addItem(permItem)
         menu.addItem(.separator())
 
-        let armTitle = policy.armed ? "🔒 锁定遥控器" : "🔓 解锁遥控器"
-        let armItem = NSMenuItem(title: armTitle, action: #selector(toggleArmed), keyEquivalent: "")
-        armItem.target = self
-        menu.addItem(armItem)
+        if !policy.armed || policy.strictSafetyMode {
+            let armTitle = policy.armed ? "🔒 锁定遥控器" : "🔓 解锁遥控器"
+            let armItem = NSMenuItem(title: armTitle, action: #selector(toggleArmed), keyEquivalent: "")
+            armItem.target = self
+            menu.addItem(armItem)
+        }
 
         let workTitle: String
         switch policy.workMode {
@@ -199,10 +209,15 @@ public final class VibeRemoteAppDelegate: NSObject,
         preToolItem.target = self
         menu.addItem(preToolItem)
 
-        let allowAllTitle = policy.allowAllRemoteApprovals ? "✓ 遥控直接批准全部终端请求（高危长按 OK）" : "遥控直接批准全部终端请求（高危长按 OK）"
+        let allowAllTitle = policy.allowAllRemoteApprovals ? "✓ 遥控直接批准全部终端请求" : "遥控直接批准全部终端请求"
         let allowAllItem = NSMenuItem(title: allowAllTitle, action: #selector(toggleAllowAllApprovals), keyEquivalent: "")
         allowAllItem.target = self
         menu.addItem(allowAllItem)
+
+        let strictTitle = policy.strictSafetyMode ? "✓ 安全限制模式（高危需长按 OK · Mute 长按可锁）" : "安全限制模式（可选：需长按批准/允许锁定）"
+        let strictItem = NSMenuItem(title: strictTitle, action: #selector(toggleStrictSafetyMode), keyEquivalent: "")
+        strictItem.target = self
+        menu.addItem(strictItem)
 
         let logOptInTitle = policy.logRecoveryLayerBOptIn ? "✓ 已允许日志恢复批次控制交互按键" : "允许日志恢复批次控制交互按键"
         let logItem = NSMenuItem(title: logOptInTitle, action: #selector(toggleLogRecoveryOptIn), keyEquivalent: "")
@@ -300,6 +315,18 @@ public final class VibeRemoteAppDelegate: NSObject,
         policy.allowAllRemoteApprovals.toggle()
         UserDefaults.standard.set(policy.allowAllRemoteApprovals, forKey: Self.allowAllApprovalsPrefKey)
         let toast = policy.allowAllRemoteApprovals ? "✓ 已授权遥控直接批准全部终端请求" : "已切换为仅低/中风险可遥控批准"
+        hud.refresh(policy: policy, toast: toast)
+        rebuildMenu()
+    }
+
+    @objc private func toggleStrictSafetyMode() {
+        policy.strictSafetyMode.toggle()
+        policy.remoteLockGestureEnabled = policy.strictSafetyMode || (ProcessInfo.processInfo.environment["VIBE_REMOTE_ENABLE_LOCK_GESTURE"] == "1")
+        UserDefaults.standard.set(policy.strictSafetyMode, forKey: Self.strictSafetyPrefKey)
+        if !policy.strictSafetyMode && !policy.armed {
+            _ = policy.setArmed(true)
+        }
+        let toast = policy.strictSafetyMode ? "已开启安全限制模式（高危需长按 OK）" : "已关闭安全限制（家中免锁、单按 OK 直接批准）"
         hud.refresh(policy: policy, toast: toast)
         rebuildMenu()
     }
@@ -464,7 +491,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                     self.hud.refresh(policy: self.policy, toast: msg)
                 }
             case .homeVoicePrewarm:
-                if !homeVoice.handoffAndPrewarm() {
+                if policy.homeVoiceAvailable && !homeVoice.handoffAndPrewarm() && !policy.deviceControlAvailable {
                     bleManager.closeVoiceFromHost(cancel: true)
                     if let s = policy.activeVoiceSession {
                         policy.cancelActiveVoiceAuthorization(sessionID: s.sessionID)
@@ -481,6 +508,12 @@ public final class VibeRemoteAppDelegate: NSObject,
                         if case .approval = self.policy.overlay { return }
                         let msg = devRes.ok ? devRes.speech : "⚠️ \(devRes.speech)"
                         self.hud.refresh(policy: self.policy, toast: msg)
+                        self.rebuildMenu()
+                        return
+                    }
+                    guard self.policy.homeVoiceAvailable else {
+                        if case .approval = self.policy.overlay { return }
+                        self.hud.refresh(policy: self.policy, toast: "未匹配设备指令：\(String(text.prefix(40)))")
                         self.rebuildMenu()
                         return
                     }
@@ -571,13 +604,16 @@ public final class VibeRemoteAppDelegate: NSObject,
             return nil
 
         case .success(let session):
-            if session.destination == .homeVoice && !homeVoice.handoffAndPrewarm() {
-                policy.cancelActiveVoiceAuthorization(sessionID: session.sessionID)
-                lastVoiceEvent = "rejected:home_voice_stand_down_failed"
-                logEvent("voice start rejected reason=home_voice_stand_down_failed")
-                hud.refresh(policy: policy, toast: "⚠️ 家庭语音助理未响应，已取消本次录音")
-                rebuildMenu()
-                return nil
+            if session.destination == .homeVoice && policy.homeVoiceAvailable && !homeVoice.handoffAndPrewarm() {
+                if !policy.deviceControlAvailable {
+                    policy.cancelActiveVoiceAuthorization(sessionID: session.sessionID)
+                    lastVoiceEvent = "rejected:home_voice_stand_down_failed"
+                    logEvent("voice start rejected reason=home_voice_stand_down_failed")
+                    hud.refresh(policy: policy, toast: "⚠️ 家庭语音助理未响应，已取消本次录音")
+                    rebuildMenu()
+                    return nil
+                }
+                logEvent("homeVoice handoff failed; continuing with standalone device control")
             }
             lastVoiceEvent = "authorized:\(session.destination.rawValue)"
             logEvent("voice start authorized destination=\(session.destination.rawValue) target=\(session.target.bundleID)")
@@ -659,6 +695,36 @@ public final class VibeRemoteAppDelegate: NSObject,
             if resp.ok, let text = resp.text {
                 self.lastVoiceEvent = "asr_ok:\(text.count)chars"
                 self.logEvent("asr ok len=\(text.count) latencyMs=\(resp.latencyMs ?? 0)")
+                let shouldTryDeviceFirst = (
+                    session.destination == .codingDraft &&
+                    self.policy.workMode != .codingOnly &&
+                    self.policy.deviceControlAvailable &&
+                    self.policy.pendingTranscriptionSessions[session.sessionID] != nil
+                )
+                if shouldTryDeviceFirst {
+                    let probeText = ActionPolicyEngine.extractHomeVoiceWakeCommand(from: text) ?? text
+                    self.deviceControl.tryVoiceCommand(probeText) { [weak self] devRes in
+                        guard let self else { return }
+                        if devRes.matched && self.policy.pendingTranscriptionSessions[session.sessionID] != nil && self.policy.overlay == .none {
+                            self.policy.consumeVoiceSessionSilently(sessionID: session.sessionID)
+                            self.lastVoiceEvent = "device_voice_direct:\(devRes.ok ? "ok" : "fail")"
+                            self.logEvent("deviceVoice direct ok=\(devRes.ok) speech=\(String(devRes.speech.prefix(60)))")
+                            let msg = devRes.ok ? devRes.speech : "⚠️ \(devRes.speech)"
+                            self.hud.refresh(policy: self.policy, toast: msg)
+                            self.rebuildMenu()
+                            return
+                        }
+                        self.syncForegroundTarget()
+                        let res = self.policy.handleCompletedTranscription(
+                            sessionID: session.sessionID,
+                            rawText: text,
+                            targetAtStart: session.target,
+                            focusGenerationAtStart: session.focusGeneration
+                        )
+                        self.applyEffects(res.effects)
+                    }
+                    return
+                }
                 let res = self.policy.handleCompletedTranscription(
                     sessionID: session.sessionID,
                     rawText: text,
@@ -787,6 +853,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             "armed": policy.armed,
             "remote_mode": policy.workMode.rawValue,
             "home_voice_available": policy.homeVoiceAvailable,
+            "device_control_available": policy.deviceControlAvailable,
             "hid_seized": hidMonitor.isSeized,
             "hid_seize_requested": hidMonitor.isSeizeRequested,
             "ble_status": statusText,
@@ -794,6 +861,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             "accessibility_trusted": axTrusted,
             "pre_tool_use_enabled": policy.preToolUseApprovalEnabled,
             "allow_all_approvals": policy.allowAllRemoteApprovals,
+            "strict_safety_mode": policy.strictSafetyMode,
             "catalog_count": policy.catalog.count,
             "last_voice_event": lastVoiceEvent,
             "log_path": "\(home)/Library/Logs/VibeRemote/vibe-remote.log"
