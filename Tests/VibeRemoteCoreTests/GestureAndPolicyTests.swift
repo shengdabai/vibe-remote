@@ -909,4 +909,38 @@ final class GestureAndPolicyTests: XCTestCase {
         }
         XCTAssertTrue(approvedAfterSpinner)
     }
+
+    func testCodexWakePrefixesAndAnyAppDictateExtractionAndFallbackRouting() {
+        XCTAssertEqual(ActionPolicyEngine.extractHomeVoiceWakeCommand(from: "问Codex，今天有什么任务"), "今天有什么任务")
+        XCTAssertEqual(ActionPolicyEngine.extractHomeVoiceWakeCommand(from: "Codex: 帮我查一下"), "帮我查一下")
+        XCTAssertEqual(ActionPolicyEngine.extractHomeVoiceWakeCommand(from: "让AI 写一段总结"), "写一段总结")
+
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "输入：明天三点开会"), "明天三点开会")
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "打字，收到谢谢"), "收到谢谢")
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "输入文字测试一下"), "测试一下")
+        XCTAssertNil(ActionPolicyEngine.extractDictateCommand(from: "输入法怎么切"))
+        XCTAssertNil(ActionPolicyEngine.extractDictateCommand(from: "打字机多少钱"))
+        XCTAssertNil(ActionPolicyEngine.extractDictateCommand(from: "今天天气怎么样"))
+
+        now = 1200.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.homeVoiceAvailable = false
+        policy.deviceControlAvailable = true
+        policy.workMode = .auto
+        policy.accessibilityTrusted = true
+        let ghostty = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 7777, windowTitle: "zsh", focusedElementFingerprint: "AXTextArea", focusResolved: true)
+        _ = policy.updateTarget(ghostty)
+
+        guard case .success(let session) = policy.authorizeIncomingVoiceStreamResult() else {
+            return XCTFail("Expected coding draft authorization")
+        }
+        let wakeRes = policy.handleCompletedTranscription(
+            sessionID: session.sessionID,
+            rawText: "问Codex，帮我总结今天改了什么",
+            targetAtStart: ghostty,
+            focusGenerationAtStart: session.focusGeneration
+        )
+        XCTAssertTrue(wakeRes.effects.contains(.homeVoiceAsk(text: "帮我总结今天改了什么", audible: true)))
+    }
 }

@@ -97,6 +97,21 @@ public final class TextInjector {
     }
 
     public func insertDraft(_ text: String, expectedTarget: TargetSnapshot, profile: AppSurfaceProfile) -> DraftInsertionOutcome {
+        return performInsertion(text, expectedTarget: expectedTarget, useAXSelectedText: !profile.isTerminal && !profile.avoidAXSelectedText)
+    }
+
+    public func insertTextIntoCurrentFocus(_ text: String) -> DraftInsertionOutcome {
+        guard !text.isEmpty, hasAccessibilityPermission(prompt: false) else { return .failed }
+        let liveCapture = captureCurrentTargetWithElement()
+        guard let live = liveCapture.snapshot, live.focusResolved, !live.isSecureField else {
+            return .failed
+        }
+        let profile = AppSurfaceProfile.defaultCatalog[live.bundleID]
+        let allowAX = (profile.map { !$0.isTerminal && !$0.avoidAXSelectedText }) ?? true
+        return performInsertion(text, expectedTarget: live, useAXSelectedText: allowAX)
+    }
+
+    private func performInsertion(_ text: String, expectedTarget: TargetSnapshot, useAXSelectedText: Bool) -> DraftInsertionOutcome {
         guard !isSecureInputActive() else { return .failed }
         let liveCapture = captureCurrentTargetWithElement()
         guard let live = liveCapture.snapshot,
@@ -108,8 +123,8 @@ public final class TextInjector {
             return .failed
         }
 
-        // 1. Try AXSelectedText for verified native non-terminal, non-Codex surfaces using the exact inspected AXUIElement
-        if !profile.isTerminal && !profile.avoidAXSelectedText {
+        // 1. Try AXSelectedText for verified native non-terminal surfaces using the exact inspected AXUIElement
+        if useAXSelectedText {
             var settable = DarwinBoolean(false)
             if AXUIElementIsAttributeSettable(axElem, kAXSelectedTextAttribute as CFString, &settable) == .success,
                settable.boolValue {

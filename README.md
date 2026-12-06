@@ -16,7 +16,7 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - **`Power` button & direct HVAC voice**: Short-press `Power` toggles the primary AC/device (`power_target`); long-press `Power` toggles the TV; hold `Mic` anywhere (standalone without needing an external Home Voice daemon) and speak natural commands like `制冷 26 度` / `高风` / `打开扫风` / `调风向` / `打开电视` / `关主屏`, or compound multi-device commands like `关闭主屏、副屏和远程 Mac`.
   - **Plug-in Multi-Backend Registry (`custom_devices` & `air_conditioners`)**: Supports Wi-Fi ADB (`adb_tv`), USB Android `ConsumerIrManager` (`android/home-remote-ir/`, `raw_ir`), Android Mi Remote UI automation (`android_miremote` via `com.duokan.phone.remotecontroller` for TVs & ACs calibrated in the phone app), BetterDisplay monitors (`display_ddc`), BatchMode SSH remote Macs (`ssh_mac`), **Zero-Phone Multi-Room IR** via local LAN `broadlink` hubs (BroadLink RM4 Mini / `pip3 install broadlink`) or `mijia` cloud (`mijia-login`), and arbitrary HTTP webhooks / Home Assistant (`http_webhook`).
 - **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) to reduce repeated macOS Bluetooth & Accessibility prompts across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
-- **Smart Auto Mode (`auto` by default) & Optional Home Voice Bridge**: Launches in `auto` mode by default—dictating coding drafts when an allowlisted coding input is focused and Accessibility is granted, while seamlessly falling back to any compatible owner-only Unix socket (`VIBE_REMOTE_HOME_VOICE_SOCK`) with configurable wake-word prefixes (`VIBE_REMOTE_WAKE_PREFIXES`) in non-coding windows or whenever coding input is not ready. Remote voice commands also execute transparently even when far-field listening is paused (automatically restoring the prior pause state afterward).
+- **Smart Auto Mode (`auto` by default), Direct Local Codex CLI & Universal Voice Typing**: Launches in `auto` mode by default—dictating drafts directly into 16 allowlisted coding apps/terminals when focused, supporting `输入：...` / `打字：...` free-text voice typing into any macOS input field, executing local smart-home commands (`worker/home_devices.py`) directly, and defaulting unmatched AI queries/actions straight to the locally configured `codex` CLI (`worker/codex_voice.py`, inheriting `~/.codex/config.toml` & existing CLI auth, with multi-turn voice context, `"新对话"` reset, and optional `/usr/bin/say` spoken summary; also triggered inside coding windows via `"问Codex，..."` or `"Codex: ..."`). Optional Home Voice daemon sockets (`VIBE_REMOTE_HOME_VOICE_SOCK`) remain supported via `VIBE_REMOTE_AI_BACKEND=homevoice`.
 
 ---
 
@@ -24,7 +24,9 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 
 - **蓝牙直连语音流，不动系统音频设备**：通过 CoreBluetooth 直连 G9N9N 的 ATVV 服务并解码 16 kHz IMA-ADPCM，由本地 `worker/asr_worker.py` 离线转写，不安装虚拟声卡，不影响 Mac 原有麦克风与扬声器。
 - **家中免锁 · 顺滑语音优先体验（可选安全限制模式）**：
-  - 默认家庭个人场景即开即用：禁用易误触的长按 `Mute` 锁屏，不依赖外部守护进程即可独立按住 `Mic` 语音控全屋设备；即使在 `auto` 模式下聚焦终端，说出家电指令（如「制冷 26 度」「关闭主屏、副屏和远程 Mac」「打开松下空调，再把主屏关了」「打开电视」）也会优先直控设备而不误粘入终端，支持同音字容错、否定纠偏（「竖屏没关」）及 45 秒短追问；AI 工具审批默认单按 `OK` 直接放行、`Back` 拒绝。
+- **默认直连本机 Codex CLI 问答/操作 + 任意窗口语音打字**：
+  - 在 `auto` 默认联动模式下：聚焦 16 款编码终端/IDE 时直接输入听写文字（若说「问Codex，…」或「让AI …」可直接转给 Codex CLI 执行并保留短时多轮上下文，说「新对话 / 清空对话」重置）；
+  - 聚焦浏览器、备忘录、聊天框等任意桌面窗口时：说出「`输入：…` / `打字：…` / `输入文字…`」可直接把文字键入当前光标；说出家电指令直控全屋设备；其他自然语言提问或操作指令默认直连本机已登录配置的 `codex` CLI（`worker/codex_voice.py`，继承 `~/.codex/config.toml` 与现有登录鉴权，无须额外 API Key 或浏览器二次授权），并以 HUD 浮层 + 可选系统语音播报简洁结论。
   - **可选安全限制模式（Safety Mode）**：若在办公/多人环境需要严格防护，可在菜单栏开启「安全限制模式」，或设置 `VIBE_REMOTE_STRICT_SAFETY=1`、`VIBE_REMOTE_ENABLE_LOCK_GESTURE=1`、`VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 恢复高危长按 ≥0.8s 确认、长按 `Mute` 锁定与高危仅键盘确认。
 - **支持主流桌面 AI 编码工具链与全终端随时回车批准**：一键接入 Claude Code (`PermissionRequest`)、Codex CLI / ChatGPT Desktop (`PermissionRequest`)、Antigravity (`PreToolUse`，含 `call_mcp_tool`)、Cursor (`beforeShellExecution` / `beforeMCPExecution`)；16 款白名单终端/IDE 空闲态随时长按 `OK ≥ 0.8s` 即可发确认回车（通过 `.cghidEventTap` 兼容 Electron / Orca），长按 `Back ≥ 0.8s` 发送 `Ctrl+C`。
 - **通用全屋设备与自定义设备控制（`devices.json`）**：通过 `worker/home_devices.py` 支持任意家庭可遥控设备：
@@ -148,8 +150,15 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 | `VIBE_REMOTE_ASR_PYTHON` | 本地离线 ASR Python 解释器路径 | `~/.local/share/vibe-remote-asr/venv/bin/python` |
 | `VIBE_REMOTE_ASR_MODEL_DIR` | 本地 Qwen3-ASR 模型目录 | `~/.local/share/vibe-remote-asr/qwen-0.6b` |
 | `VIBE_REMOTE_ASR_SCRIPT` | 自定义 `asr_worker.py` 脚本路径 | 自动探测 App Bundle / 当前目录 |
+| `VIBE_REMOTE_AI_BACKEND` | AI 语音后端路由（设为 `homevoice` 可回退外部语音守护进程） | 自动优先直连本机 `codex` CLI |
+| `VIBE_REMOTE_CODEX_BIN` | 自定义 `codex` 可执行文件路径 | 自动探测 `~/.local/bin/codex` / Homebrew |
+| `VIBE_REMOTE_CODEX_MODEL` | 覆盖语音问答使用的 Codex 模型名 | 未设置（沿用 `~/.codex/config.toml` 默认模型） |
+| `VIBE_REMOTE_CODEX_SANDBOX` | 语音调用 `codex exec` 沙箱权限 | `workspace-write` |
+| `VIBE_REMOTE_CODEX_WORKDIR` | `codex exec` 默认工作目录 | 当前用户主目录 `~` |
+| `VIBE_REMOTE_CODEX_EFFORT` | 语音调用推理强度（`low` / `medium` / `high`） | `low` |
+| `VIBE_REMOTE_CODEX_TTS` | 设为 `0` 时关闭 Codex 回复的 `/usr/bin/say` 语音播报 | 开启 |
 | `VIBE_REMOTE_HOME_VOICE_SOCK` | 可选家庭语音助理 Unix Socket 路径 | `~/.local/share/home-voice/run/assistant.sock` |
-| `VIBE_REMOTE_WAKE_PREFIXES` | 逗号分隔的语音直达唤醒前缀 | `家庭语音助手,家庭助手,语音助手,hey assistant,assistant` |
+| `VIBE_REMOTE_WAKE_PREFIXES` | 逗号分隔的语音直达唤醒前缀 | `问codex,让codex,codex,问ai,让ai,家庭语音助手,家庭助手,语音助手,hey assistant,assistant` |
 | `VIBE_REMOTE_IPC_SOCKET` | AI 审批 Hook 通信 Socket 路径 | `~/.cache/vibe-remote/ipc.sock` |
 | `VIBE_REMOTE_HOOK_TIMEOUT` | 自定义审批 Hook 等待秒数 | `45`（PreToolUse）/ `50`（PermissionRequest） |
 | `VIBE_REMOTE_DISABLE_PRETOOL` | 设为 `1` 时跳过 `PreToolUse` 远程审批拦截 | 未设置 |

@@ -950,7 +950,7 @@ public final class ActionPolicyEngine {
             ])
         }
 
-        if workMode != .codingOnly && homeVoiceAvailable,
+        if workMode != .codingOnly && (homeVoiceAvailable || deviceControlAvailable),
            let wakeCommand = Self.extractHomeVoiceWakeCommand(from: rawText) {
             return PolicyResult(effects: [
                 .homeVoiceAsk(text: wakeCommand, audible: true),
@@ -1744,7 +1744,7 @@ public final class ActionPolicyEngine {
                 return parsed
             }
         }
-        return ["家庭语音助手", "家庭助手", "语音助手", "hey assistant", "assistant"]
+        return ["问codex", "让codex", "codex", "问ai", "让ai", "家庭语音助手", "家庭助手", "语音助手", "hey assistant", "assistant"]
     }
 
     public static func extractHomeVoiceWakeCommand(from raw: String) -> String? {
@@ -1758,6 +1758,34 @@ public final class ActionPolicyEngine {
             guard lower.hasPrefix(prefix) else { continue }
             let restStart = trimmed.index(trimmed.startIndex, offsetBy: prefix.count)
             let rest = trimmed[restStart...]
+            guard let firstScalar = rest.unicodeScalars.first, delimiters.contains(firstScalar) else {
+                continue
+            }
+            let body = String(rest).trimmingCharacters(in: trimSet)
+            if !body.isEmpty {
+                return body
+            }
+        }
+        return nil
+    }
+
+    public static func extractDictateCommand(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let delimiters = CharacterSet(charactersIn: " \t,，:：!！?？、")
+        let trimSet = delimiters.union(.whitespacesAndNewlines)
+
+        for directPrefix in ["输入文字", "打字输入", "帮我输入"] {
+            if trimmed.hasPrefix(directPrefix) {
+                let rest = String(trimmed.dropFirst(directPrefix.count)).trimmingCharacters(in: trimSet)
+                if !rest.isEmpty {
+                    return rest
+                }
+            }
+        }
+        for delimitedPrefix in ["输入", "打字"] {
+            guard trimmed.hasPrefix(delimitedPrefix) else { continue }
+            let rest = trimmed.dropFirst(delimitedPrefix.count)
             guard let firstScalar = rest.unicodeScalars.first, delimiters.contains(firstScalar) else {
                 continue
             }

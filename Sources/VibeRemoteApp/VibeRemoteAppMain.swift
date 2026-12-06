@@ -17,6 +17,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     private let injector = TextInjector()
     private let ipcServer = ApprovalIPCServer()
     private let homeVoice = HomeVoiceClient()
+    private let codexVoice = CodexVoiceClient()
     private let deviceControl = DeviceControlClient()
     private let hud = HUDPanelController()
 
@@ -81,7 +82,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         startNativeHIDMonitorIfQualified()
         bleManager.start()
         asrClient.warmup()
-        logEvent("startup tier=\(policy.qualificationTier.rawValue) workMode=\(policy.workMode.rawValue) homeVoice=\(policy.homeVoiceAvailable) ax=\(policy.accessibilityTrusted)")
+        logEvent("startup tier=\(policy.qualificationTier.rawValue) workMode=\(policy.workMode.rawValue) aiBackend=\(shouldUseCodexAsDefaultAI ? "codex" : "homevoice") homeVoice=\(policy.homeVoiceAvailable) ax=\(policy.accessibilityTrusted)")
 
         focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -119,6 +120,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         ipcServer.stop()
+        codexVoice.cancelPendingAsks()
         logMonitor.stop()
         hidMonitor.stop()
         bleManager.stop()
@@ -174,7 +176,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         let hidDesc = hidMonitor.isSeized ? "已独占接管" : (hidMonitor.isSeizeRequested ? "等待遥控器连接" : "未启用")
         menu.addItem(NSMenuItem(title: "HID 接管：\(hidDesc)", action: nil, keyEquivalent: ""))
         policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
-        menu.addItem(NSMenuItem(title: "家庭语音助理：\(policy.homeVoiceAvailable ? "已连接 ✓" : "未运行")", action: nil, keyEquivalent: ""))
+        let aiEngineTitle = shouldUseCodexAsDefaultAI
+            ? "AI 引擎：Codex CLI（本机配置 ✓）"
+            : "AI 引擎：家庭语音助理（\(policy.homeVoiceAvailable ? "已连接 ✓" : "未运行")）"
+        menu.addItem(NSMenuItem(title: aiEngineTitle, action: nil, keyEquivalent: ""))
         let axOK = injector.hasAccessibilityPermission(prompt: false)
         let permTitle = axOK ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
         let permItem = NSMenuItem(title: permTitle, action: #selector(checkAccessibility), keyEquivalent: "")
@@ -232,6 +237,12 @@ public final class VibeRemoteAppDelegate: NSObject,
         let devStatusItem = NSMenuItem(title: "🏠 检查全屋设备状态", action: #selector(checkHomeDevicesStatus), keyEquivalent: "")
         devStatusItem.target = self
         menu.addItem(devStatusItem)
+
+        if shouldUseCodexAsDefaultAI {
+            let resetCodexItem = NSMenuItem(title: "🧹 清空 Codex 语音上下文", action: #selector(resetCodexVoiceHistory), keyEquivalent: "")
+            resetCodexItem.target = self
+            menu.addItem(resetCodexItem)
+        }
 
         let reloadQual = NSMenuItem(title: "重新读取验收报告", action: #selector(reloadQualification), keyEquivalent: "")
         reloadQual.target = self
@@ -333,6 +344,21 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     @objc private func showStatusFromMenu() {
         showStatusHUD(prefix: "VibeRemote 运行中")
+    }
+
+    private var shouldUseCodexAsDefaultAI: Bool {
+        let override = ProcessInfo.processInfo.environment["VIBE_REMOTE_AI_BACKEND"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if override == "homevoice" {
+            return false
+        }
+        return codexVoice.isAvailable
+    }
+
+    @objc private func resetCodexVoiceHistory() {
+        codexVoice.resetConversation { [weak self] _, speech in
+            guard let self else { return }
+            self.hud.refresh(policy: self.policy, toast: "🧹 \(speech)")
+        }
     }
 
     @objc private func checkHomeDevicesStatus() {
@@ -482,6 +508,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 _ = injector.execute(eff, catalog: policy.catalog)
             case .cancelPendingHomeVoice:
                 homeVoice.cancelPendingAsks()
+                codexVoice.cancelPendingAsks()
             case .deviceControl(let command, let title):
                 deviceControl.executeCommand(command) { [weak self] result in
                     guard let self else { return }
@@ -500,6 +527,18 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                 }
             case .homeVoiceAsk(let text, let audible):
+                if let dictateText = ActionPolicyEngine.extractDictateCommand(from: text) {
+                    let sanitized = TextSanitizer.sanitizeForDesktopComposer(dictateText, allowMultiline: true)
+                    let outcome = injector.insertTextIntoCurrentFocus(sanitized)
+                    let ok = (outcome == .confirmedAX || outcome == .pastedUnconfirmed)
+                    lastVoiceEvent = "dictate_any:\(ok ? "ok" : "fail")"
+                    logEvent("dictateAny ok=\(ok) len=\(sanitized.count)")
+                    if case .approval = policy.overlay { break }
+                    let msg = ok ? "⌨️ 已输入：\(String(sanitized.prefix(40)))" : "⚠️ 未检测到可输入光标或未授辅助功能权限"
+                    hud.refresh(policy: policy, toast: msg)
+                    rebuildMenu()
+                    break
+                }
                 deviceControl.tryVoiceCommand(text) { [weak self] devRes in
                     guard let self else { return }
                     if devRes.matched {
@@ -509,6 +548,26 @@ public final class VibeRemoteAppDelegate: NSObject,
                         let msg = devRes.ok ? devRes.speech : "⚠️ \(devRes.speech)"
                         self.hud.refresh(policy: self.policy, toast: msg)
                         self.rebuildMenu()
+                        return
+                    }
+                    if self.shouldUseCodexAsDefaultAI {
+                        if case .approval = self.policy.overlay { return }
+                        self.hud.refresh(policy: self.policy, toast: "🤖 Codex 处理中：\(String(text.prefix(36)))")
+                        self.codexVoice.ask(text: text, audible: audible) { [weak self] ok, speech in
+                            guard let self else { return }
+                            self.lastVoiceEvent = "codex:\(ok ? "ok" : "fail")"
+                            self.logEvent("codexVoice ok=\(ok) speech=\(String(speech.prefix(60)))")
+                            if case .approval = self.policy.overlay { return }
+                            guard self.policy.workMode != .codingOnly else { return }
+                            let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                let shown = String(trimmed.prefix(120))
+                                self.hud.refresh(policy: self.policy, toast: (ok ? "🤖 " : "⚠️ ") + shown)
+                            } else if !ok {
+                                self.hud.refresh(policy: self.policy, toast: "⚠️ Codex 执行失败")
+                            }
+                            self.rebuildMenu()
+                        }
                         return
                     }
                     guard self.policy.homeVoiceAvailable else {
@@ -858,6 +917,8 @@ public final class VibeRemoteAppDelegate: NSObject,
             "armed": policy.armed,
             "remote_mode": policy.workMode.rawValue,
             "home_voice_available": policy.homeVoiceAvailable,
+            "codex_available": codexVoice.isAvailable,
+            "ai_backend": shouldUseCodexAsDefaultAI ? "codex" : "homevoice",
             "device_control_available": policy.deviceControlAvailable,
             "hid_seized": hidMonitor.isSeized,
             "hid_seize_requested": hidMonitor.isSeizeRequested,
