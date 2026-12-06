@@ -430,6 +430,13 @@ class HomeDevicesController:
             raise DeviceError(fail_speech)
 
     def handle_display(self, target: str, op: str, value: int | None = None) -> dict[str, Any]:
+        res = self._handle_display_impl(target, op, value=value)
+        if res.get("ok") and op in ("on", "off"):
+            self.state["last_display_op"] = {"op": op, "ts": time.time()}
+            self._save_state()
+        return res
+
+    def _handle_display_impl(self, target: str, op: str, value: int | None = None) -> dict[str, Any]:
         displays = self.config["displays"]
         if target in ("primary", "secondary"):
             cfg = displays[target]
@@ -1276,79 +1283,176 @@ class HomeDevicesController:
 
     @staticmethod
     def _strip_zh_filler(text: str) -> str:
-        out = re.sub(r"(?:请|帮我|麻烦|给我|现在|立刻|马上|稍微|一下子|一下|好吗|可以吗|谢谢|吧|呀|啊|呢|的)", "", text)
-        out = re.sub(r"^(?:把|将)+", "", out)
+        # Preserve "全部" so "关闭全部空调" / "全部关闭" stays intact.
+        out = re.sub(r"(?:请|帮我|麻烦|给我|现在|立刻|马上|稍微|一下子|一下|好吗|可以吗|谢谢|吧|呀|啊|呢|的|都)", "", text)
+        out = re.sub(r"^(?:再把|把|将)+", "", out)
         return out.strip()
 
-    def parse_voice_command(self, text: str) -> tuple[str, str, dict[str, Any]] | None:
-        cleaned = re.sub(r"[\s，,。.!！?？、~～]+", "", (text or "").strip())
-        if not cleaned:
-            return None
-        cleaned = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|heyassistant|assistant)", "", cleaned, flags=re.I)
-        lower = self._strip_zh_filler(cleaned.lower())
+    @staticmethod
+    def _detect_on_off(lower: str) -> str | None:
+        if any(w in lower for w in ("没有关", "没关", "还没关", "没息屏", "没熄屏", "没关上", "没关掉")):
+            return "off"
+        if any(w in lower for w in ("没有开", "没开", "还没开", "没打开", "没亮屏")):
+            return "on"
+        if (
+            any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关机", "熄屏", "息屏", "黑屏", "待机", "睡眠", "锁屏", "全关", "关"))
+            and not any(w in lower for w in ("打开", "开启", "开关"))
+        ):
+            return "off"
+        if any(w in lower for w in ("打开", "开启", "唤醒", "亮屏", "恢复", "点亮", "全开")) or lower.startswith("开") or lower.endswith("开"):
+            return "on"
+        return None
+
+    def _find_display_targets(self, lower: str) -> tuple[list[str], list[str]]:
+        if any(w in lower for w in ("截图", "录屏", "共享屏幕", "发我", "发给")):
+            return [], []
+        groups: list[tuple[str, tuple[str, ...]]] = [
+            ("primary", ("主屏", "横屏", "恒屏", "衡屏", "主显示器")),
+            ("secondary", ("副屏", "竖屏", "树屏", "书屏", "数屏", "束屏", "副显示器")),
+            ("remote_mac", ("远程mac屏幕", "远程mac", "远程电脑", "macbookair", "macair", "air屏幕", "air电脑", "笔记本", "air")),
+        ]
+        found: list[tuple[int, str]] = []
+        matched_aliases: list[str] = []
+        for key, aliases in groups:
+            if key not in self.config.get("displays", {}):
+                continue
+            hits = [(lower.find(a), len(a), a) for a in aliases if a in lower]
+            if hits:
+                # Pick earliest match (tie-break longest alias) so order matches speech.
+                hits.sort(key=lambda item: (item[0], -item[1]))
+                found.append((hits[0][0], key))
+                matched_aliases.append(hits[0][2])
+        found.sort(key=lambda item: item[0])
+        ordered = [key for _, key in found]
+        if any(w in lower for w in ("三个屏幕", "全屋屏幕", "所有屏幕", "全部屏幕")):
+            for key in ("primary", "secondary", "remote_mac"):
+                if key in self.config.get("displays", {}) and key not in ordered:
+                    ordered.append(key)
+            for w in ("三个屏幕", "全屋屏幕", "所有屏幕", "全部屏幕"):
+                if w in lower:
+                    matched_aliases.append(w)
+            return ordered, matched_aliases
+        if ordered:
+            return ordered, matched_aliases
+        for alias in ("本机双屏", "双屏", "两块屏", "电脑屏幕", "显示器"):
+            if alias in lower:
+                return ["local_all"], [alias]
+        return [], []
+
+    def _find_ac_targets(self, lower: str) -> list[str]:
+        if any(w in lower for w in ("全部空调", "所有空调", "三个空调", "三台空调", "全屋空调")):
+            return ["ac_all"]
+        spans: list[tuple[int, int, str]] = []
+        for ac_id, cfg in self.config["air_conditioners"].items():
+            candidates = [str(cfg.get("name") or ac_id)] + [str(a) for a in (cfg.get("aliases") or [])]
+            for raw_alias in candidates:
+                al = raw_alias.strip().lower()
+                if not al:
+                    continue
+                pos = lower.find(al)
+                if pos != -1:
+                    spans.append((pos, pos + len(al), ac_id))
+        fallback_rules: list[tuple[str, tuple[str, ...]]] = [
+            ("ac_aux", ("aux", "奥克斯", "客厅")),
+            ("ac_panasonic_2", ("松下2", "松下二", "松下空调2", "松下二号", "松下2号", "房间b", "书房")),
+            ("ac_panasonic_1", ("松下1", "松下", "房间a", "卧室")),
+        ]
+        for ac_id, aliases in fallback_rules:
+            if ac_id not in self.config["air_conditioners"]:
+                continue
+            for al in aliases:
+                pos = lower.find(al)
+                if pos != -1:
+                    spans.append((pos, pos + len(al), ac_id))
+        # Prefer earliest match and longest alias so "松下2" beats substring "松下".
+        spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        result: list[str] = []
+        occupied_end = -1
+        for start, end, ac_id in spans:
+            if start < occupied_end:
+                continue
+            occupied_end = end
+            if ac_id not in result:
+                result.append(ac_id)
+        return result
+
+    def _parse_single_clause(
+        self,
+        lower: str,
+        *,
+        inherited_display_op: str | None = None,
+        allow_followup: bool = False,
+    ) -> list[tuple[str, str, dict[str, Any]]]:
         if not lower:
-            return None
+            return []
 
         # 1. Smart TV (natural Chinese phrases without breaking coding dictation)
         if ("电视" in lower or "投屏" in lower) and not any(w in lower for w in ("空调", "截图", "录屏", "代码", "文件")):
             if "投屏" in lower:
                 if any(w in lower for w in ("退出", "关闭", "关掉", "停止", "结束", "回主页", "回桌面", "回首页")):
-                    return ("tv", "home", {})
+                    return [("tv", "home", {})]
                 if "笔记本" in lower or "air" in lower or "secondary" in lower:
-                    return ("tv", "stream_secondary", {})
+                    return [("tv", "stream_secondary", {})]
                 if "主机" in lower or "电脑" in lower or "primary" in lower or "打开" in lower or lower.startswith("投屏"):
-                    return ("tv", "stream_primary", {})
+                    return [("tv", "stream_primary", {})]
             if "回主页" in lower or "回桌面" in lower or "回首页" in lower or "退出" in lower:
-                return ("tv", "home", {})
+                return [("tv", "home", {})]
             if "静音" in lower:
-                return ("tv", "mute", {})
+                return [("tv", "mute", {})]
             if any(w in lower for w in ("输入源", "信号源", "切换源", "换源")):
-                return ("tv", "source", {})
+                return [("tv", "source", {})]
             if "菜单" in lower:
-                return ("tv", "menu", {})
+                return [("tv", "menu", {})]
             if ("音量" in lower or "声音" in lower) and any(w in lower for w in ("大", "高", "加", "升")):
-                return ("tv", "volume_up", {})
+                return [("tv", "volume_up", {})]
             if ("音量" in lower or "声音" in lower) and any(w in lower for w in ("小", "低", "减", "降")):
-                return ("tv", "volume_down", {})
-            if any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关机", "待机")) or lower.startswith("关") or lower.endswith("关"):
-                return ("tv", "off", {})
-            if any(w in lower for w in ("打开", "开启", "唤醒", "开机")) or lower.startswith("开") or lower.endswith("开"):
-                return ("tv", "on", {})
+                return [("tv", "volume_down", {})]
+            if any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关机", "待机", "没有关", "没关")) or lower.startswith("关") or lower.endswith("关"):
+                return [("tv", "off", {})]
+            if any(w in lower for w in ("打开", "开启", "唤醒", "开机", "没有开", "没开")) or lower.startswith("开") or lower.endswith("开"):
+                return [("tv", "on", {})]
 
-        # 2. Displays (Primary / Secondary / Both / Remote Mac)
-        display_groups: list[tuple[str, tuple[str, ...]]] = [
-            ("remote_mac", ("远程mac屏幕", "远程mac", "远程电脑", "macbookair", "macair", "air屏幕", "air电脑", "笔记本", "air")),
-            ("primary", ("主屏", "横屏", "主显示器")),
-            ("secondary", ("副屏", "竖屏", "副显示器")),
-            ("local_all", ("本机双屏", "双屏", "两块屏", "所有屏幕", "全部屏幕", "电脑屏幕", "显示器")),
-        ]
-        disp_target: str | None = None
-        for key, aliases in display_groups:
-            if any(a in lower for a in aliases):
-                disp_target = key
-                break
-        if disp_target is not None:
+        # 2. Displays (Primary / Secondary / Remote Mac / Local All, supporting multi-target)
+        disp_targets, matched_disp_aliases = self._find_display_targets(lower)
+        if disp_targets:
             bright_m = re.search(r"亮度.*?(?P<lvl>\d{1,3}|一百|[一二两三四五六七八九]?十[一二三四五六七八九]?)[%％]?", lower)
             if bright_m:
                 lvl = parse_spoken_int(bright_m.group("lvl"))
-                if lvl is not None and 0 <= lvl <= 100 and disp_target in ("primary", "secondary", "remote_mac"):
-                    return (disp_target, "brightness", {"value": lvl})
-            if any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关机", "熄屏", "息屏", "黑屏", "待机", "睡眠", "锁屏")) or lower.startswith("关") or lower.endswith("关"):
-                return (disp_target, "off", {})
-            if any(w in lower for w in ("打开", "开启", "唤醒", "亮屏", "恢复", "点亮")) or lower.startswith("开") or lower.endswith("开"):
-                return (disp_target, "on", {})
+                if lvl is not None and 0 <= lvl <= 100:
+                    cmds = [(t, "brightness", {"value": lvl}) for t in disp_targets if t in ("primary", "secondary", "remote_mac")]
+                    if cmds:
+                        return cmds
+            disp_op = self._detect_on_off(lower) or inherited_display_op
+            if disp_op in ("on", "off"):
+                return [(t, disp_op, {}) for t in disp_targets]
+            if allow_followup and len(disp_targets) == 1:
+                last_disp = self.state.get("last_display_op")
+                if isinstance(last_disp, dict):
+                    recent_op = str(last_disp.get("op") or "")
+                    recent_ts = float(last_disp.get("ts") or 0.0)
+                    if recent_op in ("on", "off") and (time.time() - recent_ts) <= 45.0:
+                        leftover = lower
+                        for alias in sorted(matched_disp_aliases, key=len, reverse=True):
+                            leftover = leftover.replace(alias, "")
+                        leftover = re.sub(r"(?:还有|也是|也|还|只剩|就|个|这|那|全部|两个|三个)", "", leftover).strip()
+                        if not leftover:
+                            return [(disp_targets[0], recent_op, {})]
 
         # 3. Air Conditioners (explicit AC name/word OR standalone HVAC controls like "制冷26度" / "高风" / "打开扫风")
         has_ac_noun = ("空调" in lower) or bool(re.search(r"aux|奥克斯|松下", lower)) or (self._match_configured_ac_alias(lower) is not None)
         has_hvac_kw = bool(re.search(r"制冷|制热|暖风|除湿|扫风|风向|风速|低风|中风|高风|强风|弱风", lower))
         has_temp_phrase = bool(re.search(r"(?:温度|升温|降温)|(?:调到|调成|设为|开到)(?:\d{2}|[一二三]十[零〇一二三四五六七八九]?)度", lower))
         if has_ac_noun or has_hvac_kw or has_temp_phrase:
-            ac_id = self._resolve_ac_alias(lower)
-            if ac_id:
-                if any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关机", "关空调")) and "扫风" not in lower:
-                    return (ac_id, "off", {})
+            ac_targets = self._find_ac_targets(lower)
+            if not ac_targets:
+                fallback = self._resolve_ac_alias(lower)
+                if fallback:
+                    ac_targets = [fallback]
+            if ac_targets:
+                if (any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关机", "关空调", "没有关", "没关")) and "扫风" not in lower):
+                    return [(ac_id, "off", {}) for ac_id in ac_targets]
                 if has_ac_noun and (lower.startswith("关") or (lower.endswith("关") and not lower.endswith("开关"))) and "扫风" not in lower:
-                    return (ac_id, "off", {})
+                    return [(ac_id, "off", {}) for ac_id in ac_targets]
 
                 fan: str | None = None
                 if any(w in lower for w in ("高风", "大风", "强风", "风速高", "风速大", "风速最大", "最大风")):
@@ -1378,9 +1482,9 @@ class HomeDevicesController:
                     extra["swing"] = swing
 
                 if any(w in lower for w in ("升温", "调高", "高一点", "热一点", "加一度")):
-                    return (ac_id, "temp_up", extra)
+                    return [(ac_id, "temp_up", dict(extra)) for ac_id in ac_targets]
                 if any(w in lower for w in ("降温", "调低", "低一点", "冷一点", "减一度")):
-                    return (ac_id, "temp_down", extra)
+                    return [(ac_id, "temp_down", dict(extra)) for ac_id in ac_targets]
 
                 mode = None
                 for zh, code in (("制冷", "cool"), ("制热", "heat"), ("暖风", "heat"), ("除湿", "dry"), ("自动", "auto"), ("送风", "fan")):
@@ -1390,17 +1494,17 @@ class HomeDevicesController:
                 temp_match = re.search(r"(?P<t>\d{2}|[一二三][十][零〇一二三四五六七八九]?)(?:度|°c|c)?", lower)
                 temp = parse_spoken_int(temp_match.group("t")) if temp_match else None
                 if temp is not None and 16 <= temp <= 32:
-                    return (ac_id, mode or "set_temp", {"mode": mode, "temp": temp, **extra})
+                    return [(ac_id, mode or "set_temp", {"mode": mode, "temp": temp, **extra}) for ac_id in ac_targets]
                 if mode is not None:
-                    return (ac_id, mode, {"mode": mode, **extra})
+                    return [(ac_id, mode, {"mode": mode, **extra}) for ac_id in ac_targets]
                 if fan is not None:
-                    return (ac_id, "fan_speed", extra)
+                    return [(ac_id, "fan_speed", dict(extra)) for ac_id in ac_targets]
                 if swing is not None:
-                    return (ac_id, "swing", extra)
+                    return [(ac_id, "swing", dict(extra)) for ac_id in ac_targets]
                 if any(w in lower for w in ("开关", "切换电源", "切换开关")):
-                    return (ac_id, "toggle", {})
-                if any(w in lower for w in ("打开", "开启", "开机", "开空调")) or lower.startswith("开") or lower.endswith("开"):
-                    return (ac_id, "on", {})
+                    return [(ac_id, "toggle", {}) for ac_id in ac_targets]
+                if any(w in lower for w in ("打开", "开启", "开机", "开空调", "没有开", "没开")) or lower.startswith("开") or lower.endswith("开"):
+                    return [(ac_id, "on", {}) for ac_id in ac_targets]
 
         # 4. Generic custom_devices aliases (universal webhooks / raw IR / Mi Remote)
         for dev_id, cfg in (self.config.get("custom_devices") or {}).items():
@@ -1409,13 +1513,58 @@ class HomeDevicesController:
             if not matched_alias:
                 continue
             actions = cfg.get("actions") or {}
-            if any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关")) and "off" in actions:
-                return (dev_id, "off", {})
-            if any(w in lower for w in ("打开", "开启", "开", "启动")) and "on" in actions:
-                return (dev_id, "on", {})
+            if any(w in lower for w in ("关闭", "关掉", "关上", "关了", "关", "没有关", "没关")) and "off" in actions:
+                return [(dev_id, "off", {})]
+            if any(w in lower for w in ("打开", "开启", "开", "启动", "没有开", "没开")) and "on" in actions:
+                return [(dev_id, "on", {})]
             if "toggle" in actions:
-                return (dev_id, "toggle", {})
-        return None
+                return [(dev_id, "toggle", {})]
+        return []
+
+    def parse_voice_commands(self, text: str) -> list[tuple[str, str, dict[str, Any]]]:
+        raw = (text or "").strip()
+        if not raw:
+            return []
+        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[，,。.!！?？\s]*", "", raw, flags=re.I)
+
+        def _prep(s: str) -> str:
+            c = re.sub(r"[\s，,。.!！?？、~～]+", "", s)
+            return self._strip_zh_filler(c.lower())
+
+        whole_lower = _prep(stripped_prefix)
+        if not whole_lower:
+            return []
+
+        raw_clauses = [p.strip() for p in re.split(r"[，,;；。\n]+|(?:然后|并且|接着|(?<=.)(?:再把|再将))", stripped_prefix) if p.strip()]
+        if len(raw_clauses) > 1:
+            # Find shared display verb in case targets are listed across commas like
+            # "关闭横屏，两个和竖屏，还有远程Mac三个屏幕" or "还有横屏、竖屏，全部都关闭"
+            clause_lowers = [_prep(c) for c in raw_clauses]
+            shared_disp_op: str | None = None
+            for cl in clause_lowers:
+                has_other_domain = ("空调" in cl) or ("电视" in cl) or ("投屏" in cl) or bool(re.search(r"aux|奥克斯|松下|制冷|制热|除湿|扫风", cl))
+                if not has_other_domain:
+                    op = self._detect_on_off(cl)
+                    if op in ("on", "off"):
+                        shared_disp_op = op
+                        break
+            combined: list[tuple[str, str, dict[str, Any]]] = []
+            seen_cmds: set[tuple[str, str, str]] = set()
+            for cl in clause_lowers:
+                cmds = self._parse_single_clause(cl, inherited_display_op=shared_disp_op, allow_followup=False)
+                for cmd in cmds:
+                    sig = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
+                    if sig not in seen_cmds:
+                        seen_cmds.add(sig)
+                        combined.append(cmd)
+            if combined:
+                return combined
+
+        return self._parse_single_clause(whole_lower, allow_followup=True)
+
+    def parse_voice_command(self, text: str) -> tuple[str, str, dict[str, Any]] | None:
+        cmds = self.parse_voice_commands(text)
+        return cmds[0] if cmds else None
 
     def _match_configured_ac_alias(self, lower: str) -> str | None:
         best_match: tuple[int, str] | None = None
@@ -1449,15 +1598,35 @@ class HomeDevicesController:
         return next(iter(self.config["air_conditioners"]), None)
 
     def handle_voice(self, text: str) -> dict[str, Any]:
-        parsed = self.parse_voice_command(text)
-        if parsed is None:
+        cmds = self.parse_voice_commands(text)
+        if not cmds:
             return {"matched": False}
-        target, op, kwargs = parsed
-        try:
-            res = self.execute_action(target, op, **kwargs)
-            return {"matched": True, **res}
-        except DeviceError as exc:
-            return {"matched": True, "ok": False, "speech": exc.speech}
+        speeches: list[str] = []
+        any_ok = False
+        all_ok = True
+        results: list[dict[str, Any]] = []
+        for target, op, kwargs in cmds:
+            try:
+                res = self.execute_action(target, op, **kwargs)
+                ok = bool(res.get("ok", True))
+                any_ok = any_ok or ok
+                all_ok = all_ok and ok
+                speech = str(res.get("speech") or "").strip()
+                if speech:
+                    speeches.append(speech)
+                results.append(res)
+            except DeviceError as exc:
+                all_ok = False
+                speeches.append(exc.speech)
+                results.append({"ok": False, "speech": exc.speech})
+        if len(results) == 1:
+            return {"matched": True, "count": 1, **results[0]}
+        return {
+            "matched": True,
+            "ok": all_ok if all_ok else any_ok,
+            "count": len(results),
+            "speech": "；".join(speeches),
+        }
 
     def status(self) -> dict[str, Any]:
         android_ir = self.android_ir_status()

@@ -525,7 +525,12 @@ public final class VibeRemoteAppDelegate: NSObject,
                         guard self.policy.workMode != .codingOnly else { return }
                         let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
-                            let shown = String(trimmed.prefix(120))
+                            let shown: String
+                            if !ok && trimmed.contains("这次请求没有完成") {
+                                shown = "未匹配本地设备指令；家庭语音 AI 需终端检查 CLI/授权"
+                            } else {
+                                shown = String(trimmed.prefix(120))
+                            }
                             self.hud.refresh(policy: self.policy, toast: (ok ? "🏠 " : "⚠️ ") + shown)
                         } else if !ok {
                             self.hud.refresh(policy: self.policy, toast: "⚠️ 家庭语音助理执行失败")

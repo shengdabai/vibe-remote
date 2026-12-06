@@ -391,6 +391,62 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertEqual(sent[0][0], "192.0.2.99")
             self.assertGreater(sent[0][1], 50)
 
+    def test_compound_multi_device_homophones_correction_and_followup_context(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], timeout: float = 8.0) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if "betterdisplaycli" in cmd[0] and "get" in cmd:
+                    return _ok("1.00")
+                return _ok()
+
+            ctrl = home_devices.HomeDevicesController(
+                config_path=tmp / "devices.json",
+                state_path=tmp / "device-state.json",
+                run=fake_run,
+                port_open=lambda *_a: False,
+                sleep=lambda _s: None,
+            )
+            ctrl.config["displays"]["remote_mac"]["ssh_host"] = "remote-mac.local"
+            ctrl.config["displays"]["remote_mac"]["host_key_alias"] = "remote-mac.local"
+
+            self.assertEqual(
+                ctrl.parse_voice_commands("关闭横屏，两个和竖屏，还有远程Mac三个屏幕。"),
+                [("primary", "off", {}), ("secondary", "off", {}), ("remote_mac", "off", {})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("还有横屏、竖屏，全部都关闭。"),
+                [("primary", "off", {}), ("secondary", "off", {})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("树屏没有关。"),
+                [("secondary", "off", {})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("把三个屏幕都打开"),
+                [("primary", "on", {}), ("secondary", "on", {}), ("remote_mac", "on", {})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开松下 1 空调制冷26度，再把主屏关了"),
+                [("ac_panasonic_1", "cool", {"mode": "cool", "temp": 26}), ("primary", "off", {})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("把松下1空调和奥克斯空调都关了"),
+                [("ac_panasonic_1", "off", {}), ("ac_aux", "off", {})],
+            )
+
+            # Without recent display context, bare "树屏。" does not fire
+            self.assertEqual(ctrl.parse_voice_commands("树屏。"), [])
+
+            # Executing primary off records display context, so follow-up "树屏。" shuts down secondary
+            res_multi = ctrl.handle_voice("还有横屏，全部都关闭。")
+            self.assertTrue(res_multi["matched"] and res_multi["ok"])
+            res_followup = ctrl.handle_voice("树屏。")
+            self.assertTrue(res_followup["matched"] and res_followup["ok"])
+            self.assertEqual(ctrl.state.get("last_display_op", {}).get("op"), "off")
+
 
 if __name__ == "__main__":
     unittest.main()
