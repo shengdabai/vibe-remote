@@ -17,6 +17,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     private let injector = TextInjector()
     private let ipcServer = ApprovalIPCServer()
     private let homeVoice = HomeVoiceClient()
+    private let deviceControl = DeviceControlClient()
     private let hud = HUDPanelController()
 
     private let policy = ActionPolicyEngine()
@@ -38,6 +39,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     private var focusObserver: NSObjectProtocol?
     private var lastPersistedWorkMode: RemoteWorkMode = .auto
     private var lastVoiceEvent: String = "none"
+    private var tickCount: Int = 0
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -212,6 +214,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         showHudItem.target = self
         menu.addItem(showHudItem)
 
+        let devStatusItem = NSMenuItem(title: "🏠 检查全屋设备状态", action: #selector(checkHomeDevicesStatus), keyEquivalent: "")
+        devStatusItem.target = self
+        menu.addItem(devStatusItem)
+
         let reloadQual = NSMenuItem(title: "重新读取验收报告", action: #selector(reloadQualification), keyEquivalent: "")
         reloadQual.target = self
         menu.addItem(reloadQual)
@@ -302,8 +308,25 @@ public final class VibeRemoteAppDelegate: NSObject,
         showStatusHUD(prefix: "VibeRemote 运行中")
     }
 
+    @objc private func checkHomeDevicesStatus() {
+        hud.refresh(policy: policy, toast: "正在检测电视 / 屏幕 / 远程 Mac / IR 桥…")
+        deviceControl.fetchStatus { [weak self] summary in
+            guard let self else { return }
+            self.logEvent("deviceStatus \(summary)")
+            self.hud.refresh(policy: self.policy, toast: summary)
+        }
+    }
+
     @objc private func checkAccessibility() {
-        _ = injector.hasAccessibilityPermission(prompt: true)
+        let trusted = injector.hasAccessibilityPermission(prompt: true)
+        if !trusted {
+            logEvent("accessibility check trusted=false opened_settings=true")
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+            hud.refresh(policy: policy, toast: "若开关已打开仍未授权：请选中 VibeRemote 点底部「-」移除，再用「+」重新添加 ~/Applications/VibeRemote.app")
+        }
         rebuildMenu()
     }
 
@@ -332,18 +355,23 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     private func syncForegroundTarget() {
-        policy.accessibilityTrusted = injector.hasAccessibilityPermission(prompt: false)
+        let prevAx = policy.accessibilityTrusted
+        let curAx = injector.hasAccessibilityPermission(prompt: false)
+        policy.accessibilityTrusted = curAx
+        if curAx != prevAx {
+            logEvent("accessibility changed \(prevAx) -> \(curAx)")
+            rebuildMenu()
+            if curAx {
+                hud.refresh(policy: policy, toast: "✓ 辅助功能权限已生效")
+            }
+        }
         let sec = injector.isSecureInputActive()
         if sec != policy.secureInputActive {
             let secRes = policy.setSecureInput(sec)
             applyEffects(secRes.effects)
         }
         let (target, running) = injector.captureCurrentTarget()
-        let prevGen = policy.focusGeneration
         let res = policy.updateTarget(target, runningBundleIDs: running)
-        if policy.focusGeneration != prevGen {
-            gestureFSM.invalidateActiveGestures()
-        }
         if !res.effects.isEmpty {
             applyEffects(res.effects)
         }
@@ -354,7 +382,10 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     private func onTick() {
-        syncForegroundTarget()
+        tickCount &+= 1
+        if tickCount % 10 == 0 {
+            syncForegroundTarget()
+        }
         // Always expire stale modes BEFORE routing gesture ticks
         let policyRes = policy.tick()
         applyEffects(policyRes.effects)
@@ -390,6 +421,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 shouldUpdateHUD = true
             case .resolveApproval(let requestID, let decision):
                 let hookMode = approvalHookModes.removeValue(forKey: requestID)
+                logEvent("resolveApproval requestID=\(requestID) decision=\(decision.rawValue) hookMode=\(hookMode ?? "unknown")")
                 if decision == .allow && hookMode == "pre_tool_use" && !policy.preToolUseApprovalEnabled {
                     ipcServer.resolveRaw(requestID: requestID, decision: "passthrough")
                 } else {
@@ -397,6 +429,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 }
             case .passthroughApproval(let requestID):
                 approvalHookModes.removeValue(forKey: requestID)
+                logEvent("passthroughApproval requestID=\(requestID)")
                 ipcServer.resolveRaw(requestID: requestID, decision: "passthrough")
             case .insertDraft(let token, let text, let target):
                 guard let profile = policy.catalog[target.bundleID] else {
@@ -411,10 +444,25 @@ public final class VibeRemoteAppDelegate: NSObject,
                     pastedUnconfirmed: outcome == .pastedUnconfirmed
                 )
                 applyEffects(confirm.effects)
+            case .sendConfirmReturn(let target):
+                let ok = injector.execute(eff, catalog: policy.catalog)
+                logEvent("sendConfirmReturn target=\(target.bundleID) pid=\(target.pid) ok=\(ok)")
+                if !ok {
+                    latestToast = "⚠️ 发送回车失败，请检查辅助功能权限（顶部菜单栏 🎙）"
+                    shouldUpdateHUD = true
+                }
             case .sendReturn, .sendEscape, .sendCtrlC, .scroll, .arrowKey, .switchApp:
                 _ = injector.execute(eff, catalog: policy.catalog)
             case .cancelPendingHomeVoice:
                 homeVoice.cancelPendingAsks()
+            case .deviceControl(let command, let title):
+                deviceControl.executeCommand(command) { [weak self] result in
+                    guard let self else { return }
+                    self.logEvent("deviceControl cmd=\(command) ok=\(result.ok) speech=\(result.speech)")
+                    if case .approval = self.policy.overlay { return }
+                    let msg = result.ok ? result.speech : "⚠️ \(result.speech.isEmpty ? title + "失败" : result.speech)"
+                    self.hud.refresh(policy: self.policy, toast: msg)
+                }
             case .homeVoicePrewarm:
                 if !homeVoice.handoffAndPrewarm() {
                     bleManager.closeVoiceFromHost(cancel: true)
@@ -425,20 +473,32 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                 }
             case .homeVoiceAsk(let text, let audible):
-                homeVoice.ask(text: text, audible: audible) { [weak self] ok, speech in
+                deviceControl.tryVoiceCommand(text) { [weak self] devRes in
                     guard let self else { return }
-                    self.lastVoiceEvent = "home_voice:\(ok ? "ok" : "fail")"
-                    self.logEvent("homeVoiceAsk ok=\(ok) speech=\(String(speech.prefix(60)))")
-                    if case .approval = self.policy.overlay { return }
-                    guard self.policy.workMode != .codingOnly else { return }
-                    let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        let shown = String(trimmed.prefix(120))
-                        self.hud.refresh(policy: self.policy, toast: (ok ? "🏠 " : "⚠️ ") + shown)
-                    } else if !ok {
-                        self.hud.refresh(policy: self.policy, toast: "⚠️ 家庭语音助理执行失败")
+                    if devRes.matched {
+                        self.lastVoiceEvent = "device_voice:\(devRes.ok ? "ok" : "fail")"
+                        self.logEvent("deviceVoice ok=\(devRes.ok) speech=\(String(devRes.speech.prefix(60)))")
+                        if case .approval = self.policy.overlay { return }
+                        let msg = devRes.ok ? devRes.speech : "⚠️ \(devRes.speech)"
+                        self.hud.refresh(policy: self.policy, toast: msg)
+                        self.rebuildMenu()
+                        return
                     }
-                    self.rebuildMenu()
+                    self.homeVoice.ask(text: text, audible: audible) { [weak self] ok, speech in
+                        guard let self else { return }
+                        self.lastVoiceEvent = "home_voice:\(ok ? "ok" : "fail")"
+                        self.logEvent("homeVoiceAsk ok=\(ok) speech=\(String(speech.prefix(60)))")
+                        if case .approval = self.policy.overlay { return }
+                        guard self.policy.workMode != .codingOnly else { return }
+                        let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            let shown = String(trimmed.prefix(120))
+                            self.hud.refresh(policy: self.policy, toast: (ok ? "🏠 " : "⚠️ ") + shown)
+                        } else if !ok {
+                            self.hud.refresh(policy: self.policy, toast: "⚠️ 家庭语音助理执行失败")
+                        }
+                        self.rebuildMenu()
+                    }
                 }
             case .homeVoiceStandDown:
                 homeVoice.standDown { [weak self] ok in
@@ -750,13 +810,16 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     public func ipcShouldAcceptApprovalRequest(_ request: ApprovalRequest, hookMode: String, source: String) -> Bool {
         guard policy.armed, policy.qualificationTier == .native, !policy.secureInputActive else {
+            logEvent("approval rejected gate source=\(source) hookMode=\(hookMode) armed=\(policy.armed) tier=\(policy.qualificationTier.rawValue) sec=\(policy.secureInputActive)")
             return false
         }
         if hookMode == "pre_tool_use" {
             guard policy.preToolUseApprovalEnabled && hidMonitor.isSeized else {
+                logEvent("approval rejected pre_tool_use source=\(source) enabled=\(policy.preToolUseApprovalEnabled) seized=\(hidMonitor.isSeized)")
                 return false
             }
             if !policy.allowAllRemoteApprovals && (request.risk == .destructive || request.risk == .unknown) {
+                logEvent("approval rejected strict_risk source=\(source) risk=\(request.risk.rawValue)")
                 return false
             }
             return true
@@ -765,12 +828,14 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     public func ipcDidReceiveApprovalRequest(_ request: ApprovalRequest) {
+        logEvent("approval received id=\(request.requestID) source=\(request.source) tool=\(request.toolName) risk=\(request.risk.rawValue) hookMode=\(request.hookMode)")
         approvalHookModes[request.requestID] = request.hookMode
         let res = policy.presentApprovalRequest(request)
         applyEffects(res.effects)
     }
 
     public func ipcDidExpireOrDisconnect(requestID: String) {
+        logEvent("approval expired_or_disconnected id=\(requestID)")
         approvalHookModes.removeValue(forKey: requestID)
         let res = policy.expireOrWithdrawApproval(requestID: requestID)
         applyEffects(res.effects)

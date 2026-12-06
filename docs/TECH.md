@@ -43,27 +43,35 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 - 永不返回永久通配放行；超时、锁定、Secure Input 或断连直接交还原生弹窗。
 
 ### Layer B — 16 款交互式终端/编码窗口控制与智能联动语音
-支持 16 款白名单终端与编码应用（Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode）及可选本地家庭语音 Socket 桥接（默认 `auto` 智能联动模式：焦点与辅助功能就绪时听写编码草稿，否则无缝降级至家庭语音，且远场暂停时透明执行后自动恢复原暂停状态）：
+支持 16 款白名单终端与编码应用（Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode）及可选本地家庭语音 Socket / 设备桥接（默认 `auto` 智能联动模式：焦点与辅助功能就绪时听写编码草稿，否则无缝降级至设备指令或家庭语音，且远场暂停时透明执行后自动恢复原暂停状态）。按键注入与剪贴板粘贴统一采用 `.cghidEventTap`（按前校验前台 `bundleID`、`pid` 与 Secure Input），确保 Electron/Orca 等终端宿主稳定接收，并支持在辅助功能授权变化时自动检测刷新状态。
 
 | 按键 | 短按 / 默认 | 长按 / 说明 |
 |---|---|---|
 | **Mic** | 按住说话，松开转写并插入草稿（永不自动发送） | 可在菜单栏切为点按免提切换；兼容批次 60s 安全停麦保留草稿 |
 | **Up / Down** | 滚动视图（终端应用发 `Shift+PageUp`/`Shift+PageDown` 防误入备用屏历史；可连发） | HUD 打开或进入 TUI 模式时改为上下方向键（不连发） |
-| **Left / Right** | 仅 HUD 内部切换，或家庭语音模式下切歌 | 不向未打开浮层的前台编码窗口泄漏 |
-| **OK** | HUD 确认；审批 `low` 单按批准；草稿后 / TUI 模式下发单次 `Return` | Layer A 审批长按 `>=0.8s` 见绿条松开批准（全风险等级可用）；空闲态不盲发回车 |
+| **Left / Right** | 设备面板切分组 / HUD 内部切换 / 家庭语音模式下切歌 | 不向未打开浮层的前台编码窗口泄漏 |
+| **OK** | HUD 确认；审批 `low` 单按批准；草稿后 / TUI 模式下发单次 `Return` | Layer A 审批或空闲态任意白名单终端内长按 `>=0.8s` 见绿条松开批准/发回车（短按空闲态仍拦截防误触） |
 | **Back** | 拒绝审批 / 取消录音 / 关闭 HUD / 退出 TUI / 家庭模式退回 `auto`；否则发 `Esc` | 长按 `>=0.8s` 在白名单终端内发 `Ctrl+C`（动态提示当前终端名称） |
 | **Home** | 打开运行中编码应用切换浮层 | — |
 | **YouTube** | 打开预设草稿菜单（`继续` / `跑测试并验证` 等，仅插入草稿） | — |
 | **Netflix** | 切换临时 `↑↓ TUI · OK ↵` 模式（OK/Back/15s 空闲/切窗自动退出） | 长按显示快捷键速查浮窗 |
-| **Input** | 切换 `🏠 随时控机（homeVoice）` 与 `💻+🏠 智能联动（auto）` | 长按 `>=0.8s` 打开家庭快捷指令菜单 |
+| **Input** | 切换 `🏠 随时控机（homeVoice）` 与 `💻+🏠 智能联动（auto）` | 长按 `>=0.8s` 打开四分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷`） |
 | **Vol+ / Vol-** | 通过可选家庭语音 Socket 调节音量 | 默认被 IOHID 独占拦截，不泄漏系统按键 |
 | **Mute** | 智能打断播报或暂停/继续播放 | 长按 `>=0.8s` 一键锁定/暂停遥控器（`🔒 已锁定`） |
 | **Power** | 切换远场唤醒静音状态 | — |
 
+### 可选扩展：全屋设备与 Android 红外桥接（`worker/home_devices.py`）
+- **配置与状态隔离**：默认配置文件 `~/.local/share/vibe-remote/devices.json` 与状态文件 `device-state.json` 均以 `0600` 权限创建；所有子进程调用使用固定 `argv` 列表（禁止 `shell=True`），SSH 主机名与别名经过安全正则校验并强制 `BatchMode=yes`。
+- **电视 / 屏幕 / 空调后端**：
+  - 本地与远程屏幕通过 BetterDisplay CLI（DDC/亮度）及 `BatchMode=yes` SSH 控制；
+  - 智能电视优先走局域网 Wi-Fi ADB，待机不可达时可回退至 USB 红外桥；
+  - 红外桥接（`android/home-remote-ir/`）通过 `adb shell content call` 调用同步 `IrContentProvider`（兼容 Android O+ 后台限制，保留 `IrBroadcastReceiver` 兜底与 `WakeActivity` 解除安装停止态）；
+  - 跨房间空调支持可选 `home_devices.py mijia-login` 绑定小米/米家设备 DID，且仅在指令发送成功后落盘状态。
+
 ## 4. 信任边界与安全保护
 - Secure Input（`IsSecureEventInputEnabled`）或 `AXSecureTextField` 激活时立即锁定并拦截文本注入。
 - 剪贴板粘贴路径先剥离控制字符和尾部换行，检查 `NSPasteboard.changeCount` 确认所有权后才还原剪贴板。
-- 焦点变化（含终端切 Tab / 分屏、窗口标题变化）立即取消在途草稿写入与 TUI 模式，物理长按跨模式切换时通过 `generation` 抑制二次触发。
+- 焦点变化（切窗或切 Tab）立即取消在途草稿写入与 TUI 模式；同应用内的终端窗口标题刷新（如 CLI 状态旋转动画）通过 `appGeneration` 保持长按 `OK` 审批/确认连贯，跨应用或跨 `pid` 切换则立即作废。物理长按跨模式切换时通过 `generation` 抑制二次触发。
 
 ## 5. 两阶段验收标准
 - **Phase 1（配对前离线验证）**：`swift test` 单元测试（ADPCM 黄金向量、HID/BTLEServer 解析与 100ms 歧义丢弃、假时钟手势与跨模式防重入、双层策略）、本地 ASR 静音与缺模型降级测试、AI Hook 集成测试、`package-app.sh` 签名校验与 `--smoke-test` 无聚焦冒烟。

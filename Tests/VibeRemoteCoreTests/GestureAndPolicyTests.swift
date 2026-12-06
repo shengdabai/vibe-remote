@@ -367,20 +367,53 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertTrue(backHome.effects.contains(.homeVoiceStandDown))
         XCTAssertEqual(policy.workMode, .auto)
 
-        // 4. Physical Input long press driven through real GestureStateMachine opens .homeQuickActions
+        // 4. Physical Input long press driven through real GestureStateMachine opens tabbed .homeQuickActions
         for ev in fsm.applySnapshot([.input], source: .iohid) { _ = policy.handleGesture(ev) }
         now += 0.85
         for ev in fsm.tick() { _ = policy.handleGesture(ev) }
         for ev in fsm.applySnapshot([], source: .iohid) { _ = policy.handleGesture(ev) }
-        guard case .homeQuickActions(let idx, _) = policy.overlay else {
+        guard case .homeQuickActions(let idx, let actions) = policy.overlay else {
             return XCTFail("Expected homeQuickActions overlay from physical Input long press")
         }
         XCTAssertEqual(idx, 0)
+        XCTAssertEqual(actions[idx].category, "📺 电视")
+        // Pressing OK on a deviceControl item runs .deviceControl and keeps panel open for consecutive ops
+        let okTV = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(okTV.effects.contains(.deviceControl(command: "tv:on", title: actions[0].title)))
+        XCTAssertNotEqual(policy.overlay, .none)
+
+        // Down stays inside current category; Right hops across 📺 电视 -> 🖥 屏幕 -> ❄️ 空调 -> 🏠 快捷
+        _ = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 1, holdDuration: 0.1))
+        if case .homeQuickActions(let nextIdx, _) = policy.overlay {
+            XCTAssertEqual(actions[nextIdx].deviceCommand, "tv:off")
+        } else {
+            XCTFail("Expected overlay to stay open after Down")
+        }
+        _ = policy.handleGesture(.shortPress(button: .right, source: .iohid, generation: 1, holdDuration: 0.1))
+        if case .homeQuickActions(let screenIdx, _) = policy.overlay {
+            XCTAssertEqual(actions[screenIdx].category, "🖥 屏幕")
+            XCTAssertEqual(actions[screenIdx].deviceCommand, "secondary:off")
+        } else {
+            XCTFail("Expected screen category")
+        }
+        _ = policy.handleGesture(.shortPress(button: .right, source: .iohid, generation: 1, holdDuration: 0.1))
+        if case .homeQuickActions(let acIdx, _) = policy.overlay {
+            XCTAssertEqual(actions[acIdx].category, "❄️ 空调")
+            XCTAssertEqual(actions[acIdx].deviceCommand, "ac_aux:cool:26")
+        } else {
+            XCTFail("Expected AC category")
+        }
+        _ = policy.handleGesture(.shortPress(button: .right, source: .iohid, generation: 1, holdDuration: 0.1))
+        if case .homeQuickActions(let hvIdx, _) = policy.overlay {
+            XCTAssertEqual(actions[hvIdx].category, "🏠 快捷")
+        } else {
+            XCTFail("Expected Home Quick category")
+        }
         let okQuick = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1))
         XCTAssertEqual(policy.overlay, .none)
         XCTAssertTrue(okQuick.effects.contains(.homeVoiceAsk(text: "暂停播放", audible: true)))
 
-        // 5. Coding-only mode ignores Home Voice media keys & cancels pending Home Voice session on switch
+        // 5. Coding-only mode ignores Home Voice media keys, cancels pending Home Voice, yet still opens Device Panel on long Input
         _ = policy.updateTarget(finder)
         let pendingHome = policy.authorizeIncomingVoiceStream()!
         policy.beginVoiceTranscription(sessionID: pendingHome.sessionID)
@@ -389,6 +422,19 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertTrue(switchRes.effects.contains(.cancelPendingHomeVoice))
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects.isEmpty)
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .input, source: .iohid, generation: 1, holdDuration: 0.1)).effects.isEmpty)
+
+        policy.homeVoiceAvailable = false
+        now += 0.10
+        for ev in fsm.applySnapshot([.input], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        for ev in fsm.applySnapshot([], source: .iohid) { _ = policy.handleGesture(ev) }
+        if case .homeQuickActions = policy.overlay {
+            _ = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 1, holdDuration: 0.1))
+            XCTAssertEqual(policy.overlay, .none)
+        } else {
+            XCTFail("Expected device panel to open on long Input even in codingOnly without homeVoice")
+        }
     }
 
     func testConcurrentLayerAApprovalQueueingAndFreshBindSafety() {
@@ -673,5 +719,153 @@ final class GestureAndPolicyTests: XCTestCase {
             focusGenerationAtStart: sessionB.focusGeneration
         )
         XCTAssertTrue(resultB.effects.contains(.homeVoiceAsk(text: "音量调大一点", audible: true)))
+    }
+
+    func testAnytimeLongPressOKDirectTerminalConfirmAndGuards() {
+        now = 1000.0
+        let fsm = GestureStateMachine(clock: { self.now })
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+
+        let orcaElectron = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 25827,
+            windowTitle: "Orca",
+            focusedElementFingerprint: "",
+            focusResolved: false,
+            isSecureField: false
+        )
+        let finder = TargetSnapshot(
+            bundleID: "com.apple.finder",
+            pid: 100,
+            windowTitle: "Finder",
+            focusedElementFingerprint: "",
+            focusResolved: true,
+            isSecureField: false
+        )
+
+        // 1. Without Accessibility, holding OK >= 0.80s warns explicitly and does NOT sendConfirmReturn
+        policy.accessibilityTrusted = false
+        _ = policy.updateTarget(orcaElectron)
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        var warnedAX = false
+        for ev in fsm.tick() {
+            let res = policy.handleGesture(ev)
+            if res.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("辅助功能权限") }; return false }) {
+                warnedAX = true
+            }
+            XCTAssertFalse(res.effects.contains(.sendConfirmReturn(target: orcaElectron)))
+        }
+        XCTAssertTrue(warnedAX)
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            XCTAssertFalse(policy.handleGesture(ev).effects.contains(.sendConfirmReturn(target: orcaElectron)))
+        }
+
+        // 2. With Accessibility enabled on Electron Orca (focusResolved == false):
+        //    short press OK does NOT confirm, whereas hold OK >= 0.80s sets hold-ready and release sends Return
+        policy.accessibilityTrusted = true
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.10
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            XCTAssertFalse(policy.handleGesture(ev).effects.contains(.sendConfirmReturn(target: orcaElectron)))
+        }
+
+        for mode in [RemoteWorkMode.auto, RemoteWorkMode.homeVoice] {
+            _ = policy.setWorkMode(mode)
+            now += 0.10
+            for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+            now += 0.85
+            for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+            XCTAssertTrue(policy.isApprovalHoldReady, "Expected hold-ready in \(mode)")
+            var sent = false
+            for ev in fsm.applySnapshot([], source: .iohid) {
+                if policy.handleGesture(ev).effects.contains(.sendConfirmReturn(target: orcaElectron)) {
+                    sent = true
+                }
+            }
+            XCTAssertTrue(sent, "Expected sendConfirmReturn in \(mode)")
+            XCTAssertFalse(policy.isApprovalHoldReady)
+        }
+        _ = policy.setWorkMode(.auto)
+
+        // 3. Focus change mid-hold MUST cancel direct confirm cleanly
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        XCTAssertTrue(policy.isApprovalHoldReady)
+        let switchRes = policy.updateTarget(ghosttyTarget())
+        XCTAssertTrue(switchRes.effects.contains(.invalidateActiveGestures))
+        fsm.invalidateActiveGestures()
+        XCTAssertFalse(policy.isApprovalHoldReady)
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            let res = policy.handleGesture(ev)
+            XCTAssertFalse(res.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+        }
+
+        // 4. Non-allowlisted app shows toast instead of silent no-op and never emits sendConfirmReturn
+        _ = policy.updateTarget(finder)
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        var warnedNonAllowlisted = false
+        for ev in fsm.tick() {
+            let res = policy.handleGesture(ev)
+            if res.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("白名单") }; return false }) {
+                warnedNonAllowlisted = true
+            }
+            XCTAssertFalse(res.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+        }
+        XCTAssertTrue(warnedNonAllowlisted)
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            XCTAssertFalse(policy.handleGesture(ev).effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+        }
+
+        // 5. Terminal window-title spinner updates mid-hold within the same app MUST NOT cancel direct confirm OK
+        _ = policy.updateTarget(ghosttyTarget(title: "⠋ claude"))
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        let midHoldBeforeThreshold = policy.updateTarget(ghosttyTarget(title: "⠙ claude"))
+        XCTAssertFalse(midHoldBeforeThreshold.effects.contains(.invalidateActiveGestures))
+        now += 0.85
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        XCTAssertTrue(policy.isApprovalHoldReady)
+        let midHoldBeforeRelease = policy.updateTarget(ghosttyTarget(title: "⠹ claude"))
+        XCTAssertFalse(midHoldBeforeRelease.effects.contains(.invalidateActiveGestures))
+        XCTAssertTrue(policy.isApprovalHoldReady)
+        var sentAfterSpinner = false
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            if policy.handleGesture(ev).effects.contains(where: {
+                if case .sendConfirmReturn(let t) = $0 { return t.bundleID == "com.mitchellh.ghostty" && t.pid == 4242 }
+                return false
+            }) {
+                sentAfterSpinner = true
+            }
+        }
+        XCTAssertTrue(sentAfterSpinner)
+        XCTAssertFalse(policy.isApprovalHoldReady)
+
+        // 6. Terminal window-title spinner updates mid-hold during active Layer A approval MUST NOT cancel approval
+        let modalReq = ApprovalRequest(requestID: "req-spinner", sessionID: "s-spin", toolName: "Bash", summary: "swift test", risk: .elevated, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(modalReq)
+        fsm.invalidateActiveGestures()
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        let modalTitleUpdate1 = policy.updateTarget(ghosttyTarget(title: "⠸ claude"))
+        XCTAssertFalse(modalTitleUpdate1.effects.contains(.invalidateActiveGestures))
+        now += 0.85
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        XCTAssertTrue(policy.isApprovalHoldReady)
+        let modalTitleUpdate2 = policy.updateTarget(ghosttyTarget(title: "⠼ claude"))
+        XCTAssertFalse(modalTitleUpdate2.effects.contains(.invalidateActiveGestures))
+        var approvedAfterSpinner = false
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            if policy.handleGesture(ev).effects.contains(.resolveApproval(requestID: "req-spinner", decision: .allow)) {
+                approvedAfterSpinner = true
+            }
+        }
+        XCTAssertTrue(approvedAfterSpinner)
     }
 }

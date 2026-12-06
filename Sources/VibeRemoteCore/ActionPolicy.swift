@@ -248,21 +248,85 @@ public struct HomeQuickActionItem: Equatable, Codable, Sendable {
     public let id: String
     public let title: String
     public let text: String
+    public let category: String
+    public let deviceCommand: String?
 
-    public init(id: String, title: String, text: String) {
+    public init(
+        id: String,
+        title: String,
+        text: String,
+        category: String = "🏠 快捷",
+        deviceCommand: String? = nil
+    ) {
         self.id = id
         self.title = title
         self.text = text
+        self.category = category
+        self.deviceCommand = deviceCommand
+    }
+
+    public static func orderedCategories(in actions: [HomeQuickActionItem]) -> [(category: String, indices: [Int])] {
+        var order: [String] = []
+        var grouped: [String: [Int]] = [:]
+        for (idx, item) in actions.enumerated() {
+            if grouped[item.category] == nil {
+                order.append(item.category)
+                grouped[item.category] = []
+            }
+            grouped[item.category]?.append(idx)
+        }
+        return order.map { ($0, grouped[$0] ?? []) }
     }
 
     public static let defaults: [HomeQuickActionItem] = [
-        HomeQuickActionItem(id: "pause", title: "暂停播放", text: "暂停播放"),
-        HomeQuickActionItem(id: "resume", title: "继续播放", text: "继续播放"),
-        HomeQuickActionItem(id: "next-track", title: "下一首歌", text: "下一首"),
-        HomeQuickActionItem(id: "weather", title: "今天天气", text: "今天天气怎么样"),
-        HomeQuickActionItem(id: "schedule", title: "今日日程与待办", text: "我今天有什么日程"),
-        HomeQuickActionItem(id: "status", title: "查屏幕亮度与音量", text: "现在亮度多少"),
-        HomeQuickActionItem(id: "stand-down", title: "抑制远场唤醒", text: "__stand_down__")
+        // 📺 智能电视（Android IR / Wi-Fi ADB）
+        HomeQuickActionItem(id: "tv-on", title: "智能电视 · 开机 (红外/ADB)", text: "", category: "📺 电视", deviceCommand: "tv:on"),
+        HomeQuickActionItem(id: "tv-off", title: "智能电视 · 关机", text: "", category: "📺 电视", deviceCommand: "tv:off"),
+        HomeQuickActionItem(id: "tv-stream-primary", title: "智能电视 · 投屏桌面主机", text: "", category: "📺 电视", deviceCommand: "tv:stream_primary"),
+        HomeQuickActionItem(id: "tv-stream-secondary", title: "智能电视 · 投屏笔记本", text: "", category: "📺 电视", deviceCommand: "tv:stream_secondary"),
+        HomeQuickActionItem(id: "tv-home", title: "智能电视 · 退出投屏", text: "", category: "📺 电视", deviceCommand: "tv:home"),
+        HomeQuickActionItem(id: "tv-vol-up", title: "智能电视 · 音量 +", text: "", category: "📺 电视", deviceCommand: "tv:volume_up"),
+        HomeQuickActionItem(id: "tv-vol-down", title: "智能电视 · 音量 -", text: "", category: "📺 电视", deviceCommand: "tv:volume_down"),
+        HomeQuickActionItem(id: "tv-mute", title: "智能电视 · 静音切换", text: "", category: "📺 电视", deviceCommand: "tv:mute"),
+
+        // 🖥 电脑屏幕（BetterDisplay DDC + 远程 SSH）
+        HomeQuickActionItem(id: "secondary-off", title: "副屏 · 关屏 (待机)", text: "", category: "🖥 屏幕", deviceCommand: "secondary:off"),
+        HomeQuickActionItem(id: "secondary-on", title: "副屏 · 开屏 (恢复)", text: "", category: "🖥 屏幕", deviceCommand: "secondary:on"),
+        HomeQuickActionItem(id: "primary-off", title: "主屏 · 暗屏", text: "", category: "🖥 屏幕", deviceCommand: "primary:off"),
+        HomeQuickActionItem(id: "primary-on", title: "主屏 · 恢复亮屏", text: "", category: "🖥 屏幕", deviceCommand: "primary:on"),
+        HomeQuickActionItem(id: "local-all-off", title: "本机双屏 · 息屏", text: "", category: "🖥 屏幕", deviceCommand: "local_all:off"),
+        HomeQuickActionItem(id: "local-all-on", title: "本机双屏 · 唤醒", text: "", category: "🖥 屏幕", deviceCommand: "local_all:on"),
+        HomeQuickActionItem(id: "remote-off", title: "远程 Mac · 息屏", text: "", category: "🖥 屏幕", deviceCommand: "remote_mac:off"),
+        HomeQuickActionItem(id: "remote-on", title: "远程 Mac · 唤醒亮屏", text: "", category: "🖥 屏幕", deviceCommand: "remote_mac:on"),
+        HomeQuickActionItem(id: "remote-bright-50", title: "远程 Mac · 亮度 50%", text: "", category: "🖥 屏幕", deviceCommand: "remote_mac:brightness:50"),
+        HomeQuickActionItem(id: "remote-bright-100", title: "远程 Mac · 亮度 100%", text: "", category: "🖥 屏幕", deviceCommand: "remote_mac:brightness:100"),
+
+        // ❄️ 空调（红外桥或米家云端）
+        HomeQuickActionItem(id: "ac-aux-cool", title: "奥克斯 AUX · 开机 (制冷 26°C)", text: "", category: "❄️ 空调", deviceCommand: "ac_aux:cool:26"),
+        HomeQuickActionItem(id: "ac-aux-heat", title: "奥克斯 AUX · 制热 24°C", text: "", category: "❄️ 空调", deviceCommand: "ac_aux:heat:24"),
+        HomeQuickActionItem(id: "ac-aux-up", title: "奥克斯 AUX · 升温 +1°C", text: "", category: "❄️ 空调", deviceCommand: "ac_aux:temp_up"),
+        HomeQuickActionItem(id: "ac-aux-down", title: "奥克斯 AUX · 降温 -1°C", text: "", category: "❄️ 空调", deviceCommand: "ac_aux:temp_down"),
+        HomeQuickActionItem(id: "ac-aux-off", title: "奥克斯 AUX · 关机", text: "", category: "❄️ 空调", deviceCommand: "ac_aux:off"),
+        HomeQuickActionItem(id: "ac-pana1-cool", title: "松下 1 · 开机 (制冷 26°C)", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_1:cool:26"),
+        HomeQuickActionItem(id: "ac-pana1-heat", title: "松下 1 · 制热 24°C", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_1:heat:24"),
+        HomeQuickActionItem(id: "ac-pana1-up", title: "松下 1 · 升温 +1°C", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_1:temp_up"),
+        HomeQuickActionItem(id: "ac-pana1-down", title: "松下 1 · 降温 -1°C", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_1:temp_down"),
+        HomeQuickActionItem(id: "ac-pana1-off", title: "松下 1 · 关机", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_1:off"),
+        HomeQuickActionItem(id: "ac-pana2-cool", title: "松下 2 · 开机 (制冷 26°C)", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_2:cool:26"),
+        HomeQuickActionItem(id: "ac-pana2-heat", title: "松下 2 · 制热 24°C", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_2:heat:24"),
+        HomeQuickActionItem(id: "ac-pana2-up", title: "松下 2 · 升温 +1°C", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_2:temp_up"),
+        HomeQuickActionItem(id: "ac-pana2-down", title: "松下 2 · 降温 -1°C", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_2:temp_down"),
+        HomeQuickActionItem(id: "ac-pana2-off", title: "松下 2 · 关机", text: "", category: "❄️ 空调", deviceCommand: "ac_panasonic_2:off"),
+        HomeQuickActionItem(id: "ac-all-off", title: "全部空调 · 一键关机", text: "", category: "❄️ 空调", deviceCommand: "ac_all:off"),
+
+        // 🏠 家庭语音快捷指令
+        HomeQuickActionItem(id: "pause", title: "暂停播放", text: "暂停播放", category: "🏠 快捷"),
+        HomeQuickActionItem(id: "resume", title: "继续播放", text: "继续播放", category: "🏠 快捷"),
+        HomeQuickActionItem(id: "next-track", title: "下一首歌", text: "下一首", category: "🏠 快捷"),
+        HomeQuickActionItem(id: "weather", title: "今天天气", text: "今天天气怎么样", category: "🏠 快捷"),
+        HomeQuickActionItem(id: "schedule", title: "今日日程与待办", text: "我今天有什么日程", category: "🏠 快捷"),
+        HomeQuickActionItem(id: "status", title: "查屏幕亮度与音量", text: "现在亮度多少", category: "🏠 快捷"),
+        HomeQuickActionItem(id: "stand-down", title: "抑制远场唤醒", text: "__stand_down__", category: "🏠 快捷")
     ]
 }
 
@@ -322,6 +386,7 @@ public enum PolicyEffect: Equatable, Sendable {
     case stopVoiceCapture(cancel: Bool)
     case insertDraft(token: String, text: String, target: TargetSnapshot)
     case sendReturn(target: TargetSnapshot)
+    case sendConfirmReturn(target: TargetSnapshot)
     case sendEscape(target: TargetSnapshot)
     case sendCtrlC(target: TargetSnapshot)
     case scroll(direction: ScrollDirection, target: TargetSnapshot, useTerminalScrollbackBinding: Bool)
@@ -335,6 +400,7 @@ public enum PolicyEffect: Equatable, Sendable {
     case homeVoiceToggleFarFieldPause
     case homeVoiceSmartMuteOrPause
     case cancelPendingHomeVoice
+    case deviceControl(command: String, title: String)
     case showToast(message: String)
     case updateHUD
 }
@@ -411,6 +477,7 @@ public final class ActionPolicyEngine {
     public private(set) var pendingDraftInsertion: PendingDraftInsertion?
     public private(set) var currentTarget: TargetSnapshot?
     public private(set) var focusGeneration: UInt64 = 1
+    public private(set) var appGeneration: UInt64 = 1
     public private(set) var runningSwitchableApps: [AppSurfaceProfile] = []
     public private(set) var cannedPrompts: [CannedPromptItem] = CannedPromptItem.defaults
     public private(set) var homeQuickActions: [HomeQuickActionItem] = HomeQuickActionItem.defaults
@@ -422,9 +489,10 @@ public final class ActionPolicyEngine {
     // Layer A button-down binding: an OK or Back press must originate AFTER the current request was displayed.
     private var boundApprovalDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64, elevatedThresholdMet: Bool)?
     private var boundApprovalBackDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64)?
+    private var boundDirectConfirmDown: (target: TargetSnapshot, source: InputSourceKind, gestureGen: UInt64, appGen: UInt64, thresholdMet: Bool)?
 
     public var isApprovalHoldReady: Bool {
-        boundApprovalDown?.elevatedThresholdMet == true
+        (boundApprovalDown?.elevatedThresholdMet == true) || (boundDirectConfirmDown?.thresholdMet == true)
     }
 
     public init(
@@ -464,6 +532,7 @@ public final class ActionPolicyEngine {
         pendingDraftInsertion = nil
         boundApprovalDown = nil
         boundApprovalBackDown = nil
+        boundDirectConfirmDown = nil
         pendingApprovalQueue.removeAll()
         overlay = .none
         focusGeneration &+= 1
@@ -492,11 +561,13 @@ public final class ActionPolicyEngine {
         tuiArrowExpiresAt = nil
         stagedDraft = nil
         pendingDraftInsertion = nil
+        boundDirectConfirmDown = nil
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         pendingApprovalQueue.removeAll()
         overlay = .none
         focusGeneration &+= 1
+        appGeneration &+= 1
         effects.append(.showToast(message: toast))
         effects.append(.updateHUD)
         return PolicyResult(effects: effects)
@@ -506,6 +577,13 @@ public final class ActionPolicyEngine {
         runningSwitchableApps = catalog.values
             .filter { runningBundleIDs.contains($0.bundleID) }
             .sorted { $0.displayName < $1.displayName }
+
+        let appChanged: Bool
+        if let prev = currentTarget, let next = target {
+            appChanged = (prev.bundleID != next.bundleID) || (prev.pid != next.pid)
+        } else {
+            appChanged = (currentTarget != nil) || (target != nil)
+        }
 
         let changed: Bool
         if let prev = currentTarget, let next = target {
@@ -521,7 +599,23 @@ public final class ActionPolicyEngine {
 
         if changed {
             focusGeneration &+= 1
-            var effects: [PolicyEffect] = [.invalidateActiveGestures]
+            if appChanged {
+                appGeneration &+= 1
+                boundDirectConfirmDown = nil
+            }
+            var effects: [PolicyEffect] = []
+            // Preserve in-flight modal approval holds and same-app direct-confirm holds across terminal window-title spinner updates.
+            let preserveHoldAcrossTitleChange: Bool
+            if case .approval = overlay {
+                preserveHoldAcrossTitleChange = true
+            } else if overlay == .none && boundDirectConfirmDown != nil && !appChanged {
+                preserveHoldAcrossTitleChange = true
+            } else {
+                preserveHoldAcrossTitleChange = false
+            }
+            if !preserveHoldAcrossTitleChange {
+                effects.append(.invalidateActiveGestures)
+            }
             stagedDraft = nil
             pendingDraftInsertion = nil
             if tuiArrowMode {
@@ -556,6 +650,7 @@ public final class ActionPolicyEngine {
         tuiArrowExpiresAt = nil
         stagedDraft = nil
         pendingDraftInsertion = nil
+        boundDirectConfirmDown = nil
         if case .approval = overlay {
             // Preserve active security approval modal across mode updates
         } else {
@@ -679,6 +774,7 @@ public final class ActionPolicyEngine {
         // Clear any bound OK/Back press and cancel in-flight voice capture / pending Home Voice when an approval modal takes precedence!
         boundApprovalDown = nil
         boundApprovalBackDown = nil
+        boundDirectConfirmDown = nil
         overlay = .approval(request)
         var effects: [PolicyEffect] = [.invalidateActiveGestures, .cancelPendingHomeVoice]
         _ = cancelAllVoiceSessions(into: &effects)
@@ -707,6 +803,7 @@ public final class ActionPolicyEngine {
         var effects: [PolicyEffect] = [.invalidateActiveGestures]
         boundApprovalDown = nil
         boundApprovalBackDown = nil
+        boundDirectConfirmDown = nil
         _ = cancelAllVoiceSessions(into: &effects)
         effects.append(.updateHUD)
         return PolicyResult(effects: effects)
@@ -955,6 +1052,7 @@ public final class ActionPolicyEngine {
         case .upAfterCancel(let button, _, _):
             if button == .ok {
                 boundApprovalDown = nil
+                boundDirectConfirmDown = nil
             } else if button == .back {
                 boundApprovalBackDown = nil
             }
@@ -977,11 +1075,19 @@ public final class ActionPolicyEngine {
             return handleMicDown()
         }
         if case .approval(let req) = overlay {
+            boundDirectConfirmDown = nil
             let validSource = (qualificationTier == .native && source == .iohid && armed && !secureInputActive && currentTarget?.isSecureField != true && clock() < req.expiresAt)
             if button == .ok {
                 boundApprovalDown = validSource ? (req.requestID, source, generation, false) : nil
             } else if button == .back {
                 boundApprovalBackDown = validSource ? (req.requestID, source, generation) : nil
+            }
+        } else if overlay == .none, button == .ok {
+            if isLayerBAllowed(source: source), armed, !secureInputActive,
+               let current = verifiedAllowlistedAppTarget() {
+                boundDirectConfirmDown = (current, source, generation, appGeneration, false)
+            } else {
+                boundDirectConfirmDown = nil
             }
         }
         return PolicyResult()
@@ -1119,7 +1225,7 @@ public final class ActionPolicyEngine {
                 tuiArrowExpiresAt = nil
                 return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "已退出 TUI 方向键模式"), .updateHUD])
             }
-            guard let target = verifiedAllowlistedTarget() else { return PolicyResult() }
+            guard let target = verifiedAllowlistedAppTarget() else { return PolicyResult() }
             return PolicyResult(effects: [.sendEscape(target: target), .showToast(message: "Esc → \(displayName(target))")])
 
         case .home:
@@ -1132,7 +1238,7 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [.invalidateActiveGestures, .updateHUD])
 
         case .netflix:
-            guard verifiedAllowlistedTarget() != nil else {
+            guard verifiedAllowlistedAppTarget() != nil else {
                 return PolicyResult(effects: [.showToast(message: "当前不在支持的应用中")])
             }
             tuiArrowMode.toggle()
@@ -1147,8 +1253,7 @@ public final class ActionPolicyEngine {
             return handleUpDown(direction: button == .up ? .up : .down)
 
         case .ok:
-            guard let target = verifiedAllowlistedTarget() else { return PolicyResult() }
-            if tuiArrowMode {
+            if tuiArrowMode, let target = verifiedAllowlistedAppTarget() {
                 tuiArrowMode = false
                 tuiArrowExpiresAt = nil
                 return PolicyResult(effects: [
@@ -1158,6 +1263,7 @@ public final class ActionPolicyEngine {
                     .updateHUD
                 ])
             }
+            guard let target = verifiedAllowlistedTarget() else { return PolicyResult() }
             if let draft = stagedDraft, draft.target.matchesSurface(target), (clock() - draft.insertedAt) <= draftReturnWindowSeconds {
                 stagedDraft = nil
                 return PolicyResult(effects: [
@@ -1166,7 +1272,7 @@ public final class ActionPolicyEngine {
                     .updateHUD
                 ])
             }
-            return PolicyResult(effects: [.showToast(message: "空闲态忽略 OK（需先确认插入草稿或进入 TUI 模式）")])
+            return PolicyResult(effects: [.showToast(message: "空闲态忽略短按 OK（长按 OK ≥0.8s 可直接批准当前终端）")])
 
         default:
             return PolicyResult()
@@ -1218,11 +1324,28 @@ public final class ActionPolicyEngine {
 
         guard isLayerBAllowed(source: source) else { return PolicyResult() }
 
-        if button == .input && threshold >= 0.75 {
-            guard workMode != .codingOnly else { return PolicyResult() }
-            guard homeVoiceAvailable else {
-                return PolicyResult(effects: [.showToast(message: "家庭语音助理未运行")])
+        if button == .ok && threshold >= elevatedHoldRequiredSeconds {
+            guard let current = verifiedAllowlistedAppTarget() else {
+                boundDirectConfirmDown = nil
+                return PolicyResult(effects: [.showToast(message: "当前窗口不在终端/编码白名单中（按 Home 切换窗口）"), .updateHUD])
             }
+            guard accessibilityTrusted else {
+                boundDirectConfirmDown = nil
+                return PolicyResult(effects: [.showToast(message: "⚠️ 需先授权辅助功能权限才能向终端发回车批准（点顶部菜单栏 🎙 授权）"), .updateHUD])
+            }
+            guard let bound = boundDirectConfirmDown,
+                  bound.source == source,
+                  bound.gestureGen == generation,
+                  bound.appGen == appGeneration,
+                  bound.target.bundleID == current.bundleID,
+                  bound.target.pid == current.pid else {
+                return PolicyResult(effects: [.showToast(message: "请重新长按 OK ≥0.8s 确认"), .updateHUD])
+            }
+            boundDirectConfirmDown = (bound.target, bound.source, bound.gestureGen, bound.appGen, true)
+            return PolicyResult(effects: [.showToast(message: "✓ 已达长按阈值，松开 OK 即向 \(displayName(current)) 发送回车批准"), .updateHUD])
+        }
+
+        if button == .input && threshold >= 0.75 {
             overlay = .homeQuickActions(selectedIndex: 0, actions: homeQuickActions)
             return PolicyResult(effects: [.invalidateActiveGestures, .updateHUD])
         }
@@ -1234,7 +1357,7 @@ public final class ActionPolicyEngine {
 
         if button == .back && threshold >= 0.75 {
             guard workMode != .homeVoice,
-                  let target = verifiedAllowlistedTarget(),
+                  let target = verifiedAllowlistedAppTarget(),
                   catalog[target.bundleID]?.isTerminal == true else {
                 return PolicyResult()
             }
@@ -1281,6 +1404,33 @@ public final class ActionPolicyEngine {
                 .updateHUD
             ])
         }
+        if case .none = overlay, button == .ok {
+            let bound = boundDirectConfirmDown
+            boundDirectConfirmDown = nil
+            guard armed, !secureInputActive,
+                  accessibilityTrusted,
+                  isLayerBAllowed(source: source),
+                  let current = verifiedAllowlistedAppTarget(),
+                  let bound,
+                  bound.thresholdMet,
+                  bound.source == source,
+                  bound.gestureGen == generation,
+                  bound.appGen == appGeneration,
+                  bound.target.bundleID == current.bundleID,
+                  bound.target.pid == current.pid,
+                  holdDuration >= elevatedHoldRequiredSeconds else {
+                return PolicyResult()
+            }
+            tuiArrowMode = false
+            tuiArrowExpiresAt = nil
+            stagedDraft = nil
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .sendConfirmReturn(target: current),
+                .showToast(message: "⏎ 已批准确认 → \(displayName(current))"),
+                .updateHUD
+            ])
+        }
         return PolicyResult()
     }
 
@@ -1294,11 +1444,11 @@ public final class ActionPolicyEngine {
     }
 
     private func handleUpDown(direction: ScrollDirection) -> PolicyResult {
-        guard let target = verifiedAllowlistedTarget() else { return PolicyResult() }
-        if tuiArrowMode {
+        if tuiArrowMode, let target = verifiedAllowlistedAppTarget() {
             tuiArrowExpiresAt = clock() + tuiArrowTimeoutSeconds
             return PolicyResult(effects: [.arrowKey(direction: direction, target: target)])
         }
+        guard let target = verifiedAllowlistedAppTarget() else { return PolicyResult() }
         let isTerminal = catalog[target.bundleID]?.isTerminal == true
         return PolicyResult(effects: [
             .scroll(direction: direction, target: target, useTerminalScrollbackBinding: isTerminal)
@@ -1467,21 +1617,48 @@ public final class ActionPolicyEngine {
             overlay = .none
             return PolicyResult(effects: [.invalidateActiveGestures, .updateHUD])
         }
+        let clampedIndex = max(0, min(index, actions.count - 1))
+        let categories = HomeQuickActionItem.orderedCategories(in: actions)
+        let activeCatPos = categories.firstIndex(where: { $0.indices.contains(clampedIndex) }) ?? 0
+        let activeIndices = categories[activeCatPos].indices
+        let posInCat = activeIndices.firstIndex(of: clampedIndex) ?? 0
+
         switch button {
-        case .up, .left:
-            let next = (index - 1 + actions.count) % actions.count
-            overlay = .homeQuickActions(selectedIndex: next, actions: actions)
+        case .up:
+            let nextPos = (posInCat - 1 + activeIndices.count) % activeIndices.count
+            overlay = .homeQuickActions(selectedIndex: activeIndices[nextPos], actions: actions)
             return PolicyResult(effects: [.updateHUD])
-        case .down, .right:
-            let next = (index + 1) % actions.count
-            overlay = .homeQuickActions(selectedIndex: next, actions: actions)
+        case .down:
+            let nextPos = (posInCat + 1) % activeIndices.count
+            overlay = .homeQuickActions(selectedIndex: activeIndices[nextPos], actions: actions)
+            return PolicyResult(effects: [.updateHUD])
+        case .left:
+            let nextCat = (activeCatPos - 1 + categories.count) % categories.count
+            let nextIndex = categories[nextCat].indices.first ?? 0
+            overlay = .homeQuickActions(selectedIndex: nextIndex, actions: actions)
+            return PolicyResult(effects: [.updateHUD])
+        case .right:
+            let nextCat = (activeCatPos + 1) % categories.count
+            let nextIndex = categories[nextCat].indices.first ?? 0
+            overlay = .homeQuickActions(selectedIndex: nextIndex, actions: actions)
             return PolicyResult(effects: [.updateHUD])
         case .ok:
-            overlay = .none
-            guard isLayerBAllowed(source: source), homeVoiceAvailable else {
+            guard isLayerBAllowed(source: source) else {
+                overlay = .none
                 return PolicyResult(effects: [.invalidateActiveGestures, .updateHUD])
             }
-            let chosen = actions[max(0, min(index, actions.count - 1))]
+            let chosen = actions[clampedIndex]
+            if let cmd = chosen.deviceCommand {
+                return PolicyResult(effects: [
+                    .deviceControl(command: cmd, title: chosen.title),
+                    .showToast(message: "⏳ \(chosen.title)…"),
+                    .updateHUD
+                ])
+            }
+            overlay = .none
+            guard homeVoiceAvailable else {
+                return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "家庭语音助理未运行"), .updateHUD])
+            }
             if chosen.text == "__stand_down__" {
                 return PolicyResult(effects: [.invalidateActiveGestures, .homeVoiceStandDown, .showToast(message: "🤫 正在抑制远场唤醒…"), .updateHUD])
             }
@@ -1544,6 +1721,16 @@ public final class ActionPolicyEngine {
     private func verifiedAllowlistedTarget() -> TargetSnapshot? {
         guard let target = currentTarget,
               target.focusResolved,
+              !target.isSecureField,
+              let profile = catalog[target.bundleID],
+              profile.allowInteractiveLayerB else {
+            return nil
+        }
+        return target
+    }
+
+    private func verifiedAllowlistedAppTarget() -> TargetSnapshot? {
+        guard let target = currentTarget,
               !target.isSecureField,
               let profile = catalog[target.bundleID],
               profile.allowInteractiveLayerB else {

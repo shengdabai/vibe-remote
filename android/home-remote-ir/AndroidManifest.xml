@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.viberemote.ir"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk
+        android:minSdkVersion="24"
+        android:targetSdkVersion="34" />
+
+    <uses-permission android:name="android.permission.TRANSMIT_IR" />
+
+    <application
+        android:allowBackup="false"
+        android:label="HomeRemoteIR">
+        <activity
+            android:name=".WakeActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+        <provider
+            android:name=".IrContentProvider"
+            android:authorities="com.viberemote.ir.provider"
+            android:exported="true" />
+        <receiver
+            android:name=".IrBroadcastReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.viberemote.ir.STATUS" />
+                <action android:name="com.viberemote.ir.TRANSMIT" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

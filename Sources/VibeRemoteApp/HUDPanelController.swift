@@ -171,33 +171,73 @@ struct HUDOverlayView: View {
             }
 
         case .homeQuickActions(let selectedIndex, let actions):
-            VStack(alignment: .leading, spacing: 4) {
-                Text("🏠 家庭快捷指令（↑↓ 选择 · OK 执行）")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                ForEach(Array(actions.enumerated()), id: \.offset) { idx, item in
-                    Text(item.title)
-                        .font(.system(size: 12, weight: idx == selectedIndex ? .bold : .regular))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(idx == selectedIndex ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                }
-            }
+            quickActionsView(selectedIndex: selectedIndex, actions: actions)
 
         case .cheatsheet:
             VStack(alignment: .leading, spacing: 3) {
                 Text("G9N9N 按键速查（按任意确认/返回关闭）")
                     .font(.system(size: 11, weight: .bold))
-                Text("Mic：编码/家居自动分流（说“助手…”直达家居）")
+                Text("Mic：编码/家居自动分流（说“助手…”或切家居模式可语音控电视/屏幕/空调）")
                     .font(.system(size: 11))
-                Text("OK：短按批低危 / 长按≥0.8s批全部审批 / 发草稿 · Back：取消/Esc（长按 Ctrl+C）")
+                Text("OK：短按批低危/发草稿 · 长按≥0.8s随时批准当前终端或审批卡 · Back：取消/Esc（长按 Ctrl+C）")
                     .font(.system(size: 11))
-                Text("Input：切家庭模式（长按快捷指令）· 音量/Mute/Power：控家居")
+                Text("长按 Input：打开全屋设备面板（电视 / 屏幕 / 空调）· 短按切模式")
                     .font(.system(size: 11))
                 Text("Home：切应用 · YouTube：预设草稿 · Netflix：TUI 模式")
                     .font(.system(size: 11))
             }
+        }
+    }
+
+    @ViewBuilder
+    private func quickActionsView(selectedIndex: Int, actions: [HomeQuickActionItem]) -> some View {
+        let clamped = actions.isEmpty ? 0 : max(0, min(selectedIndex, actions.count - 1))
+        let categories = HomeQuickActionItem.orderedCategories(in: actions)
+        let activeCat = categories.first(where: { $0.indices.contains(clamped) }) ?? ("🏠 快捷", [])
+        let indices = activeCat.indices
+        let pos = indices.firstIndex(of: clamped) ?? 0
+        let windowSize = 7
+        let start = max(0, min(pos - windowSize / 2, max(0, indices.count - windowSize)))
+        let end = min(indices.count, start + windowSize)
+        let visibleIndices = Array(indices[start..<end])
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                ForEach(Array(categories.enumerated()), id: \.offset) { _, cat in
+                    let isSelected = (cat.category == activeCat.category)
+                    Text(cat.category)
+                        .font(.system(size: 10, weight: isSelected ? .bold : .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.28) : Color.secondary.opacity(0.12),
+                            in: Capsule()
+                        )
+                }
+            }
+            if start > 0 {
+                Text("▲")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            ForEach(visibleIndices, id: \.self) { idx in
+                Text(actions[idx].title)
+                    .font(.system(size: 12, weight: idx == clamped ? .bold : .regular))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(idx == clamped ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            }
+            if end < indices.count {
+                Text("▼")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            Text("←→ 切设备 · ↑↓ 选操作 · OK 执行 · Back 关闭")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
         }
     }
 

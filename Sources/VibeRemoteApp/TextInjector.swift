@@ -159,7 +159,7 @@ public final class TextInjector {
             return .failed
         }
 
-        let posted = postKey(virtualKey: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, targetPID: live.pid)
+        let posted = postKey(virtualKey: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, targetPID: live.pid, useHIDTap: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, savedItems: savedItems)
         }
@@ -183,32 +183,50 @@ public final class TextInjector {
     }
 
     public func execute(_ effect: PolicyEffect, catalog: [String: AppSurfaceProfile]) -> Bool {
-        guard !isSecureInputActive() else { return false }
+        if case .switchApp(let bundleID) = effect {
+            guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else {
+                return false
+            }
+            return app.activate()
+        }
+
+        guard !isSecureInputActive(), hasAccessibilityPermission(prompt: false) else { return false }
+        let frontApp = NSWorkspace.shared.frontmostApplication
         let (live, _) = captureCurrentTarget()
 
+        func matchesFrontmostApp(_ target: TargetSnapshot) -> Bool {
+            guard let frontApp,
+                  frontApp.bundleIdentifier == target.bundleID,
+                  frontApp.processIdentifier == target.pid,
+                  live?.isSecureField != true else {
+                return false
+            }
+            return true
+        }
+
         switch effect {
-        case .sendReturn(let target):
-            guard let live, live.focusResolved, live.matchesSurface(target), !live.isSecureField else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: live.pid)
+        case .sendConfirmReturn(let target), .sendReturn(let target):
+            guard matchesFrontmostApp(target) else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .sendEscape(let target):
-            guard let live, live.focusResolved, live.matchesSurface(target), !live.isSecureField else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: live.pid)
+            guard matchesFrontmostApp(target) else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .sendCtrlC(let target):
-            guard let live, live.focusResolved, live.matchesSurface(target), !live.isSecureField else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_ANSI_C), flags: .maskControl, targetPID: live.pid)
+            guard matchesFrontmostApp(target) else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_ANSI_C), flags: .maskControl, targetPID: target.pid, useHIDTap: true)
 
         case .arrowKey(let direction, let target):
-            guard let live, live.focusResolved, live.matchesSurface(target), !live.isSecureField else { return false }
+            guard matchesFrontmostApp(target) else { return false }
             let code = CGKeyCode(direction == .up ? kVK_UpArrow : kVK_DownArrow)
-            return postKey(virtualKey: code, flags: [], targetPID: live.pid)
+            return postKey(virtualKey: code, flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .scroll(let direction, let target, let useTerminalBinding):
-            guard let live, live.focusResolved, live.matchesSurface(target), !live.isSecureField else { return false }
+            guard matchesFrontmostApp(target) else { return false }
             if useTerminalBinding {
                 let code = CGKeyCode(direction == .up ? kVK_PageUp : kVK_PageDown)
-                return postKey(virtualKey: code, flags: .maskShift, targetPID: live.pid)
+                return postKey(virtualKey: code, flags: .maskShift, targetPID: target.pid, useHIDTap: true)
             } else {
                 let delta: Int32 = (direction == .up) ? 6 : -6
                 guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0) else {
@@ -218,18 +236,12 @@ public final class TextInjector {
                 return true
             }
 
-        case .switchApp(let bundleID):
-            guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else {
-                return false
-            }
-            return app.activate()
-
         default:
             return true
         }
     }
 
-    private func postKey(virtualKey: CGKeyCode, flags: CGEventFlags, targetPID: pid_t) -> Bool {
+    private func postKey(virtualKey: CGKeyCode, flags: CGEventFlags, targetPID: pid_t, useHIDTap: Bool = false) -> Bool {
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
@@ -237,8 +249,13 @@ public final class TextInjector {
         }
         down.flags = flags
         up.flags = flags
-        down.postToPid(targetPID)
-        up.postToPid(targetPID)
+        if useHIDTap {
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        } else {
+            down.postToPid(targetPID)
+            up.postToPid(targetPID)
+        }
         return true
     }
 

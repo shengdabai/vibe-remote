@@ -1,0 +1,221 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "worker"))
+
+import home_devices  # noqa: E402
+import ir_protocols  # noqa: E402
+
+
+def _ok(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+
+
+class IRProtocolTests(unittest.TestCase):
+    def test_xiaomi_tv_ir_keys_valid_even_positive_pulses(self):
+        for key in ("power", "home", "ok", "up", "down", "left", "right", "more"):
+            freq, pattern = ir_protocols.encode_xiaomi_tv_ir(key)
+            self.assertEqual(freq, 38000)
+            self.assertEqual(len(pattern) % 2, 0)
+            self.assertTrue(all(isinstance(x, int) and x > 0 for x in pattern))
+
+    def test_aux_ac_state_checksum_and_pulse_length(self):
+        state = ir_protocols.build_aux_ac_state(power=True, mode="cool", temp=26, fan="auto")
+        self.assertEqual(len(state), 13)
+        self.assertEqual(state[0], 0xC3)
+        self.assertEqual(state[12], sum(state[:12]) & 0xFF)
+        self.assertEqual(state[9], 1 << 5)
+
+        state_off = ir_protocols.build_aux_ac_state(power=False, mode="heat", temp=40, fan="high")
+        self.assertEqual(state_off[9], 0)
+        # Max temp clamps to 32 -> (32 - 8) << 3 = 24 << 3 = 192
+        self.assertEqual((state_off[1] >> 3) & 0x1F, 24)
+        self.assertEqual(state_off[12], sum(state_off[:12]) & 0xFF)
+
+        freq, pattern = ir_protocols.encode_aux_ac_ir(power=True, mode="cool", temp=26)
+        self.assertEqual(freq, 38000)
+        self.assertEqual(len(pattern), 2 + 13 * 16 + 2)
+        self.assertTrue(all(x > 0 for x in pattern))
+
+    def test_panasonic_ac_27_byte_checksum_fan_temp_and_sections(self):
+        state = ir_protocols.build_panasonic_ac_state(power=True, mode="cool", temp=24, fan="auto")
+        self.assertEqual(len(state), 27)
+        self.assertEqual(state[:4], bytes([0x02, 0x20, 0xE0, 0x04]))
+        self.assertEqual(state[13], (3 << 4) | 1)
+        self.assertEqual(state[14], 24 << 1)
+        self.assertEqual(state[26], (0xF4 + sum(state[:26])) & 0xFF)
+
+        fan_state = ir_protocols.build_panasonic_ac_state(power=True, mode="fan", temp=18)
+        self.assertEqual(fan_state[14], 27 << 1)  # Fan mode enforces 27C per IRremoteESP8266
+
+        freq, pattern = ir_protocols.encode_panasonic_ac_ir(power=False, mode="heat", temp=22)
+        self.assertEqual(freq, 36700)
+        # Section 1 (8 bytes) + Section 2 (19 bytes)
+        self.assertEqual(len(pattern), (2 + 8 * 16 + 2) + (2 + 19 * 16 + 2))
+        self.assertTrue(all(x > 0 for x in pattern))
+
+
+class HomeDevicesControllerTests(unittest.TestCase):
+    def _make_controller(self, tmp: Path, run_fn, port_open_fn=None, mijia_fn=None):
+        cfg_path = tmp / "devices.json"
+        if not cfg_path.exists():
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "android_ir_serial": "TESTDEVICE0001",
+                        "displays": {
+                            "remote_mac": {
+                                "ssh_host": "192.0.2.50",
+                                "host_key_alias": "remote-mac.local",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+        return home_devices.HomeDevicesController(
+            config_path=cfg_path,
+            state_path=tmp / "device-state.json",
+            run=run_fn,
+            port_open=port_open_fn or (lambda _h, _p, _t: False),
+            mijia_runner=mijia_fn,
+            sleep=lambda _s: None,
+        )
+
+    def test_voice_parser_covers_all_devices_and_ignores_unrelated(self):
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+
+            expected = [
+                ("打开智能电视", ("tv", "on", {})),
+                ("关电视", ("tv", "off", {})),
+                ("电视投屏主机", ("tv", "stream_primary", {})),
+                ("电视投屏笔记本", ("tv", "stream_secondary", {})),
+                ("电视退出投屏", ("tv", "home", {})),
+                ("关闭副屏", ("secondary", "off", {})),
+                ("打开副屏", ("secondary", "on", {})),
+                ("主屏黑屏", ("primary", "off", {})),
+                ("打开主屏", ("primary", "on", {})),
+                ("本机双屏息屏", ("local_all", "off", {})),
+                ("远程 Mac 息屏", ("remote_mac", "off", {})),
+                ("唤醒远程 Mac", ("remote_mac", "on", {})),
+                ("远程 Mac 屏幕亮度调到 60%", ("remote_mac", "brightness", {"value": 60})),
+                ("打开奥克斯空调制冷26度", ("ac_aux", "cool", {"mode": "cool", "temp": 26})),
+                ("松下 1 空调制热 24 度", ("ac_panasonic_1", "heat", {"mode": "heat", "temp": 24})),
+                ("松下2空调调到25度", ("ac_panasonic_2", "set_temp", {"mode": None, "temp": 25})),
+                ("关闭全部空调", ("ac_all", "off", {})),
+            ]
+            for text, want in expected:
+                self.assertEqual(ctrl.parse_voice_command(text), want, msg=text)
+
+            for non_device in ("今天天气怎么样", "放一首周杰伦", "帮我查明天日程", "主屏亮度调到80"):
+                self.assertIsNone(ctrl.parse_voice_command(non_device), msg=non_device)
+                self.assertEqual(ctrl.handle_voice(non_device), {"matched": False})
+
+    def test_displays_tv_remote_and_ac_execution_paths(self):
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            joined = " ".join(argv)
+            if "get" in argv and "-name=Primary Monitor" in argv and "-vcp=luminance" in argv:
+                return _ok("75")
+            if "pm" in argv and "com.viberemote.ir" in argv:
+                return _ok("package:/data/app/base.apk")
+            if "content" in argv and "status" in argv:
+                return _ok('Result: Bundle[{json={"ok":true,"has_ir":true,"ranges":[[38000,38000]]}}]')
+            if "content" in argv and "transmit" in argv:
+                return _ok('Result: Bundle[{json={"ok":true,"freq":38000,"pulses":96}}]')
+            if "getprop" in argv and "ro.product.model" in argv:
+                return _ok("SmartTV-Test")
+            if "dumpsys" in argv and "power" in argv:
+                return _ok("mWakefulness=Awake")
+            if "adb" in argv[0] and "connect" in argv:
+                return _ok(f"connected to {argv[2]}")
+            if "echo" in argv and "ok" in argv:
+                return _ok("ok")
+            if "-brightness=0.00" in joined or "-brightness=1.00" in joined or "luminance" in joined or "inputSelect" in joined:
+                return _ok("OK")
+            return _ok("OK")
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), fake_run)
+
+            # 1. Secondary monitor off (input 17) & on (input 15)
+            self.assertTrue(ctrl.execute_action("secondary", "off")["ok"])
+            self.assertIn([home_devices.BETTER_DISPLAY_BIN, "set", "-name=Secondary Monitor", "-ddc", "-vcp=inputSelect", "-value=17"], calls)
+            self.assertTrue(ctrl.execute_action("secondary", "on")["ok"])
+            self.assertIn([home_devices.BETTER_DISPLAY_BIN, "set", "-name=Secondary Monitor", "-ddc", "-vcp=inputSelect", "-value=15"], calls)
+
+            # 2. Primary monitor dim blackout saves 75% and restores 75%
+            self.assertTrue(ctrl.execute_action("primary", "off")["ok"])
+            self.assertEqual(ctrl.state["displays"]["primary_saved_luminance"], 75)
+            primary_on = ctrl.execute_action("primary", "on")
+            self.assertTrue(primary_on["ok"])
+            self.assertIn("75%", primary_on["speech"])
+            self.assertIn([home_devices.BETTER_DISPLAY_BIN, "set", "-name=Primary Monitor", "-ddc", "-vcp=luminance", "-value=75"], calls)
+
+            # 3. Remote Mac off/on/brightness via fixed SSH argv
+            self.assertTrue(ctrl.execute_action("remote_mac", "off")["ok"])
+            self.assertTrue(ctrl.execute_action("remote_mac", "on")["ok"])
+            self.assertTrue(ctrl.execute_action("remote_mac", "brightness", value=50)["ok"])
+            self.assertTrue(any("-brightness=0.50" in c for c in calls if home_devices.SSH_BIN in c[0]))
+
+            # 4. Smart TV standby (port closed) falls back cleanly to Android IR wake
+            tv_on = ctrl.execute_action("tv", "on")
+            self.assertTrue(tv_on["ok"])
+            self.assertIn("红外", tv_on["speech"])
+
+            # 5. Same controller with ADB open wakes/controls TV via ADB without IR
+            calls.clear()
+            ctrl_adb = self._make_controller(
+                Path(td),
+                fake_run,
+                port_open_fn=lambda host, port, _t: host == "192.0.2.88" and port == 5555,
+            )
+            ctrl_adb.config["tv"]["subnet"] = "192.0.2"
+            self.assertTrue(ctrl_adb.execute_action("tv", "stream_primary")["ok"])
+            self.assertTrue(any("com.limelight.unofficial/com.limelight.ShortcutTrampoline" in c for c in calls))
+
+            # 6. AUX & Panasonic AC stepping + Android IR transmit
+            calls.clear()
+            res_aux = ctrl.execute_action("ac_aux", "cool", temp=25)
+            self.assertTrue(res_aux["ok"])
+            self.assertIn("25°C", res_aux["speech"])
+            res_up = ctrl.execute_action("ac_aux", "temp_up")
+            self.assertIn("26°C", res_up["speech"])
+            res_p1 = ctrl.execute_action("ac_panasonic_1", "heat", temp=23)
+            self.assertTrue(res_p1["ok"])
+            self.assertIn("制热 23°C", res_p1["speech"])
+            res_all = ctrl.execute_action("ac_all", "off")
+            self.assertTrue(res_all["ok"])
+            self.assertIn("3 台空调", res_all["speech"])
+
+            # 7. Mijia cloud AC without auth/did gives explicit setup guidance
+            ctrl.config["air_conditioners"]["ac_panasonic_2"]["backend"] = "mijia"
+            with self.assertRaises(home_devices.DeviceError) as cm:
+                ctrl.execute_action("ac_panasonic_2", "on")
+            self.assertIn("mijia-login", cm.exception.speech)
+
+    def test_failed_ir_transmit_does_not_mutate_ac_state(self):
+        def failing_ir_run(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            if "transmit" in argv or "TRANSMIT" in argv:
+                return _ok("Error: device offline", returncode=1)
+            return _ok()
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctrl = self._make_controller(tmp, failing_ir_run)
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("ac_aux", "cool", temp=22)
+            self.assertEqual(ctrl.state["ac"], {})
+            self.assertFalse((tmp / "device-state.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
