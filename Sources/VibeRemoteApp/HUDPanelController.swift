@@ -16,6 +16,7 @@ public final class HUDStateModel: ObservableObject {
     @Published public var approvalRemainingSeconds: Int = 0
     @Published public var approvalHoldReady: Bool = false
     @Published public var allowAllRemoteApprovals: Bool = true
+    @Published public var controlTarget: RemoteControlTarget = .localMac
     @Published public var targetName: String = "未聚焦编码窗口"
 }
 
@@ -66,6 +67,13 @@ struct HUDOverlayView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.accentColor.opacity(0.22), in: Capsule())
+            } else if case .device(_, let devName, let devKind) = model.controlTarget {
+                let icon = (devKind == "mac") ? "💻" : "📱"
+                Text("\(icon) \(devName)")
+                    .font(.system(size: 12, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.22), in: Capsule())
             } else if model.workMode == .homeVoice {
                 Text("🏠 家庭语音")
                     .font(.system(size: 12, weight: .bold))
@@ -183,7 +191,9 @@ struct HUDOverlayView: View {
                     .font(.system(size: 11))
                 Text("Power：短按开关空调/主设备 · 长按开关电视 · 长按 Input：全屋设备面板")
                     .font(.system(size: 11))
-                Text("Home：切应用 · YouTube：预设草稿 · Netflix：TUI 模式")
+                Text("跨设备：Input→📱手机/💻电脑 接管手机或远程 Mac · 长按 Back 退回本机")
+                    .font(.system(size: 11))
+                Text("Home：切应用 · YouTube：预设草稿 · Netflix：TUI/设备模式切换")
                     .font(.system(size: 11))
             }
         }
@@ -313,6 +323,7 @@ public final class HUDPanelController {
         model.pendingApprovalCount = policy.pendingApprovalQueue.count
         model.approvalHoldReady = policy.isApprovalHoldReady
         model.allowAllRemoteApprovals = policy.allowAllRemoteApprovals
+        model.controlTarget = policy.activeControlTarget
         if case .approval(let req) = policy.overlay {
             model.approvalRemainingSeconds = max(0, Int(ceil(req.expiresAt - ProcessInfo.processInfo.systemUptime)))
         } else {
@@ -327,27 +338,31 @@ public final class HUDPanelController {
             toastClearWorkItem = clearItem
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: clearItem)
         }
-        switch policy.workMode {
-        case .homeVoice:
-            model.targetName = "家庭语音助理"
-        case .auto:
-            if policy.accessibilityTrusted,
-               let target = policy.currentTarget,
-               target.focusResolved,
-               !target.isSecureField,
-               let profile = policy.catalog[target.bundleID],
-               profile.allowInteractiveLayerB {
-                model.targetName = profile.displayName
-            } else if policy.homeVoiceAvailable {
-                model.targetName = "自动 → 家庭语音"
-            } else {
-                model.targetName = "未聚焦编码窗口"
-            }
-        case .codingOnly:
-            if let target = policy.currentTarget {
-                model.targetName = policy.catalog[target.bundleID]?.displayName ?? target.bundleID
-            } else {
-                model.targetName = "仅编程模式（未聚焦目标）"
+        if case .device(_, let devName, _) = policy.activeControlTarget {
+            model.targetName = "遥控：\(devName)"
+        } else {
+            switch policy.workMode {
+            case .homeVoice:
+                model.targetName = "家庭语音助理"
+            case .auto:
+                if policy.accessibilityTrusted,
+                   let target = policy.currentTarget,
+                   target.focusResolved,
+                   !target.isSecureField,
+                   let profile = policy.catalog[target.bundleID],
+                   profile.allowInteractiveLayerB {
+                    model.targetName = profile.displayName
+                } else if policy.homeVoiceAvailable {
+                    model.targetName = "自动 → 家庭语音"
+                } else {
+                    model.targetName = "未聚焦编码窗口"
+                }
+            case .codingOnly:
+                if let target = policy.currentTarget {
+                    model.targetName = policy.catalog[target.bundleID]?.displayName ?? target.bundleID
+                } else {
+                    model.targetName = "仅编程模式（未聚焦目标）"
+                }
             }
         }
 

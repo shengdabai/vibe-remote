@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,7 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+        os.chmod(cfg_path, 0o600)
         return home_devices.HomeDevicesController(
             config_path=cfg_path,
             state_path=tmp / "device-state.json",
@@ -188,6 +190,7 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 port_open_fn=lambda host, port, _t: host == "192.0.2.88" and port == 5555,
             )
             ctrl_adb.config["tv"]["subnet"] = "192.0.2"
+            ctrl_adb.config["tv"]["model"] = "SmartTV-Test"
             self.assertTrue(ctrl_adb.execute_action("tv", "stream_primary")["ok"])
             self.assertTrue(any("com.limelight.unofficial/com.limelight.ShortcutTrampoline" in c for c in calls))
 

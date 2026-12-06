@@ -256,6 +256,160 @@ public final class TextInjector {
         }
     }
 
+    /// Sends low-latency native gestures/shortcuts to a running macOS iPhone Mirroring window (`com.apple.ScreenContinuity`).
+    public func executeIPhoneMirrorGesture(op: String, shouldAbort: (() -> Bool)? = nil) -> Bool {
+        guard shouldAbort?() != true, !isSecureInputActive(), hasAccessibilityPermission(prompt: false) else { return false }
+        guard let mirrorApp = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.ScreenContinuity" }) else {
+            return false
+        }
+        let pid = mirrorApp.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            mirrorApp.activate()
+            let deadline = Date().addingTimeInterval(0.25)
+            while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid && Date() < deadline && shouldAbort?() != true {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+        guard shouldAbort?() != true,
+              !isSecureInputActive(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            return false
+        }
+        guard let center = mirrorWindowCenter(pid: pid) else {
+            return false
+        }
+
+        let normalizedOp: String
+        switch op {
+        case "up": normalizedOp = "scroll_up"
+        case "down": normalizedOp = "scroll_down"
+        case "left": normalizedOp = "swipe_left"
+        case "right": normalizedOp = "swipe_right"
+        default: normalizedOp = op
+        }
+
+        switch normalizedOp {
+        case "home":
+            guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_ANSI_1), flags: .maskCommand, targetPID: pid, useHIDTap: false)
+        case "recents", "app_switcher":
+            guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_ANSI_2), flags: .maskCommand, targetPID: pid, useHIDTap: false)
+        case "spotlight":
+            guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_ANSI_3), flags: .maskCommand, targetPID: pid, useHIDTap: false)
+        case "back":
+            guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: pid, useHIDTap: false)
+        case "ok":
+            guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: pid, useHIDTap: false)
+        case "scroll_up", "scroll_down", "swipe_left", "swipe_right", "tap":
+            guard shouldAbort?() != true, !isSecureInputActive() else { return false }
+            let prevLoc = CGEvent(source: nil)?.location
+            CGWarpMouseCursorPosition(center)
+            guard shouldAbort?() != true,
+                  !isSecureInputActive(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let freshCenter = mirrorWindowCenter(pid: pid) else {
+                if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                return false
+            }
+            if hypot(freshCenter.x - center.x, freshCenter.y - center.y) > 1.0 {
+                CGWarpMouseCursorPosition(freshCenter)
+            }
+            var ok = false
+            if normalizedOp == "tap" {
+                guard shouldAbort?() != true,
+                      !isSecureInputActive(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      let postCenter = mirrorWindowCenter(pid: pid) else {
+                    if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                    return false
+                }
+                if hypot(postCenter.x - freshCenter.x, postCenter.y - freshCenter.y) > 1.0 {
+                    CGWarpMouseCursorPosition(postCenter)
+                }
+                guard shouldAbort?() != true, !isSecureInputActive() else {
+                    if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                    return false
+                }
+                if let src = CGEventSource(stateID: .hidSystemState),
+                   let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: postCenter, mouseButton: .left),
+                   let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: postCenter, mouseButton: .left) {
+                    down.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                    up.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                    ok = true
+                }
+            } else {
+                guard shouldAbort?() != true,
+                      !isSecureInputActive(),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      let postCenter = mirrorWindowCenter(pid: pid) else {
+                    if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                    return false
+                }
+                if hypot(postCenter.x - freshCenter.x, postCenter.y - freshCenter.y) > 1.0 {
+                    CGWarpMouseCursorPosition(postCenter)
+                }
+                guard shouldAbort?() != true, !isSecureInputActive() else {
+                    if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                    return false
+                }
+                let w1: Int32 = (normalizedOp == "scroll_up") ? 6 : ((normalizedOp == "scroll_down") ? -6 : 0)
+                let w2: Int32 = (normalizedOp == "swipe_left") ? -6 : ((normalizedOp == "swipe_right") ? 6 : 0)
+                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: w1, wheel2: w2, wheel3: 0) {
+                    ev.location = postCenter
+                    ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                    ev.post(tap: .cghidEventTap)
+                    ok = true
+                }
+            }
+            if let prevLoc {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                    CGWarpMouseCursorPosition(prevLoc)
+                }
+            }
+            return ok
+        default:
+            return false
+        }
+    }
+
+    private func mirrorWindowCenter(pid: pid_t) -> CGPoint? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var earlierOccludingRects: [CGRect] = []
+        var bestBounds: CGRect?
+        for item in list {
+            guard let ownerPID = item[kCGWindowOwnerPID as String] as? Int32,
+                  let boundsDict = item[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+            let layer = (item[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (item[kCGWindowAlpha as String] as? Double) ?? 1.0
+            if ownerPID == pid {
+                guard rect.height > 200 && rect.width > 120 else { continue }
+                let candidateCenter = CGPoint(x: rect.midX, y: rect.midY)
+                if earlierOccludingRects.contains(where: { $0.contains(candidateCenter) }) {
+                    // Window center is obscured by another foreground or floating window; fail closed.
+                    return nil
+                }
+                if bestBounds == nil || (rect.width * rect.height) > (bestBounds!.width * bestBounds!.height) {
+                    bestBounds = rect
+                }
+            } else if ownerPID != pid && layer >= 0 && alpha > 0.0 && rect.width > 0 && rect.height > 0 {
+                earlierOccludingRects.append(rect)
+            }
+        }
+        guard let rect = bestBounds else { return nil }
+        return CGPoint(x: rect.midX, y: rect.midY)
+    }
+
     private func postKey(virtualKey: CGKeyCode, flags: CGEventFlags, targetPID: pid_t, useHIDTap: Bool = false) -> Bool {
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),

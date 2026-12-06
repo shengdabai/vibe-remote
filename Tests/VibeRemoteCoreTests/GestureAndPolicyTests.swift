@@ -943,4 +943,139 @@ final class GestureAndPolicyTests: XCTestCase {
         )
         XCTAssertTrue(wakeRes.effects.contains(.homeVoiceAsk(text: "帮我总结今天改了什么", audible: true)))
     }
+
+    func testMultiDeviceControlTargetRoutingLongBackEscapeAndStandaloneVolumeFallback() {
+        now = 1400.0
+        let fsm = GestureStateMachine(clock: { self.now })
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.homeVoiceAvailable = false
+        policy.deviceControlAvailable = true
+        policy.localComputerID = "local_mac"
+
+        // 1. Standalone local Mac volume/mute fallback works even when HomeVoice daemon is offline
+        let volUpLocal = policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(volUpLocal.effects.contains(.deviceControl(command: "local_mac:volume_up", title: "电脑音量 +")))
+        let muteLocal = policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(muteLocal.effects.contains(.deviceControl(command: "local_mac:mute", title: "电脑静音")))
+
+        // 2. Switching to Android phone target routes D-pad/OK/Back/Home/YouTube/Netflix/Vol/Power + repeat scroll
+        let phone = RemoteControlTarget.device(id: "android_primary", name: "Primary Phone", kind: "android")
+        let swRes = policy.setControlTarget(phone)
+        XCTAssertEqual(policy.activeControlTarget, phone)
+        XCTAssertTrue(swRes.effects.contains(.updateHUD))
+
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "android_primary:down", title: "Primary Phone 下")))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .left, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "android_primary:left", title: "Primary Phone 左")))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .home, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "android_primary:home", title: "Primary Phone 主页")))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .youtube, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "android_primary:recents", title: "Primary Phone 多任务")))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "android_primary:toggle_nav", title: "Primary Phone 切换导航模式")))
+        XCTAssertTrue(policy.handleGesture(.repeatTick(button: .up, source: .iohid, generation: 1)).effects.contains(.deviceControl(command: "android_primary:up", title: "Primary Phone 上")))
+
+        // Mic in device mode ALWAYS goes to homeVoice/deviceVoice
+        let ghostty = ghosttyTarget()
+        _ = policy.updateTarget(ghostty)
+        let micAuth = policy.authorizeIncomingVoiceStream()
+        XCTAssertEqual(micAuth?.destination, .homeVoice)
+        policy.cancelActiveVoiceAuthorization(sessionID: micAuth!.sessionID)
+
+        // Layer A approval modal STILL preempts active phone control!
+        let req = ApprovalRequest(requestID: "req-dev", sessionID: "s-dev", toolName: "Bash", summary: "swift test", risk: .low, createdAt: now, expiresAt: now + 20)
+        _ = policy.presentApprovalRequest(req)
+        _ = policy.handleGesture(.down(button: .ok, source: .iohid, generation: 2))
+        let approveRes = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 2, holdDuration: 0.1))
+        XCTAssertTrue(approveRes.effects.contains(.resolveApproval(requestID: "req-dev", decision: .allow)))
+        XCTAssertEqual(policy.activeControlTarget, phone)
+
+        // Long-press Back >= 0.8s exits device control cleanly back to .localMac
+        for ev in fsm.applySnapshot([.back], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        for ev in fsm.applySnapshot([], source: .iohid) { _ = policy.handleGesture(ev) }
+        XCTAssertEqual(policy.activeControlTarget, .localMac)
+    }
+
+    func testSecurityFailsClosedForPowerLongPressCancellationAndCodingOnlyReset() {
+        now = 1600.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.deviceControlAvailable = true
+
+        let gen0 = policy.targetGeneration
+        let armOff = policy.setArmed(false)
+        XCTAssertTrue(armOff.effects.contains(.cancelPendingDeviceControl))
+        XCTAssertGreaterThan(policy.targetGeneration, gen0)
+        let disarmedPower = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.8, source: .iohid, generation: 1))
+        XCTAssertFalse(disarmedPower.effects.contains(where: { if case .deviceControl = $0 { return true }; return false }))
+
+        _ = policy.setArmed(true)
+        let secRes = policy.setSecureInput(true)
+        XCTAssertTrue(secRes.effects.contains(.cancelPendingDeviceControl))
+        let secPower = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.8, source: .iohid, generation: 1))
+        XCTAssertFalse(secPower.effects.contains(where: { if case .deviceControl = $0 { return true }; return false }))
+        _ = policy.setSecureInput(false)
+
+        let phone = RemoteControlTarget.device(id: "android_primary", name: "Primary Phone", kind: "android")
+        let swRes = policy.setControlTarget(phone)
+        XCTAssertTrue(swRes.effects.contains(.cancelPendingDeviceControl))
+        XCTAssertEqual(policy.activeControlTarget, phone)
+        let codingRes = policy.setWorkMode(.codingOnly)
+        XCTAssertTrue(codingRes.effects.contains(.cancelPendingDeviceControl))
+        XCTAssertEqual(policy.activeControlTarget, .localMac)
+
+        _ = policy.setWorkMode(.auto)
+        _ = policy.setControlTarget(phone)
+        let genBeforeModal = policy.targetGeneration
+        let modal = ApprovalRequest(requestID: "req-lock", sessionID: "s-lock", toolName: "Bash", summary: "rm", risk: .elevated, createdAt: now, expiresAt: now + 20)
+        let modalRes = policy.presentApprovalRequest(modal)
+        XCTAssertTrue(modalRes.effects.contains(.cancelPendingDeviceControl))
+        XCTAssertGreaterThan(policy.targetGeneration, genBeforeModal)
+        let modalPower = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.8, source: .iohid, generation: 2))
+        XCTAssertFalse(modalPower.effects.contains(where: { if case .deviceControl = $0 { return true }; return false }))
+        _ = policy.handleGesture(.longPressTriggered(button: .back, threshold: 0.8, source: .iohid, generation: 2))
+        XCTAssertEqual(policy.activeControlTarget, phone)
+
+        _ = policy.expireOrWithdrawApproval(requestID: "req-lock")
+        let micStart = policy.handleGesture(.down(button: .mic, source: .iohid, generation: 3))
+        XCTAssertNotNil(policy.activeVoiceSession)
+        XCTAssertTrue(micStart.effects.contains(where: { if case .startVoiceCapture = $0 { return true }; return false }))
+        let swCancel = policy.setControlTarget(.localMac)
+        XCTAssertTrue(swCancel.effects.contains(.stopVoiceCapture(cancel: true)))
+        XCTAssertNil(policy.activeVoiceSession)
+    }
+
+    func testDeviceVoiceMultilinePreserved() {
+        XCTAssertEqual(TextSanitizer.sanitizeForDeviceVoice("  输入：line1\nline2\n\t"), "输入：line1\nline2\n")
+        XCTAssertEqual(TextSanitizer.sanitizeForDeviceVoice("a\u{0000}\r\nb\n"), "a\nb\n")
+
+        now = 1700.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.deviceControlAvailable = true
+        policy.homeVoiceAvailable = false
+        _ = policy.setControlTarget(.device(id: "android_primary", name: "Primary Phone", kind: "android"))
+
+        guard case .success(let session) = policy.authorizeIncomingVoiceStreamResult() else {
+            return XCTFail("Expected device-mode voice authorization")
+        }
+        policy.beginVoiceTranscription(sessionID: session.sessionID)
+        let res = policy.handleCompletedTranscription(
+            sessionID: session.sessionID,
+            rawText: "输入：line1\nline2\n",
+            targetAtStart: session.target,
+            focusGenerationAtStart: session.focusGeneration
+        )
+        XCTAssertTrue(res.effects.contains(.homeVoiceAsk(text: "输入：line1\nline2\n", audible: true)))
+
+        let iphoneTarget = RemoteControlTarget.device(id: "iphone", name: "iPhone", kind: "iphone")
+        XCTAssertNil(ActionPolicyEngine.resolveUnmatchedVoiceAIFallback(text: "输入示例文本", activeTarget: iphoneTarget))
+        XCTAssertEqual(
+            ActionPolicyEngine.resolveUnmatchedVoiceAIFallback(text: "问Codex：今天天气", activeTarget: iphoneTarget),
+            "今天天气"
+        )
+        XCTAssertEqual(
+            ActionPolicyEngine.resolveUnmatchedVoiceAIFallback(text: "今天天气怎么样", activeTarget: .localMac),
+            "今天天气怎么样"
+        )
+    }
 }

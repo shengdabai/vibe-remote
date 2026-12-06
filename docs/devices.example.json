@@ -1,0 +1,102 @@
+{
+  "android_ir_serial": "",
+  "power_target": "ac_aux",
+  "phones": {
+    "android_primary": {
+      "name": "Primary Android",
+      "backend": "android_adb",
+      "serial": "YOUR_ANDROID_USB_SERIAL",
+      "wifi_hosts": ["192.0.2.10:5555"],
+      "model": "YOUR_DEVICE_MODEL",
+      "screen_size": [1080, 2340],
+      "nav_mode": "swipe",
+      "apps": {
+        "万能遥控": "com.duokan.phone.remotecontroller"
+      },
+      "aliases": ["android 1", "主力手机", "安卓手机", "手机1"]
+    },
+    "android_secondary": {
+      "name": "Secondary Android",
+      "backend": "android_adb",
+      "serial": "",
+      "wifi_hosts": [],
+      "model": "",
+      "screen_size": [1080, 1920],
+      "nav_mode": "swipe",
+      "apps": {},
+      "aliases": ["android 2", "备用手机", "手机2"]
+    },
+    "iphone": {
+      "name": "iPhone",
+      "backend": "iphone_mirroring",
+      "app_name": "iPhone Mirroring",
+      "bundle_id": "com.apple.ScreenContinuity",
+      "aliases": ["iphone", "苹果手机", "iphone镜像"]
+    }
+  },
+  "computers": {
+    "local_mac": {
+      "name": "Local Mac",
+      "backend": "local",
+      "volume_display": "",
+      "aliases": ["local mac", "本机电脑", "本机mac", "本机"]
+    },
+    "remote_mac": {
+      "name": "Remote Mac",
+      "backend": "ssh",
+      "ssh_host": "192.0.2.30",
+      "host_key_alias": "remote-mac.local",
+      "brightness_display": "Built-in Display",
+      "aliases": ["remote mac", "远程电脑", "远程mac", "笔记本"]
+    }
+  },
+  "tv": {
+    "subnet": "",
+    "subnets": [],
+    "port": 5555,
+    "model": "YOUR_TV_MODEL",
+    "miremote_name": "智能电视",
+    "streams": {
+      "primary": "DesktopHost",
+      "secondary": "LaptopHost"
+    },
+    "stream_app": "Desktop",
+    "ir_wake": true
+  },
+  "displays": {
+    "primary": {
+      "name": "Primary Monitor",
+      "label": "主屏",
+      "off_mode": "dim_blackout",
+      "on_input": 17,
+      "off_input": 15
+    },
+    "secondary": {
+      "name": "Secondary Monitor",
+      "label": "副屏",
+      "off_mode": "ddc_input",
+      "on_input": 15,
+      "off_input": 17
+    },
+    "local_all": {
+      "label": "本机双屏"
+    },
+    "remote_mac": {
+      "label": "远程 Mac 屏幕",
+      "ssh_host": "192.0.2.30",
+      "host_key_alias": "remote-mac.local"
+    }
+  },
+  "air_conditioners": {
+    "ac_aux": {
+      "name": "奥克斯空调 (AUX)",
+      "brand": "aux",
+      "backend": "broadlink",
+      "broadlink_host": "192.0.2.40",
+      "default_mode": "cool",
+      "default_temp": 26,
+      "aliases": ["奥克斯", "奥克斯空调", "客厅空调"]
+    }
+  },
+  "custom_devices": {}
+}

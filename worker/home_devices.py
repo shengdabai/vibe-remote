@@ -15,12 +15,15 @@ import concurrent.futures
 import contextlib
 import copy
 import fcntl
+import ipaddress
 import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -30,6 +33,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
+    from .device_fleet import (
+        AndroidPhoneBackend,
+        FleetError,
+        IPhoneMirrorBackend,
+        MacComputerBackend,
+        _default_run as _run_cmd_default,
+        bind_shutdown_token,
+        current_shutdown_token,
+        is_shutting_down,
+        worker_sigterm_guard,
+    )
     from .ir_protocols import (
         PANASONIC_MODELS,
         encode_aux_ac_ir,
@@ -38,12 +52,40 @@ try:
     )
 except ImportError:  # Executed directly as script
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from device_fleet import (  # type: ignore
+        AndroidPhoneBackend,
+        FleetError,
+        IPhoneMirrorBackend,
+        MacComputerBackend,
+        _default_run as _run_cmd_default,
+        bind_shutdown_token,
+        current_shutdown_token,
+        is_shutting_down,
+        worker_sigterm_guard,
+    )
     from ir_protocols import (  # type: ignore
         PANASONIC_MODELS,
         encode_aux_ac_ir,
         encode_panasonic_ac_ir,
         encode_xiaomi_tv_ir,
     )
+
+
+def _run_with_shutdown_token(token: Any, fn: Callable[..., Any], *args: Any) -> Any:
+    with bind_shutdown_token(token):
+        if is_shutting_down():
+            raise SystemExit(143)
+        return fn(*args)
+
+
+def _shutdown_pool(pool: concurrent.futures.ThreadPoolExecutor, *, cancel_futures: bool = False) -> None:
+    if cancel_futures:
+        try:
+            pool.shutdown(wait=True, cancel_futures=True)
+            return
+        except TypeError:
+            pass
+    pool.shutdown(wait=True)
 
 
 STATE_DIR = Path.home() / ".local" / "share" / "vibe-remote"
@@ -71,8 +113,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "android_ir_serial": "",
     "power_target": "ac_aux",
     "tv": {
-        "subnet": "192.168.1",
-        "subnets": ["192.168.1"],
+        "subnet": "",
+        "subnets": [],
         "port": 5555,
         "model": "",
         "miremote_name": "智能电视",
@@ -137,6 +179,53 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "custom_devices": {},
+    "phones": {
+        "android_primary": {
+            "name": "主力 Android",
+            "backend": "android_adb",
+            "serial": "",
+            "wifi_hosts": [],
+            "model": "",
+            "screen_size": [1080, 2340],
+            "nav_mode": "swipe",
+            "apps": {},
+            "aliases": ["android 1", "android_primary", "主力手机", "安卓手机", "手机1", "手机"],
+        },
+        "android_secondary": {
+            "name": "备用 Android",
+            "backend": "android_adb",
+            "serial": "",
+            "wifi_hosts": [],
+            "model": "",
+            "screen_size": [1080, 1920],
+            "nav_mode": "swipe",
+            "apps": {},
+            "aliases": ["android 2", "android_secondary", "备用手机", "手机2"],
+        },
+        "iphone": {
+            "name": "iPhone",
+            "backend": "iphone_mirroring",
+            "app_name": "iPhone Mirroring",
+            "bundle_id": "com.apple.ScreenContinuity",
+            "aliases": ["iphone", "苹果手机", "iphone镜像", "手机镜像"],
+        },
+    },
+    "computers": {
+        "local_mac": {
+            "name": "本机 Mac",
+            "backend": "local",
+            "volume_display": "",
+            "aliases": ["local mac", "local_mac", "本机电脑", "本机mac", "本机"],
+        },
+        "remote_mac": {
+            "name": "远程 Mac",
+            "backend": "ssh",
+            "ssh_host": "",
+            "host_key_alias": "",
+            "brightness_display": "Built-in Display",
+            "aliases": ["remote mac", "remote_mac", "远程电脑", "远程mac", "笔记本"],
+        },
+    },
     "mijia": {
         "auth_path": str(DEFAULT_MIJIA_AUTH_PATH),
     },
@@ -193,16 +282,6 @@ class DeviceError(Exception):
         self.speech = speech
 
 
-def _run_cmd_default(argv: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        argv,
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        timeout=timeout,
-    )
-
-
 def _port_open_default(host: str, port: int, timeout: float = 0.25) -> bool:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
@@ -225,9 +304,11 @@ class HomeDevicesController:
         mijia_runner: Callable[[dict[str, Any], str, dict[str, Any]], dict[str, Any]] | None = None,
         broadlink_runner: Callable[[dict[str, Any], list[int], str], dict[str, Any]] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        captures_dir: Path | None = None,
     ):
         self.config_path = config_path
         self.state_path = state_path
+        self._loaded_state_snapshot: dict[str, Any] = {"displays": {}, "ac": {}, "tv": {}, "phone_nav_mode": {}}
         self.run = run
         self.port_open = port_open
         self.mijia_runner = mijia_runner
@@ -235,41 +316,155 @@ class HomeDevicesController:
         self.sleep = sleep
         self.config = self._load_or_init_config()
         self.state = self._load_state()
+        self.android_backend = AndroidPhoneBackend(
+            run=run,
+            port_open=port_open,
+            sleep=sleep,
+            captures_dir=captures_dir or (state_path.parent / "captures"),
+        )
+        self.mac_backend = MacComputerBackend(
+            run=run,
+            captures_dir=captures_dir or (state_path.parent / "captures"),
+        )
+        self.iphone_backend = IPhoneMirrorBackend(run=run, sleep=sleep)
+
+    @staticmethod
+    def _validate_private_path(path: Path, *, is_dir: bool, label: str) -> None:
+        if path.is_symlink():
+            raise DeviceError(f"{label}不能是软链接")
+        if not path.exists():
+            return
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise DeviceError(f"{label}不能是软链接")
+        if is_dir and not stat.S_ISDIR(st.st_mode):
+            raise DeviceError(f"{label}必须是目录")
+        if not is_dir and not stat.S_ISREG(st.st_mode):
+            raise DeviceError(f"{label}必须是普通文件")
+        if st.st_uid != os.getuid():
+            raise DeviceError(f"{label}归属权限异常")
+        if (st.st_mode & 0o077) != 0:
+            raise DeviceError(f"{label}权限过宽，请设为仅本人可读写（0600/0700）")
 
     def _load_or_init_config(self) -> dict[str, Any]:
+        parent = self.config_path.parent
+        self._validate_private_path(parent, is_dir=True, label="设备配置目录")
+        if self.config_path.is_symlink():
+            raise DeviceError("设备配置文件不能是软链接")
         if not self.config_path.exists():
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(self.config_path.parent, 0o700)
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(parent, 0o700)
             fd = os.open(self.config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(DEFAULT_CONFIG, fh, ensure_ascii=False, indent=2)
             return copy.deepcopy(DEFAULT_CONFIG)
+        self._validate_private_path(self.config_path, is_dir=False, label="设备配置文件")
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return copy.deepcopy(DEFAULT_CONFIG)
-        return _deep_merge(DEFAULT_CONFIG, raw)
+        merged = _deep_merge(DEFAULT_CONFIG, raw)
+        # Keep displays.remote_mac and computers.remote_mac SSH host/alias synchronized when either is customized, and reject conflicts.
+        raw_disp_remote = (raw.get("displays") or {}).get("remote_mac") if isinstance(raw.get("displays"), dict) else None
+        raw_comp_remote = (raw.get("computers") or {}).get("remote_mac") if isinstance(raw.get("computers"), dict) else None
+        disp_remote = (merged.get("displays") or {}).get("remote_mac")
+        comp_remote = (merged.get("computers") or {}).get("remote_mac")
+        if isinstance(disp_remote, dict) and isinstance(comp_remote, dict):
+            for field in ("ssh_host", "host_key_alias"):
+                val_comp = str(raw_comp_remote.get(field) or "").strip() if isinstance(raw_comp_remote, dict) else ""
+                val_disp = str(raw_disp_remote.get(field) or "").strip() if isinstance(raw_disp_remote, dict) else ""
+                if val_comp and val_disp and val_comp != val_disp:
+                    raise DeviceError("远程 Mac SSH 配置存在冲突，请保持 displays.remote_mac 与 computers.remote_mac 一致")
+                if val_comp and not val_disp:
+                    disp_remote[field] = val_comp
+                elif val_disp and not val_comp:
+                    comp_remote[field] = val_disp
+        return merged
 
     def _load_state(self) -> dict[str, Any]:
+        default_state: dict[str, Any] = {"displays": {}, "ac": {}, "tv": {}, "phone_nav_mode": {}}
+        self._validate_private_path(self.state_path.parent, is_dir=True, label="状态目录")
+        self._validate_private_path(self.state_path, is_dir=False, label="状态文件")
         if not self.state_path.exists():
-            return {"displays": {}, "ac": {}, "tv": {}}
+            self._loaded_state_snapshot = copy.deepcopy(default_state)
+            return default_state
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 data.setdefault("displays", {})
                 data.setdefault("ac", {})
                 data.setdefault("tv", {})
+                data.setdefault("phone_nav_mode", {})
+                self._loaded_state_snapshot = copy.deepcopy(data)
                 return data
         except (OSError, ValueError):
             pass
-        return {"displays": {}, "ac": {}, "tv": {}}
+        self._loaded_state_snapshot = copy.deepcopy(default_state)
+        return default_state
 
     def _save_state(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".json.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(self.state, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.state_path)
+        self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._validate_private_path(self.state_path.parent, is_dir=True, label="状态目录")
+        if self.state_path.is_symlink():
+            raise DeviceError("状态文件不能是软链接")
+        lock_path = self.state_path.with_suffix(".state.lock")
+        if lock_path.is_symlink():
+            raise DeviceError("状态锁文件不能是软链接")
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            self._validate_private_path(self.state_path, is_dir=False, label="状态文件")
+            merged: dict[str, Any] = {"displays": {}, "ac": {}, "tv": {}, "phone_nav_mode": {}}
+            if self.state_path.exists():
+                try:
+                    on_disk = json.loads(self.state_path.read_text(encoding="utf-8"))
+                    if isinstance(on_disk, dict):
+                        merged.update(on_disk)
+                except (OSError, ValueError):
+                    pass
+            snap = self._loaded_state_snapshot or {}
+            for k, val in self.state.items():
+                old_val = snap.get(k)
+                if val == old_val:
+                    if k not in merged:
+                        merged[k] = copy.deepcopy(val)
+                    continue
+                if isinstance(val, dict) and isinstance(merged.get(k), dict):
+                    old_dict = old_val if isinstance(old_val, dict) else {}
+                    for sk, sv in val.items():
+                        if sv != old_dict.get(sk):
+                            merged[k][sk] = copy.deepcopy(sv)
+                    for removed_k in set(old_dict) - set(val):
+                        merged[k].pop(removed_k, None)
+                else:
+                    merged[k] = copy.deepcopy(val)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.state_path.parent,
+                    prefix=f".{self.state_path.stem}-",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_path = fh.name
+                    json.dump(merged, fh, ensure_ascii=False, indent=2)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self.state_path)
+            except BaseException:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            self.state = merged
+            self._loaded_state_snapshot = copy.deepcopy(merged)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     @contextlib.contextmanager
     def _adb_lock(self):
@@ -312,10 +507,10 @@ class HomeDevicesController:
             if line.strip() and not line.startswith("List of")
         )
         if not connected:
-            return {"connected": False, "installed": False, "has_ir": False, "serial": serial}
+            return {"connected": False, "installed": False, "has_ir": False}
         pkg_code, pkg_out = self._cmd([ADB_BIN, "-s", serial, "shell", "pm", "path", IR_PACKAGE], timeout=4.0)
         if pkg_code != 0 or "package:" not in pkg_out:
-            return {"connected": True, "installed": False, "has_ir": False, "serial": serial}
+            return {"connected": True, "installed": False, "has_ir": False}
         cc_code, cc_out = self._cmd(
             [ADB_BIN, "-s", serial, "shell", "content", "call", "--uri", IR_PROVIDER_URI, "--method", "status"],
             timeout=5.0,
@@ -349,7 +544,6 @@ class HomeDevicesController:
             "installed": True,
             "has_ir": has_ir,
             "ranges": parsed.get("ranges") if parsed else [],
-            "serial": serial,
         }
 
     def transmit_android_ir(self, freq_hz: int, pattern: list[int], label: str) -> None:
@@ -831,6 +1025,7 @@ class HomeDevicesController:
             "volume_up": ("btn_volume_up", 3, "电视音量已调大"),
             "volume_down": ("btn_volume_down", 3, "电视音量已调小"),
             "mute": ("btn_mute", 1, "已切换电视静音"),
+            "unmute": ("btn_volume_up", 1, "已恢复电视声音"),
             "home": ("btn_home", 1, "电视已返回主页"),
             "back": ("btn_back", 1, "电视已返回"),
             "menu": ("btn_menu", 1, "已打开电视菜单"),
@@ -857,7 +1052,7 @@ class HomeDevicesController:
 
     def _adb_tv_serial(self, deadline_seconds: float = 3.0) -> str | None:
         tv_cfg = self.config["tv"]
-        primary_subnet = str(tv_cfg.get("subnet") or "192.168.1").strip()
+        primary_subnet = str(tv_cfg.get("subnet") or "").strip()
         raw_subnets = tv_cfg.get("subnets")
         subnets: list[str] = []
         for s in ([primary_subnet] + (list(raw_subnets) if isinstance(raw_subnets, list) else [])):
@@ -866,18 +1061,34 @@ class HomeDevicesController:
                 subnets.append(ss)
         port = int(tv_cfg.get("port") or 5555)
         model = str(tv_cfg.get("model") or "").strip()
+        if not model or not subnets:
+            return None
 
         cached = str(self.state["tv"].get("serial") or "")
         candidates: list[str] = []
         if cached and ":" in cached:
             host = cached.split(":", 1)[0]
-            if self.port_open(host, port, 0.3):
+            try:
+                addr = ipaddress.IPv4Address(host)
+                in_subnet = addr.exploded.rsplit(".", 1)[0] in subnets
+            except ValueError:
+                in_subnet = False
+            if in_subnet and self.port_open(host, port, 0.3):
                 candidates.append(host)
         if not candidates:
             hosts = [f"{sub}.{i}" for sub in subnets for i in range(2, 255)]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
-                results = pool.map(lambda h: self.port_open(h, port, 0.25), hosts)
-                candidates = [h for h, is_open in zip(hosts, results) if is_open]
+            shutdown_token = current_shutdown_token()
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=64)
+            try:
+                futs = [pool.submit(_run_with_shutdown_token, shutdown_token, self.port_open, h, port, 0.25) for h in hosts]
+                candidates = [h for h, fut in zip(hosts, futs) if fut.result()]
+            except BaseException:
+                _shutdown_pool(pool, cancel_futures=True)
+                raise
+            else:
+                _shutdown_pool(pool)
+        if not candidates:
+            return None
 
         deadline = time.monotonic() + deadline_seconds
         adb_ports: list[int | None] = [self.state["tv"].get("adb_port") or None, 5039]
@@ -891,7 +1102,7 @@ class HomeDevicesController:
                 if code != 0 or "connected to" not in out:
                     continue
                 code, m_out = self._cmd([*prefix, "-s", serial, "shell", "getprop", "ro.product.model"], timeout=2.5)
-                if code == 0 and m_out.strip() and (not model or m_out.strip() == model):
+                if code == 0 and m_out.strip() == model:
                     self.state["tv"]["serial"] = serial
                     self.state["tv"]["adb_port"] = adb_port
                     self._save_state()
@@ -974,7 +1185,7 @@ class HomeDevicesController:
 
         serial = self._adb_tv_serial(deadline_seconds=2.5)
         if not serial:
-            if miremote_name and op in ("volume_up", "volume_down", "mute", "home", "back", "menu", "source", "ok", "up", "down", "left", "right"):
+            if miremote_name and op in ("volume_up", "volume_down", "mute", "unmute", "home", "back", "menu", "source", "ok", "up", "down", "left", "right"):
                 return self._miremote_control_tv(miremote_name, op)
             raise DeviceError("智能电视未响应（请先按开机唤醒电视）")
 
@@ -987,6 +1198,9 @@ class HomeDevicesController:
         if op == "mute":
             self._tv_adb_key(serial, 164)
             return {"ok": True, "speech": "📺 已切换电视静音"}
+        if op == "unmute":
+            self._tv_adb_key(serial, 24)
+            return {"ok": True, "speech": "📺 电视已恢复声音"}
         if op == "home":
             self._cmd([*self._tv_adb_prefix(), "-s", serial, "shell", "am", "force-stop", "com.limelight.unofficial"], timeout=4.0)
             self._tv_adb_key(serial, 3)
@@ -1252,6 +1466,23 @@ class HomeDevicesController:
 
     # --- Unified Action Dispatch & Voice Parser ---
 
+    def _resolve_target_meta(self, target_id: str) -> dict[str, str]:
+        tid = (target_id or "").strip().lower()
+        if tid in ("", "local", "local_mac"):
+            return {"id": "local", "name": "本机电脑", "kind": "local"}
+        phones = self.config.get("phones") or {}
+        if tid in phones:
+            cfg = phones[tid]
+            kind = "iphone" if str(cfg.get("backend") or "").lower() == "iphone_mirroring" else "android"
+            return {"id": tid, "name": str(cfg.get("name") or tid), "kind": kind}
+        computers = self.config.get("computers") or {}
+        if tid in computers:
+            cfg = computers[tid]
+            if str(cfg.get("backend") or "local").lower() == "local":
+                return {"id": "local", "name": str(cfg.get("name") or tid), "kind": "local"}
+            return {"id": tid, "name": str(cfg.get("name") or tid), "kind": "mac"}
+        raise DeviceError(f"未知遥控目标：{target_id}")
+
     def execute_action(
         self,
         target: str,
@@ -1261,7 +1492,17 @@ class HomeDevicesController:
         value: int | None = None,
         fan: str | None = None,
         swing: str | None = None,
+        app: str | None = None,
+        text: str | None = None,
     ) -> dict[str, Any]:
+        if target == "control_target":
+            if op != "switch":
+                raise DeviceError(f"不支持目标操作：{op}")
+            req_id = (text or app or "local").strip()
+            meta = self._resolve_target_meta(req_id)
+            if meta["kind"] == "local":
+                return {"ok": True, "speech": "💻 已切回本机电脑遥控", "switch_target": meta}
+            return {"ok": True, "speech": f"🎯 已切换遥控目标：{meta['name']}（长按 Back 退回电脑）", "switch_target": meta}
         if target == "power":
             default_ac = str(self.config.get("power_target") or next(iter(self.config["air_conditioners"]), "ac_aux"))
             if default_ac in self.config["air_conditioners"]:
@@ -1273,6 +1514,32 @@ class HomeDevicesController:
             raise DeviceError(f"未知电源目标：{default_ac}")
         if target == "tv":
             return self.handle_tv(op)
+        phones = self.config.get("phones") or {}
+        if target in phones:
+            cfg = phones[target]
+            backend = str(cfg.get("backend") or "").lower()
+            try:
+                if backend == "iphone_mirroring":
+                    return self.iphone_backend.execute(target, cfg, op, app=app, text=text)
+                if backend == "android_adb":
+                    res = self.android_backend.execute(
+                        target, cfg, op, self.state, app=app, text=text, value=value
+                    )
+                    if res.pop("save_state", False):
+                        self._save_state()
+                    return res
+                raise DeviceError(f"{cfg.get('name') or target} 不支持的手机后端：{backend or '未配置'}")
+            except FleetError as exc:
+                raise DeviceError(exc.speech) from exc
+        if target == "remote_mac" and op in ("on", "off", "brightness"):
+            return self.handle_display(target, op, value=value)
+        computers = self.config.get("computers") or {}
+        if target in computers:
+            cfg = computers[target]
+            try:
+                return self.mac_backend.execute(target, cfg, op, app=app, text=text, value=value)
+            except FleetError as exc:
+                raise DeviceError(exc.speech) from exc
         if target in ("primary", "secondary", "local_all", "remote_mac"):
             return self.handle_display(target, op, value=value)
         if target == "ac_all" or target in self.config["air_conditioners"]:
@@ -1376,15 +1643,291 @@ class HomeDevicesController:
                 result.append(ac_id)
         return result
 
+    def _match_fleet_target(self, lower: str) -> tuple[str, str, str] | None:
+        """Match configured phone or computer aliases by longest match.
+
+        Returns (target_id, kind, matched_alias) where kind is 'phone' or 'computer'.
+        """
+        best: tuple[int, str, str, str] | None = None
+        for kind, section in (("phone", "phones"), ("computer", "computers")):
+            for dev_id, cfg in (self.config.get(section) or {}).items():
+                candidates = [str(cfg.get("name") or dev_id)] + [str(a) for a in (cfg.get("aliases") or [])]
+                for alias in candidates:
+                    al = alias.strip().lower()
+                    if not al:
+                        continue
+                    compact_al = re.sub(r"\s+", "", al)
+                    if compact_al in lower:
+                        if best is None or len(compact_al) > best[0]:
+                            best = (len(compact_al), dev_id, kind, compact_al)
+        if best is None:
+            return None
+        return best[1], best[2], best[3]
+
+    def _parse_fleet_action_for_target(
+        self,
+        target_id: str,
+        raw_clause: str,
+        lower: str,
+        *,
+        is_explicit_target: bool,
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        phones = self.config.get("phones") or {}
+        computers = self.config.get("computers") or {}
+        if target_id not in phones and target_id not in computers:
+            return []
+        is_phone = target_id in phones
+        is_iphone = is_phone and str(phones[target_id].get("backend") or "").lower() == "iphone_mirroring"
+
+        # 2. Phone mirror on/off
+        if is_phone and not is_iphone and ("投屏" in lower or "镜像" in lower):
+            if any(w in lower for w in ("关闭", "关掉", "关了", "停止", "退出", "断开")):
+                return [(target_id, "mirror_off", {})]
+            if any(w in lower for w in ("打开", "开启", "启动", "竖屏", "投屏")):
+                return [(target_id, "mirror_on", {})]
+        if is_iphone and ("镜像" in lower or "mirror" in lower):
+            if any(w in lower for w in ("关闭", "关掉", "关了", "退出", "断开")):
+                return [(target_id, "close", {})]
+            if any(w in lower for w in ("打开", "开启", "启动", "连接")):
+                return [(target_id, "open", {})]
+
+        # 3. Shortcut execution
+        m_sc = re.search(r"(?:运行|执行|打开)?快捷指令\s*[:：,，\s]*(?P<name>.+)$", raw_clause.strip())
+        if m_sc:
+            sc_name = m_sc.group("name").strip(" 。！!？?，,")
+            if sc_name:
+                op_name = "shortcut" if is_iphone else "run_shortcut"
+                return [(target_id, op_name, {"app": sc_name})]
+
+        # 4. Open app (extract from raw_clause after 打开/启动 to preserve case/spaces and package dots)
+        m_app = re.search(r"(?:打开|启动|进入)\s*(?P<app>[A-Za-z0-9_.\-\u4e00-\u9fff]+(?:\s+[A-Za-z0-9_.\-\u4e00-\u9fff]+)?)", raw_clause.strip())
+        if m_app:
+            app_name = m_app.group("app").strip()
+            if app_name and not any(x in app_name.lower() for x in ("屏幕", "电脑", "手机", "亮屏", "遥控", "镜像", "投屏", "扫描", "扫风", "模式")):
+                if is_explicit_target:
+                    for cand in (
+                        [str((phones.get(target_id) or computers.get(target_id) or {}).get("name") or "")]
+                        + [str(a) for a in ((phones.get(target_id) or computers.get(target_id) or {}).get("aliases") or [])]
+                    ):
+                        if cand and app_name.lower() == cand.lower():
+                            app_name = ""
+                            break
+                if app_name:
+                    return [(target_id, "open_app", {"app": app_name})]
+
+        # 5. Battery / Screenshot / Frontmost
+        if is_phone and not is_iphone and any(w in lower for w in ("电量", "还有多少电", "多少电")):
+            return [(target_id, "battery", {})]
+        if ("截图" in lower or "截屏" in lower) and not is_iphone:
+            return [(target_id, "screenshot", {})]
+        if any(w in lower for w in ("当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")):
+            return [(target_id, "current_app" if is_phone else "frontmost", {})]
+
+        # 6. Volume & media
+        vol_m = re.search(
+            r"(?:音量|声音).*?(?:调到|调成|设为|到)?(?<![.\d])(?P<lvl>\d{1,3}|一百|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?![.\d])[%％]?",
+            lower,
+        )
+        if vol_m and not any(w in lower for w in ("大", "高", "加", "升", "小", "低", "减", "降")):
+            lvl = parse_spoken_int(vol_m.group("lvl"))
+            if lvl is not None and 0 <= lvl <= 100:
+                return [(target_id, "set_volume", {"value": lvl})]
+        if ("音量" in lower or "声音" in lower) and any(w in lower for w in ("大", "高", "加", "升")):
+            return [(target_id, "volume_up", {})]
+        if ("音量" in lower or "声音" in lower) and any(w in lower for w in ("小", "低", "减", "降")):
+            return [(target_id, "volume_down", {})]
+        if any(w in lower for w in ("取消静音", "解除静音", "打开声音", "恢复声音", "恢复音量")):
+            return [(target_id, "unmute", {})]
+        if "静音" in lower:
+            return [(target_id, "mute", {})]
+        if any(w in lower for w in ("暂停", "继续播放")):
+            return [(target_id, "play_pause", {})]
+        if any(w in lower for w in ("下一首", "下首歌", "切歌")):
+            return [(target_id, "next", {})]
+        if any(w in lower for w in ("上一首", "上首歌")):
+            return [(target_id, "prev", {})]
+
+        # 7. Mac window actions
+        if not is_phone:
+            if "左屏" in lower:
+                return [(target_id, "window_left", {})]
+            if "右屏" in lower:
+                return [(target_id, "window_right", {})]
+            if any(w in lower for w in ("铺满", "窗口全屏", "最大化")):
+                return [(target_id, "window_full", {})]
+            if any(w in lower for w in ("切换屏幕", "换屏", "切屏")):
+                return [(target_id, "swap_screen", {})]
+
+        # 8. Navigation & power
+        if any(w in lower for w in ("回主页", "回桌面", "回首页", "主屏幕", "主页")):
+            return [(target_id, "home", {})]
+        if any(w in lower for w in ("多任务", "切后台", "最近任务", "应用切换")):
+            return [(target_id, "recents", {})]
+        if any(w in lower for w in ("spotlight", "聚焦搜索", "搜索框")):
+            return [(target_id, "spotlight", {})]
+        if any(w in lower for w in ("解锁", "亮屏上滑")):
+            return [(target_id, "unlock_wake" if is_phone else "screen_on", {})]
+        if any(w in lower for w in ("下滑", "往下滑", "向下滑", "下一页", "下翻", "往下翻")):
+            return [(target_id, "scroll_down", {})]
+        if any(w in lower for w in ("上滑", "往上滑", "向上滑", "上一页", "上翻", "往上翻")):
+            return [(target_id, "scroll_up", {})]
+        if any(w in lower for w in ("左滑", "向左滑", "往左滑")):
+            return [(target_id, "swipe_left", {})]
+        if any(w in lower for w in ("右滑", "向右滑", "往右滑")):
+            return [(target_id, "swipe_right", {})]
+        if lower in ("返回", "回去", "退回", "上一级") or (is_explicit_target and "返回" in lower):
+            return [(target_id, "back", {})]
+        if lower in ("确认", "确定", "点击", "点一下") or (is_explicit_target and any(w in lower for w in ("确认", "点击"))):
+            return [(target_id, "ok", {})]
+        if is_phone and any(w in lower for w in ("切换导航", "方向键模式", "滑动模式")):
+            return [(target_id, "toggle_nav", {})]
+
+        on_off = self._detect_on_off(lower)
+        if on_off == "off" and any(w in lower for w in ("锁屏", "息屏", "熄屏", "关屏", "休眠", "待机", "关闭", "关掉")):
+            if is_iphone:
+                return [(target_id, "close", {})]
+            return [(target_id, "sleep" if is_phone else "screen_off", {})]
+        if on_off == "on" and any(w in lower for w in ("亮屏", "唤醒", "开屏", "开机", "打开")):
+            if is_iphone:
+                return [(target_id, "open", {})]
+            return [(target_id, "wake" if is_phone else "screen_on", {})]
+
+        return []
+
+    _CLAUSE_BOUNDARY_RE = re.compile(
+        r"(?:(?<=[！？!?])[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将)?|"
+        r"[，,;；。\n]+(?:[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将))?|"
+        r"[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将)|"
+        r"(?<![不别没])再(?=[ \t]*(?:把|去|来|将)?[ \t]*(?:开|关|打|调|升|降|退|切|投|设|输)))"
+    )
+
+    def _is_valid_remote_input_target(self, target_id: str | None) -> bool:
+        if not target_id or target_id in ("local", "local_mac"):
+            return False
+        phones = self.config.get("phones") or {}
+        computers = self.config.get("computers") or {}
+        if target_id in phones:
+            return str((phones[target_id] or {}).get("backend") or "").lower() in ("android_adb", "iphone_mirroring")
+        if target_id in computers:
+            return str((computers[target_id] or {}).get("backend") or "local").lower() == "ssh"
+        return False
+
+    def _is_valid_explicit_input_target(self, target_id: str) -> bool:
+        phones = self.config.get("phones") or {}
+        computers = self.config.get("computers") or {}
+        if target_id in phones:
+            return str((phones[target_id] or {}).get("backend") or "").lower() in ("android_adb", "iphone_mirroring")
+        if target_id in computers:
+            return str((computers[target_id] or {}).get("backend") or "local").lower() in ("local", "ssh")
+        return False
+
+    def _resolve_literal_prefix(self, raw_prefix: str | None, active_target: str | None) -> tuple[bool, str | None]:
+        raw_p = raw_prefix or ""
+        prefix_clean = re.sub(r"[\s，,。、~～]+", "", raw_p.lower())
+        if prefix_clean in ("", "再", "在", "给", "帮", "帮我", "给我", "请", "麻烦", "直接", "语音", "文字", "里", "上"):
+            target = str(active_target) if self._is_valid_remote_input_target(active_target) else None
+            return (True, target)
+        fleet_hit = self._match_fleet_target(prefix_clean)
+        if fleet_hit is not None:
+            tid, _, matched_al = fleet_hit
+            rem = re.sub(r"(?:请|帮我|帮|麻烦|再|在|给|向|往|用|手机|电脑|设备|里面|里|上)+", "", prefix_clean.replace(matched_al, "", 1))
+            if not rem:
+                return (True, tid if self._is_valid_explicit_input_target(tid) else None)
+        if not self._CLAUSE_BOUNDARY_RE.search(raw_p) and self._detect_on_off(self._strip_zh_filler(prefix_clean)) is None and (
+            re.search(r"(?:电视|空调|横屏|竖屏|主屏|副屏|显示器|屏幕|设备|客厅|主卧|次卧|卧室|办公室)", prefix_clean)
+            or re.match(r"^(?:请|帮我|帮|麻烦|再|直接|用)*(?:在|给|向|往).*(?:上|里|里面|中|内)$", prefix_clean)
+        ):
+            return (True, None)
+        return (False, None)
+
+    def _parse_literal_input_clause(
+        self,
+        raw_clause: str,
+        active_target: str | None,
+    ) -> tuple[bool, tuple[str, str, dict[str, Any]] | None]:
+        """Handle explicit literal dictation ('输入：...') before command/clause parsing."""
+        m_lit = re.match(
+            r"^(?:(?P<prefix>.+?)[ \t]*)?(?:输入文字|打字输入|输入|打字)(?:[:：][ \t]*|[，,][ \t]*|[ \t]+)(?P<body>.+)$",
+            raw_clause.lstrip(" \t\r\n").rstrip(" \t"),
+            flags=re.I | re.S,
+        )
+        if not m_lit:
+            return (False, None)
+        body = m_lit.group("body").rstrip(" \t")
+        if not body.strip():
+            return (True, None)
+        matched_prefix, resolved_target = self._resolve_literal_prefix(m_lit.group("prefix"), active_target)
+        if not matched_prefix:
+            return (False, None)
+        if resolved_target is None:
+            return (True, None)
+        return (True, (resolved_target, "input_text", {"text": body}))
+
+    def _split_literal_tail(self, stripped_prefix: str) -> tuple[str, str] | None:
+        for m in self._CLAUSE_BOUNDARY_RE.finditer(stripped_prefix):
+            head = stripped_prefix[: m.start()].strip()
+            tail = stripped_prefix[m.end() :].lstrip(" \t\r\n").rstrip(" \t")
+            if not head or not tail:
+                continue
+            if self._is_empty_literal_input(tail) or self._parse_literal_input_clause(tail, "__probe__")[0]:
+                return (head, tail)
+        return None
+
+    @staticmethod
+    def _is_question_or_negation(raw_text: str, normalized_lower: str) -> bool:
+        raw_stripped = raw_text.strip()
+        cleaned_l = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", raw_stripped).lower()
+        is_status_query = any(
+            w in normalized_lower
+            for w in ("电量", "还有多少电", "多少电", "当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")
+        )
+        if re.search(
+            r"(?:怎么|如何|为什么|为何|什么意思|原理|教程|实现|请解释|解释一下|什么是|区别|哪个好|代码示例|请别|不可以|不能|不要|不需要|不用|先别|千万别)",
+            cleaned_l,
+        ) or re.search(r"(?<![特分告识区])别(?=[开关打调升降低切退锁息亮截点滑回进停静换设按发播暂])", cleaned_l):
+            return True
+        if (raw_stripped.endswith(("?", "？")) or re.search(r"吗$", normalized_lower)) and not is_status_query:
+            return True
+        return False
+
     def _parse_single_clause(
         self,
         lower: str,
         *,
+        raw_clause: str = "",
         inherited_display_op: str | None = None,
         allow_followup: bool = False,
+        active_target: str | None = None,
     ) -> list[tuple[str, str, dict[str, Any]]]:
+        effective_raw = raw_clause or lower
+        is_lit, lit_cmd = self._parse_literal_input_clause(effective_raw, active_target)
+        if is_lit:
+            return [lit_cmd] if lit_cmd is not None else []
         if not lower:
             return []
+        cleaned_lower = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", effective_raw).lower()
+        if self._is_question_or_negation(effective_raw, lower):
+            return []
+
+        # 0. Target-switching commands
+        if any(w in lower for w in ("退出手机", "退出设备", "切回本机", "切回电脑", "回到本机", "回到电脑", "回本机", "切回localmac", "回到localmac")):
+            return [("control_target", "switch", {"text": "local"})]
+        if re.search(r"^(?:开始)?(?:控制|遥控|接管|切到|切换到|操作)", lower) and not any(w in lower for w in ("电视", "空调")):
+            fleet_hit = self._match_fleet_target(lower)
+            if fleet_hit is not None:
+                tid, _, matched_al = fleet_hit
+                rest = re.sub(r"^(?:开始)?(?:控制|遥控|接管|切到|切换到|操作)", "", lower)
+                rest = rest.replace(matched_al, "").strip("手机电脑设备端 ")
+                if not rest:
+                    return [("control_target", "switch", {"text": "local" if tid == "local_mac" else tid})]
+
+        # 0b. Explicit phone mirroring ("打开 iPhone 镜像" / "手机投屏") before TV branch
+        if ("投屏" in lower or "镜像" in lower) and "电视" not in lower:
+            fleet_hit = self._match_fleet_target(lower)
+            if fleet_hit is not None and fleet_hit[1] == "phone":
+                res = self._parse_fleet_action_for_target(fleet_hit[0], effective_raw, lower, is_explicit_target=True)
+                if res:
+                    return res
 
         # 1. Smart TV (natural Chinese phrases without breaking coding dictation)
         if ("电视" in lower or "投屏" in lower) and not any(w in lower for w in ("空调", "截图", "录屏", "代码", "文件")):
@@ -1397,6 +1940,8 @@ class HomeDevicesController:
                     return [("tv", "stream_primary", {})]
             if "回主页" in lower or "回桌面" in lower or "回首页" in lower or "退出" in lower:
                 return [("tv", "home", {})]
+            if any(w in lower for w in ("取消静音", "解除静音", "打开声音", "恢复声音", "恢复音量")):
+                return [("tv", "unmute", {})]
             if "静音" in lower:
                 return [("tv", "mute", {})]
             if any(w in lower for w in ("输入源", "信号源", "切换源", "换源")):
@@ -1438,11 +1983,28 @@ class HomeDevicesController:
                         if not leftover:
                             return [(disp_targets[0], recent_op, {})]
 
+        # 2b. Explicit Phone & Computer Fleet Commands
+        fleet_hit = self._match_fleet_target(lower)
+        if fleet_hit is not None:
+            res = self._parse_fleet_action_for_target(fleet_hit[0], effective_raw, lower, is_explicit_target=True)
+            if res:
+                return res
+
+        # 2c. Standalone local Mac window voice commands
+        if any(w in lower for w in ("左屏", "右屏", "窗口全屏", "切换屏幕焦点")):
+            local_id = "local_mac" if "local_mac" in (self.config.get("computers") or {}) else next(iter(self.config.get("computers") or {}), "")
+            if local_id:
+                res = self._parse_fleet_action_for_target(local_id, effective_raw, lower, is_explicit_target=False)
+                if res:
+                    return res
+
         # 3. Air Conditioners (explicit AC name/word OR standalone HVAC controls like "制冷26度" / "高风" / "打开扫风")
         has_ac_noun = ("空调" in lower) or bool(re.search(r"aux|奥克斯|松下", lower)) or (self._match_configured_ac_alias(lower) is not None)
         has_hvac_kw = bool(re.search(r"制冷|制热|暖风|除湿|扫风|风向|风速|低风|中风|高风|强风|弱风", lower))
         has_temp_phrase = bool(re.search(r"(?:温度|升温|降温)|(?:调到|调成|设为|开到)(?:\d{2}|[一二三]十[零〇一二三四五六七八九]?)度", lower))
         if has_ac_noun or has_hvac_kw or has_temp_phrase:
+            if re.search(r"\d+\.\d+", cleaned_lower):
+                return []
             ac_targets = self._find_ac_targets(lower)
             if not ac_targets:
                 fallback = self._resolve_ac_alias(lower)
@@ -1491,7 +2053,7 @@ class HomeDevicesController:
                     if zh in lower:
                         mode = code
                         break
-                temp_match = re.search(r"(?P<t>\d{2}|[一二三][十][零〇一二三四五六七八九]?)(?:度|°c|c)?", lower)
+                temp_match = re.search(r"(?<![.\d])(?P<t>\d{2}|[一二三][十][零〇一二三四五六七八九]?)(?![.\d])(?:度|°c|c)?", lower)
                 temp = parse_spoken_int(temp_match.group("t")) if temp_match else None
                 if temp is not None and 16 <= temp <= 32:
                     return [(ac_id, mode or "set_temp", {"mode": mode, "temp": temp, **extra}) for ac_id in ac_targets]
@@ -1519,29 +2081,59 @@ class HomeDevicesController:
                 return [(dev_id, "on", {})]
             if "toggle" in actions:
                 return [(dev_id, "toggle", {})]
+
+        # 5. Active target context fallback (when remote is locked onto a phone or remote Mac)
+        if active_target and active_target not in ("local", "local_mac"):
+            res = self._parse_fleet_action_for_target(active_target, effective_raw, lower, is_explicit_target=False)
+            if res:
+                return res
         return []
 
-    def parse_voice_commands(self, text: str) -> list[tuple[str, str, dict[str, Any]]]:
-        raw = (text or "").strip()
+    def parse_voice_commands(self, text: str, active_target: str | None = None) -> list[tuple[str, str, dict[str, Any]]]:
+        raw = (text or "").lstrip(" \t\r\n").rstrip(" \t")
         if not raw:
             return []
-        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[，,。.!！?？\s]*", "", raw, flags=re.I)
+        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
+
+        is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
+        if is_lit:
+            return [lit_cmd] if lit_cmd is not None else []
 
         def _prep(s: str) -> str:
-            c = re.sub(r"[\s，,。.!！?？、~～]+", "", s)
+            c = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", s)
             return self._strip_zh_filler(c.lower())
+
+        split_tail = self._split_literal_tail(stripped_prefix)
+        if split_tail is not None:
+            head_raw, lit_raw = split_tail
+            if self._is_empty_literal_input(lit_raw):
+                return []
+            head_cmds = self.parse_voice_commands(head_raw, active_target=active_target)
+            provisional = active_target
+            for t, op, kw in head_cmds:
+                if t == "control_target" and op == "switch":
+                    nxt = str(kw.get("text") or "local")
+                    provisional = nxt if self._is_valid_remote_input_target(nxt) else None
+            lit_ok, tail_cmd = self._parse_literal_input_clause(lit_raw, provisional)
+            if not lit_ok or tail_cmd is None:
+                return []
+            return list(head_cmds) + [tail_cmd]
 
         whole_lower = _prep(stripped_prefix)
         if not whole_lower:
             return []
 
-        raw_clauses = [p.strip() for p in re.split(r"[，,;；。\n]+|(?:然后|并且|接着|(?<=.)(?:再把|再将))", stripped_prefix) if p.strip()]
+        raw_clauses = [
+            p.strip()
+            for p in re.split(r"(?<=[！？!?])\s*|[，,;；。\n]+|(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|(?<=.)(?:再把|再将|再(?=开|关|打|调|升|降|退|切|投|设|输)))", stripped_prefix)
+            if p.strip()
+        ]
         if len(raw_clauses) > 1:
-            # Find shared display verb in case targets are listed across commas like
-            # "关闭横屏，两个和竖屏，还有远程Mac三个屏幕" or "还有横屏、竖屏，全部都关闭"
             clause_lowers = [_prep(c) for c in raw_clauses]
             shared_disp_op: str | None = None
-            for cl in clause_lowers:
+            for raw_c, cl in zip(raw_clauses, clause_lowers):
+                if self._is_question_or_negation(raw_c, cl):
+                    continue
                 has_other_domain = ("空调" in cl) or ("电视" in cl) or ("投屏" in cl) or bool(re.search(r"aux|奥克斯|松下|制冷|制热|除湿|扫风", cl))
                 if not has_other_domain:
                     op = self._detect_on_off(cl)
@@ -1550,20 +2142,43 @@ class HomeDevicesController:
                         break
             combined: list[tuple[str, str, dict[str, Any]]] = []
             seen_cmds: set[tuple[str, str, str]] = set()
-            for cl in clause_lowers:
-                cmds = self._parse_single_clause(cl, inherited_display_op=shared_disp_op, allow_followup=False)
+            last_switch: str | None = None
+            provisional_target = active_target
+            for raw_c, cl in zip(raw_clauses, clause_lowers):
+                cmds = self._parse_single_clause(
+                    cl,
+                    raw_clause=raw_c,
+                    inherited_display_op=shared_disp_op,
+                    allow_followup=False,
+                    active_target=provisional_target,
+                )
                 for cmd in cmds:
+                    if cmd[0] == "control_target" and cmd[1] == "switch":
+                        nxt = str(cmd[2].get("text") or "local")
+                        provisional_target = None if nxt in ("local", "local_mac") else nxt
+                        if last_switch == nxt:
+                            continue
+                        last_switch = nxt
+                        combined.append(cmd)
+                        continue
                     sig = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
                     if sig not in seen_cmds:
                         seen_cmds.add(sig)
                         combined.append(cmd)
             if combined:
                 return combined
+            if any(self._is_question_or_negation(raw_c, cl) for raw_c, cl in zip(raw_clauses, clause_lowers)):
+                return []
 
-        return self._parse_single_clause(whole_lower, allow_followup=True)
+        return self._parse_single_clause(
+            whole_lower,
+            raw_clause=stripped_prefix,
+            allow_followup=True,
+            active_target=active_target,
+        )
 
-    def parse_voice_command(self, text: str) -> tuple[str, str, dict[str, Any]] | None:
-        cmds = self.parse_voice_commands(text)
+    def parse_voice_command(self, text: str, active_target: str | None = None) -> tuple[str, str, dict[str, Any]] | None:
+        cmds = self.parse_voice_commands(text, active_target=active_target)
         return cmds[0] if cmds else None
 
     def _match_configured_ac_alias(self, lower: str) -> str | None:
@@ -1597,23 +2212,61 @@ class HomeDevicesController:
             return power_target
         return next(iter(self.config["air_conditioners"]), None)
 
-    def handle_voice(self, text: str) -> dict[str, Any]:
-        cmds = self.parse_voice_commands(text)
+    def _is_empty_literal_input(self, text: str) -> bool:
+        raw = (text or "").lstrip(" \t\r\n").rstrip(" \t")
+        if not raw:
+            return False
+        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
+        m = re.match(
+            r"^(?:(?P<prefix>.+?)[ \t]*)?(?:输入文字|打字输入|输入|打字)[ \t]*[:：，,][ \t\r\n]*$",
+            stripped_prefix,
+            flags=re.I,
+        )
+        if not m:
+            return False
+        matched_prefix, _ = self._resolve_literal_prefix(m.group("prefix"), None)
+        return matched_prefix
+
+    def _inspect_literal_rejection(self, text: str, active_target: str | None) -> str | None:
+        raw = (text or "").lstrip(" \t\r\n").rstrip(" \t")
+        if not raw:
+            return None
+        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
+        if self._is_empty_literal_input(stripped_prefix):
+            return "要输入的文本为空"
+        is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
+        if is_lit and lit_cmd is None:
+            return "当前未选定可输入的远程设备，已取消输入"
+        split_tail = self._split_literal_tail(stripped_prefix)
+        if split_tail is not None:
+            _, lit_raw = split_tail
+            if self._is_empty_literal_input(lit_raw):
+                return "要输入的文本为空"
+            if self._parse_literal_input_clause(lit_raw, "__probe__")[0]:
+                return "当前未选定可输入的远程设备，已取消输入"
+        return None
+
+    def handle_voice(self, text: str, active_target: str | None = None) -> dict[str, Any]:
+        cmds = self.parse_voice_commands(text, active_target=active_target)
         if not cmds:
+            rej = self._inspect_literal_rejection(text, active_target)
+            if rej is not None:
+                return {"matched": True, "ok": False, "speech": rej}
             return {"matched": False}
         speeches: list[str] = []
-        any_ok = False
         all_ok = True
         results: list[dict[str, Any]] = []
+        switch_target: dict[str, str] | None = None
         for target, op, kwargs in cmds:
             try:
                 res = self.execute_action(target, op, **kwargs)
                 ok = bool(res.get("ok", True))
-                any_ok = any_ok or ok
                 all_ok = all_ok and ok
                 speech = str(res.get("speech") or "").strip()
                 if speech:
                     speeches.append(speech)
+                if res.get("switch_target"):
+                    switch_target = res["switch_target"]
                 results.append(res)
             except DeviceError as exc:
                 all_ok = False
@@ -1621,28 +2274,62 @@ class HomeDevicesController:
                 results.append({"ok": False, "speech": exc.speech})
         if len(results) == 1:
             return {"matched": True, "count": 1, **results[0]}
-        return {
+        out: dict[str, Any] = {
             "matched": True,
-            "ok": all_ok if all_ok else any_ok,
+            "ok": all_ok,
             "count": len(results),
             "speech": "；".join(speeches),
         }
+        if switch_target is not None:
+            out["switch_target"] = switch_target
+        return out
 
     def status(self) -> dict[str, Any]:
-        android_ir = self.android_ir_status()
-        primary_lum = self._bd_get_luminance(str(self.config["displays"]["primary"]["name"]))
-        secondary_lum = self._bd_get_luminance(str(self.config["displays"]["secondary"]["name"]))
+        phones_cfg = self.config.get("phones") or {}
+        computers_cfg = self.config.get("computers") or {}
 
-        remote_cfg = self.config["displays"]["remote_mac"]
-        host = str(remote_cfg.get("ssh_host") or "").strip()
-        alias = str(remote_cfg.get("host_key_alias") or host).strip()
-        remote_ok = False
-        if host and SAFE_HOST_RE.fullmatch(host) and SAFE_HOST_RE.fullmatch(alias):
-            code, out = self._cmd(
-                [SSH_BIN, "-4", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", f"HostKeyAlias={alias}", host, "echo", "ok"],
-                timeout=4.0,
-            )
-            remote_ok = (code == 0 and "ok" in out)
+        def _probe_phone(pid: str, pcfg: dict[str, Any]) -> dict[str, Any]:
+            backend = str(pcfg.get("backend") or "").lower()
+            if backend == "iphone_mirroring":
+                return self.iphone_backend.status(pid, pcfg)
+            if backend == "android_adb":
+                return self.android_backend.status(pid, pcfg)
+            return {"online": False, "error": "unsupported_backend", "name": str(pcfg.get("name") or pid)}
+
+        shutdown_token = current_shutdown_token()
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        try:
+            ir_fut = pool.submit(_run_with_shutdown_token, shutdown_token, self.android_ir_status)
+            pri_fut = pool.submit(_run_with_shutdown_token, shutdown_token, self._bd_get_luminance, str(self.config["displays"]["primary"]["name"]))
+            sec_fut = pool.submit(_run_with_shutdown_token, shutdown_token, self._bd_get_luminance, str(self.config["displays"]["secondary"]["name"]))
+            phone_futs = {pid: pool.submit(_run_with_shutdown_token, shutdown_token, _probe_phone, pid, pcfg) for pid, pcfg in phones_cfg.items()}
+            comp_futs = {cid: pool.submit(_run_with_shutdown_token, shutdown_token, self.mac_backend.status, cid, ccfg) for cid, ccfg in computers_cfg.items()}
+
+            android_ir = ir_fut.result()
+            primary_lum = pri_fut.result()
+            secondary_lum = sec_fut.result()
+            phones_summary = {pid: fut.result() for pid, fut in phone_futs.items()}
+            computers_summary = {cid: fut.result() for cid, fut in comp_futs.items()}
+        except BaseException:
+            _shutdown_pool(pool, cancel_futures=True)
+            raise
+        else:
+            _shutdown_pool(pool)
+
+        remote_comp = computers_summary.get("remote_mac")
+        if remote_comp is not None and str((computers_cfg.get("remote_mac") or {}).get("ssh_host") or "").strip():
+            remote_ok = bool(remote_comp.get("online"))
+        else:
+            remote_cfg = self.config["displays"]["remote_mac"]
+            host = str(remote_cfg.get("ssh_host") or "").strip()
+            alias = str(remote_cfg.get("host_key_alias") or host).strip()
+            remote_ok = False
+            if host and SAFE_HOST_RE.fullmatch(host) and SAFE_HOST_RE.fullmatch(alias):
+                code, out = self._cmd(
+                    [SSH_BIN, "-4", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", f"HostKeyAlias={alias}", host, "echo", "ok"],
+                    timeout=4.0,
+                )
+                remote_ok = (code == 0 and "ok" in out)
 
         mijia_auth_exists = Path(str(self.config.get("mijia", {}).get("auth_path") or DEFAULT_MIJIA_AUTH_PATH)).expanduser().exists()
         acs_summary = {
@@ -1657,13 +2344,15 @@ class HomeDevicesController:
         return {
             "ok": True,
             "android_ir": android_ir,
+            "phones": phones_summary,
+            "computers": computers_summary,
             "displays": {
                 "primary_luminance": primary_lum,
                 "secondary_luminance": secondary_lum,
                 "remote_ssh_reachable": remote_ok,
             },
             "tv": {
-                "cached_serial": self.state["tv"].get("serial") or None,
+                "cached_endpoint_set": bool(self.state["tv"].get("serial")),
                 "ir_wake": bool(self.config["tv"].get("ir_wake", True)),
             },
             "air_conditioners": acs_summary,
@@ -1744,9 +2433,14 @@ def main(argv: list[str] | None = None) -> int:
     p_act.add_argument("--value", type=int, default=None)
     p_act.add_argument("--fan", default=None)
     p_act.add_argument("--swing", default=None)
+    p_act.add_argument("--app", default=None)
+    p_act.add_argument("--text", default=None)
+    p_act.add_argument("--text-stdin", action="store_true")
 
     p_voice = sub.add_parser("voice", help="Match and execute deterministic voice device command")
-    p_voice.add_argument("text")
+    p_voice.add_argument("text", nargs="?", default=None)
+    p_voice.add_argument("--active-target", default=None)
+    p_voice.add_argument("--text-stdin", action="store_true")
 
     sub.add_parser("mijia-login", help="Interactive Mi Home QR login for cross-room devices")
 
@@ -1755,48 +2449,53 @@ def main(argv: list[str] | None = None) -> int:
     p_probe.add_argument("--op", choices=("on", "off", "cool", "heat"), default="cool")
     p_probe.add_argument("--temp", type=int, default=26)
 
-    args = parser.parse_args(argv)
-    ctrl = HomeDevicesController()
+    with worker_sigterm_guard():
+        args = parser.parse_args(argv)
+        ctrl = HomeDevicesController()
 
-    if args.cmd == "status":
-        print(json.dumps(ctrl.status(), ensure_ascii=False, indent=2))
-        return 0
-    if args.cmd == "voice":
-        print(json.dumps(ctrl.handle_voice(args.text), ensure_ascii=False))
-        return 0
-    if args.cmd == "action":
-        try:
-            res = ctrl.execute_action(
-                args.target,
-                args.op,
-                mode=args.mode,
-                temp=args.temp,
-                value=args.value,
-                fan=args.fan,
-                swing=args.swing,
-            )
-            print(json.dumps(res, ensure_ascii=False))
+        if args.cmd == "status":
+            print(json.dumps(ctrl.status(), ensure_ascii=False, indent=2))
             return 0
-        except DeviceError as exc:
-            print(json.dumps({"ok": False, "speech": exc.speech}, ensure_ascii=False))
-            return 1
-    if args.cmd == "mijia-login":
-        return run_mijia_login(Path(str(ctrl.config.get("mijia", {}).get("auth_path") or DEFAULT_MIJIA_AUTH_PATH)).expanduser())
-    if args.cmd == "probe-panasonic":
-        if not args.model:
-            print(json.dumps({"ok": True, "models": list(PANASONIC_MODELS)}, ensure_ascii=False))
+        if args.cmd == "voice":
+            v_text = sys.stdin.read() if args.text_stdin else (args.text or "")
+            print(json.dumps(ctrl.handle_voice(v_text, active_target=args.active_target), ensure_ascii=False))
             return 0
-        power = args.op != "off"
-        mode = "heat" if args.op == "heat" else "cool"
-        try:
-            freq, pattern = encode_panasonic_ac_ir(power=power, mode=mode, temp=args.temp, model=args.model)
-            ctrl.transmit_android_ir(freq, pattern, f"松下({args.model})")
-            print(json.dumps({"ok": True, "model": args.model, "op": args.op, "temp": args.temp, "freq": freq}, ensure_ascii=False))
-            return 0
-        except DeviceError as exc:
-            print(json.dumps({"ok": False, "model": args.model, "speech": exc.speech}, ensure_ascii=False))
-            return 1
-    return 1
+        if args.cmd == "action":
+            try:
+                act_text = sys.stdin.read() if args.text_stdin else args.text
+                res = ctrl.execute_action(
+                    args.target,
+                    args.op,
+                    mode=args.mode,
+                    temp=args.temp,
+                    value=args.value,
+                    fan=args.fan,
+                    swing=args.swing,
+                    app=args.app,
+                    text=act_text,
+                )
+                print(json.dumps(res, ensure_ascii=False))
+                return 0
+            except DeviceError as exc:
+                print(json.dumps({"ok": False, "speech": exc.speech}, ensure_ascii=False))
+                return 1
+        if args.cmd == "mijia-login":
+            return run_mijia_login(Path(str(ctrl.config.get("mijia", {}).get("auth_path") or DEFAULT_MIJIA_AUTH_PATH)).expanduser())
+        if args.cmd == "probe-panasonic":
+            if not args.model:
+                print(json.dumps({"ok": True, "models": list(PANASONIC_MODELS)}, ensure_ascii=False))
+                return 0
+            power = args.op != "off"
+            mode = "heat" if args.op == "heat" else "cool"
+            try:
+                freq, pattern = encode_panasonic_ac_ir(power=power, mode=mode, temp=args.temp, model=args.model)
+                ctrl.transmit_android_ir(freq, pattern, f"松下({args.model})")
+                print(json.dumps({"ok": True, "model": args.model, "op": args.op, "temp": args.temp, "freq": freq}, ensure_ascii=False))
+                return 0
+            except DeviceError as exc:
+                print(json.dumps({"ok": False, "model": args.model, "speech": exc.speech}, ensure_ascii=False))
+                return 1
+        return 1
 
 
 if __name__ == "__main__":

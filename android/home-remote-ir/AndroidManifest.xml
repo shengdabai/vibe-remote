@@ -16,14 +16,17 @@
         <activity
             android:name=".WakeActivity"
             android:exported="true"
+            android:permission="android.permission.DUMP"
             android:theme="@android:style/Theme.NoDisplay" />
         <provider
             android:name=".IrContentProvider"
             android:authorities="com.viberemote.ir.provider"
-            android:exported="true" />
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
         <receiver
             android:name=".IrBroadcastReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="com.viberemote.ir.STATUS" />
                 <action android:name="com.viberemote.ir.TRANSMIT" />

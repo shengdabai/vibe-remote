@@ -67,4 +67,31 @@ public enum TextSanitizer {
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Sanitizes speech for device-mode routing:
+    /// - Preserves internal and trailing `\n` so downstream strict input validation can see real multiline boundaries.
+    /// - Strips CR (`\r`), ASCII control characters, and Unicode control/format chars, and trims only outer spaces/tabs.
+    public static func sanitizeForDeviceVoice(_ raw: String) -> String {
+        var result = String()
+        result.reserveCapacity(min(raw.count, maxInsertionCharacters))
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0D { continue }
+            if v == 0x0A {
+                result.append("\n")
+                continue
+            }
+            if v < 0x20 || v == 0x7F {
+                continue
+            }
+            if scalar.properties.generalCategory == .control || scalar.properties.generalCategory == .format {
+                continue
+            }
+            result.unicodeScalars.append(scalar)
+            if result.count >= maxInsertionCharacters {
+                break
+            }
+        }
+        return result.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+    }
 }

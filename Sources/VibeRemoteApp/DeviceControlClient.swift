@@ -1,17 +1,56 @@
 import Foundation
+import VibeRemoteCore
 
 public struct DeviceControlResult: Sendable {
     public let ok: Bool
     public let matched: Bool
     public let speech: String
+    public let switchTarget: RemoteControlTarget?
+    public let workerFailed: Bool
+
+    public init(
+        ok: Bool,
+        matched: Bool,
+        speech: String,
+        switchTarget: RemoteControlTarget? = nil,
+        workerFailed: Bool = false
+    ) {
+        self.ok = ok
+        self.matched = matched
+        self.speech = speech
+        self.switchTarget = switchTarget
+        self.workerFailed = workerFailed
+    }
 }
 
 /// Asynchronous client for bundled `worker/home_devices.py` using fixed argv invocation.
 public final class DeviceControlClient {
     private let queue = DispatchQueue(label: "com.viberemote.devicecontrol")
-    private let timeoutSeconds: TimeInterval = 18.0
+    private let stateLock = NSLock()
+    private let timeoutSeconds: TimeInterval = 22.0
+    private let maxOutputBytes: Int = 262_144
+    private var generation: UInt64 = 1
+    private var activeProcesses: [Process] = []
 
     public init() {}
+
+    /// Cancels queued work and terminates any in-flight subprocess when safety/target context changes.
+    public func invalidatePendingWork() {
+        stateLock.lock()
+        generation &+= 1
+        let running = activeProcesses
+        activeProcesses.removeAll()
+        stateLock.unlock()
+        for proc in running where proc.isRunning {
+            proc.terminate()
+            let pid = proc.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.5) {
+                if proc.isRunning && pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
 
     public func resolveScriptPath() -> String? {
         if let res = Bundle.main.resourceURL {
@@ -20,16 +59,18 @@ public final class DeviceControlClient {
                 return bundled
             }
         }
+        #if DEBUG
         let devFallback = FileManager.default.currentDirectoryPath + "/worker/home_devices.py"
         if FileManager.default.fileExists(atPath: devFallback) {
             return devFallback
         }
+        #endif
         return nil
     }
 
-    /// Executes an explicit colon-separated command such as `"tv:on"`, `"ac_aux:cool:26"`, or `"remote_mac:brightness:50"`.
+    /// Executes an explicit colon-separated command such as `"tv:on"`, `"ac_aux:cool:26"`, `"android_primary:open_app:WeChat"`, or `"remote_mac:brightness:50"`.
     public func executeCommand(_ command: String, completion: @escaping @Sendable (DeviceControlResult) -> Void) {
-        let parts = command.split(separator: ":").map(String.init)
+        let parts = command.split(separator: ":", maxSplits: 2).map(String.init)
         guard parts.count >= 2 else {
             DispatchQueue.main.async {
                 completion(DeviceControlResult(ok: false, matched: true, speech: "无效的设备指令：\(command)"))
@@ -39,73 +80,127 @@ public final class DeviceControlClient {
         let target = parts[0]
         let op = parts[1]
         var args = ["action", target, op]
+        var stdinData: Data?
         if parts.count >= 3 {
             let extra = parts[2]
-            if op == "brightness" {
+            if op == "brightness" || op == "set_volume" {
                 args.append(contentsOf: ["--value", extra])
+            } else if op == "open_app" || op == "shortcut" || op == "run_shortcut" {
+                args.append(contentsOf: ["--app", extra])
+            } else if op == "input_text" {
+                args.append("--text-stdin")
+                stdinData = extra.data(using: .utf8)
+            } else if target == "control_target" {
+                args.append(contentsOf: ["--text", extra])
             } else {
                 args.append(contentsOf: ["--temp", extra])
             }
         }
-        runWorker(args: args) { data in
+        runWorker(args: args, stdinData: stdinData) { data, errorReason in
             guard let data else {
-                completion(DeviceControlResult(ok: false, matched: true, speech: "设备控制器未响应"))
+                completion(DeviceControlResult(
+                    ok: false,
+                    matched: true,
+                    speech: errorReason ?? "设备控制器未响应",
+                    workerFailed: true
+                ))
                 return
             }
             let ok = (data["ok"] as? Bool) ?? false
             let speech = (data["speech"] as? String) ?? (ok ? "已执行" : "执行失败")
-            completion(DeviceControlResult(ok: ok, matched: true, speech: speech))
+            let switchTarget = Self.parseSwitchTarget(from: data)
+            completion(DeviceControlResult(ok: ok, matched: true, speech: speech, switchTarget: switchTarget))
         }
     }
 
-    public func tryVoiceCommand(_ text: String, completion: @escaping @Sendable (DeviceControlResult) -> Void) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+    public func tryVoiceCommand(
+        _ text: String,
+        activeTarget: String? = nil,
+        completion: @escaping @Sendable (DeviceControlResult) -> Void
+    ) {
+        let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             DispatchQueue.main.async {
                 completion(DeviceControlResult(ok: false, matched: false, speech: ""))
             }
             return
         }
-        runWorker(args: ["voice", trimmed]) { data in
+        var args = ["voice", "--text-stdin"]
+        if let activeTarget, !activeTarget.isEmpty, activeTarget != "local" {
+            args.append(contentsOf: ["--active-target", activeTarget])
+        }
+        runWorker(args: args, stdinData: trimmed.data(using: .utf8)) { data, errorReason in
             guard let data else {
-                completion(DeviceControlResult(ok: false, matched: false, speech: ""))
+                completion(DeviceControlResult(
+                    ok: false,
+                    matched: false,
+                    speech: errorReason ?? "设备控制器异常",
+                    workerFailed: true
+                ))
                 return
             }
             let matched = (data["matched"] as? Bool) ?? false
             let ok = (data["ok"] as? Bool) ?? false
             let speech = (data["speech"] as? String) ?? ""
-            completion(DeviceControlResult(ok: matched && ok, matched: matched, speech: speech))
+            let switchTarget = Self.parseSwitchTarget(from: data)
+            completion(DeviceControlResult(ok: matched && ok, matched: matched, speech: speech, switchTarget: switchTarget))
         }
     }
 
     public func fetchStatus(completion: @escaping @Sendable (String) -> Void) {
-        runWorker(args: ["status"]) { data in
+        runWorker(args: ["status"]) { data, _ in
             guard let data, (data["ok"] as? Bool) == true else {
                 completion("⚠️ 设备状态检查失败")
                 return
             }
+            let phones = data["phones"] as? [String: Any]
+            let a1Online = ((phones?["android_primary"] as? [String: Any])?["online"] as? Bool) ?? false
+            let a2Online = ((phones?["android_secondary"] as? [String: Any])?["online"] as? Bool) ?? false
+            let iphoneOnline = ((phones?["iphone"] as? [String: Any])?["online"] as? Bool) ?? false
+            let computers = data["computers"] as? [String: Any]
+            let remoteOK = ((computers?["remote_mac"] as? [String: Any])?["online"] as? Bool)
+                ?? ((data["displays"] as? [String: Any])?["remote_ssh_reachable"] as? Bool)
+                ?? false
             let ir = data["android_ir"] as? [String: Any]
-            let irDesc: String
-            if (ir?["has_ir"] as? Bool) == true {
-                irDesc = "IR桥✓"
-            } else if (ir?["connected"] as? Bool) == true {
-                irDesc = "IR桥待激活"
-            } else {
-                irDesc = "IR桥未连"
-            }
-            let displays = data["displays"] as? [String: Any]
-            let primaryLum = displays?["primary_luminance"] as? Int
-            let secondaryLum = displays?["secondary_luminance"] as? Int
-            let remoteOK = (displays?["remote_ssh_reachable"] as? Bool) ?? false
-            let dispDesc = "主屏\(primaryLum.map { "\($0)%" } ?? "?") · 副屏\(secondaryLum.map { "\($0)%" } ?? "?") · 远程Mac\(remoteOK ? "✓" : "离线")"
-            completion("🏠 \(irDesc) · \(dispDesc)")
+            let irSuffix = ((ir?["has_ir"] as? Bool) == true) ? "/IR✓" : ""
+            completion("📱 安卓1\(a1Online ? "✓" : "离线")\(irSuffix) · 安卓2\(a2Online ? "✓" : "离线") · iPhone\(iphoneOnline ? "✓" : "未连") · 💻 本机✓ · 远程Mac\(remoteOK ? "✓" : "离线")")
         }
     }
 
-    private func runWorker(args: [String], completion: @escaping @Sendable ([String: Any]?) -> Void) {
+    private static func parseSwitchTarget(from data: [String: Any]) -> RemoteControlTarget? {
+        guard let st = data["switch_target"] as? [String: Any],
+              let id = st["id"] as? String else {
+            return nil
+        }
+        let kind = (st["kind"] as? String) ?? "local"
+        if id == "local" || kind == "local" {
+            return .localMac
+        }
+        let name = (st["name"] as? String) ?? id
+        return .device(id: id, name: name, kind: kind)
+    }
+
+    private func currentGeneration() -> UInt64 {
+        stateLock.lock()
+        let gen = generation
+        stateLock.unlock()
+        return gen
+    }
+
+    private func runWorker(
+        args: [String],
+        stdinData: Data? = nil,
+        completion: @escaping @Sendable ([String: Any]?, String?) -> Void
+    ) {
+        let capturedGen = currentGeneration()
         queue.async { [weak self] in
-            guard let self, let scriptPath = self.resolveScriptPath() else {
-                DispatchQueue.main.async { completion(nil) }
+            guard let self else { return }
+            guard self.currentGeneration() == capturedGen else {
+                DispatchQueue.main.async { completion(nil, "设备操作已取消") }
+                return
+            }
+            guard let scriptPath = self.resolveScriptPath() else {
+                DispatchQueue.main.async { completion(nil, "未找到设备桥接脚本") }
                 return
             }
             let process = Process()
@@ -117,6 +212,10 @@ public final class DeviceControlClient {
             env["PYTHONUNBUFFERED"] = "1"
             process.environment = env
 
+            let inPipe = stdinData != nil ? Pipe() : nil
+            if let inPipe {
+                process.standardInput = inPipe
+            }
             let outPipe = Pipe()
             let errPipe = Pipe()
             process.standardOutput = outPipe
@@ -125,25 +224,171 @@ public final class DeviceControlClient {
             let doneSema = DispatchSemaphore(value: 0)
             process.terminationHandler = { _ in doneSema.signal() }
 
+            self.stateLock.lock()
+            if self.generation != capturedGen {
+                self.stateLock.unlock()
+                try? inPipe?.fileHandleForWriting.close()
+                DispatchQueue.main.async { completion(nil, "设备操作已取消") }
+                return
+            }
             do {
                 try process.run()
             } catch {
-                DispatchQueue.main.async { completion(nil) }
+                self.stateLock.unlock()
+                try? inPipe?.fileHandleForWriting.close()
+                DispatchQueue.main.async { completion(nil, "设备控制器启动失败") }
                 return
+            }
+            self.activeProcesses.append(process)
+            self.stateLock.unlock()
+
+            defer {
+                self.stateLock.lock()
+                self.activeProcesses.removeAll { $0 === process }
+                self.stateLock.unlock()
+            }
+
+            let maxBytes = self.maxOutputBytes
+            let readGroup = DispatchGroup()
+            let outBox = LockedDataBox()
+            let errBox = LockedDataBox()
+            let writeFailedBox = LockedBoolBox()
+
+            if let inPipe, let stdinData {
+                readGroup.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let fh = inPipe.fileHandleForWriting
+                    _ = fcntl(fh.fileDescriptor, F_SETNOSIGPIPE, 1)
+                    do {
+                        try fh.write(contentsOf: stdinData)
+                    } catch {
+                        writeFailedBox.set(true)
+                    }
+                    try? fh.close()
+                    readGroup.leave()
+                }
+            }
+
+            readGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                outBox.set(Self.readBoundedData(from: outPipe.fileHandleForReading, maxBytes: maxBytes))
+                readGroup.leave()
+            }
+
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errBox.set(Self.readBoundedData(from: errPipe.fileHandleForReading, maxBytes: 16_384))
+                readGroup.leave()
             }
 
             if doneSema.wait(timeout: .now() + self.timeoutSeconds) == .timedOut {
                 process.terminate()
-                _ = doneSema.wait(timeout: .now() + 1.0)
-                DispatchQueue.main.async { completion(nil) }
+                if doneSema.wait(timeout: .now() + 4.5) == .timedOut, process.isRunning, process.processIdentifier > 0 {
+                    _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                    _ = doneSema.wait(timeout: .now() + 0.5)
+                }
+                if readGroup.wait(timeout: .now() + 1.0) == .timedOut {
+                    try? inPipe?.fileHandleForWriting.close()
+                    try? outPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForReading.close()
+                    _ = readGroup.wait(timeout: .now() + 0.5)
+                }
+                let clipRestoreFailed = String(decoding: errBox.get(), as: UTF8.self).contains("VR_CLIPBOARD_RESTORE_FAILED")
+                let msg = clipRestoreFailed ? "设备控制超时，且剪贴板恢复失败" : "设备控制超时"
+                DispatchQueue.main.async { completion(nil, msg) }
                 return
             }
 
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if readGroup.wait(timeout: .now() + 2.0) == .timedOut {
+                try? inPipe?.fileHandleForWriting.close()
+                try? outPipe.fileHandleForReading.close()
+                try? errPipe.fileHandleForReading.close()
+                _ = readGroup.wait(timeout: .now() + 0.5)
+                let clipRestoreFailed = String(decoding: errBox.get(), as: UTF8.self).contains("VR_CLIPBOARD_RESTORE_FAILED")
+                let msg = clipRestoreFailed ? "设备读取超时，且剪贴板恢复失败" : "设备读取超时"
+                DispatchQueue.main.async { completion(nil, msg) }
+                return
+            }
+
+            let outData = outBox.get()
+            let errData = errBox.get()
+            let clipboardRestoreFailed = String(decoding: errData, as: UTF8.self).contains("VR_CLIPBOARD_RESTORE_FAILED")
+
+            guard self.currentGeneration() == capturedGen else {
+                let msg = clipboardRestoreFailed ? "设备操作已取消，且剪贴板恢复失败" : "设备操作已取消"
+                DispatchQueue.main.async { completion(nil, msg) }
+                return
+            }
+
+            if clipboardRestoreFailed {
+                DispatchQueue.main.async { completion(nil, "设备操作已中断，且剪贴板恢复失败") }
+                return
+            }
+
+            if writeFailedBox.get() {
+                DispatchQueue.main.async { completion(nil, "设备控制输入写入失败") }
+                return
+            }
+
+            if let obj = (try? JSONSerialization.jsonObject(with: outData)) as? [String: Any] {
+                DispatchQueue.main.async {
+                    completion(obj, nil)
+                }
+                return
+            }
+
             DispatchQueue.main.async {
-                completion(obj)
+                completion(nil, "设备控制器返回无效响应")
             }
         }
+    }
+
+    private static func readBoundedData(from handle: FileHandle, maxBytes: Int) -> Data {
+        var collected = Data()
+        while true {
+            let chunk = handle.availableData
+            if chunk.isEmpty { break }
+            let remaining = maxBytes - collected.count
+            if remaining > 0 {
+                collected.append(chunk.prefix(remaining))
+            }
+        }
+        return collected
+    }
+}
+
+private final class LockedDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ value: Data) {
+        lock.lock()
+        data = value
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        let copy = data
+        lock.unlock()
+        return copy
+    }
+}
+
+private final class LockedBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set(_ value: Bool) {
+        lock.lock()
+        flag = value
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        let copy = flag
+        lock.unlock()
+        return copy
     }
 }

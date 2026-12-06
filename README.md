@@ -1,8 +1,8 @@
 # VibeRemote
 
-Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` / PID `0x9450`)** into a **macOS hands-free AI coding controller, tool-approval remote, and voice-command bridge**.
+Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` / PID `0x9450`)** into a **macOS hands-free AI coding controller, phone & Mac fleet remote, tool-approval remote, and voice-command bridge**.
 
-用一根成本极低的 **Google TV / Chromecast 语音遥控器（G9N9N）**，在苹果芯片 Mac 上**单手语音输入写代码、远程审批 AI 工具调用、切换编辑器窗口**，并可选择直连本地家庭语音服务实现随时语音控机。
+用一根成本极低的 **Google TV / Chromecast 语音遥控器（G9N9N）**，在苹果芯片 Mac 上**单手操控多台手机（Android ADB / iPhone 镜像）、本机与远程 Mac、智能电视/空调**，同时支持语音输入写代码与远程审批 AI 工具调用。
 
 ---
 
@@ -12,7 +12,11 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 - **Two-Layer AI Coding Approval & Safe Control**:
   - **Layer A (Frictionless by Default + Optional Safety Mode)**: `scripts/install-ai-hooks.py` installs `integrations/claude-hook.py` across **Claude Code**, **Codex CLI / ChatGPT Desktop**, **Antigravity (`agy`)**, **Cursor**, and sessions running inside **Orca** or any macOS terminal via an owner-only Unix domain socket (`~/.cache/vibe-remote/ipc.sock`, 45–50s default timeout / up to 90s TTL). Designed for home single-operator convenience: single-tap `OK` approves requests immediately and `Back` denies immediately; accidental `Mute` lock is off by default. Need strict confirmation gates? Enable **Optional Safety Mode** (`VIBE_REMOTE_STRICT_SAFETY=1`, `VIBE_REMOTE_ENABLE_LOCK_GESTURE=1`, `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1`, or Menu Bar toggle).
   - **Layer B (16 Allowlisted Terminals & IDEs + Anytime Hold-OK Confirm)**: Supports Ghostty, Terminal, iTerm2, Warp, WezTerm, Kitty, Cursor, Antigravity, Claude, ChatGPT / Codex, Gemini, Orca, Claudepot, VS Code, Zed, and Xcode. Voice transcripts paste safely as drafts unless matched first as a home-device voice command, `TUI Arrow Mode` (`Netflix`) lets you pick interactive terminal options, and holding `OK >= 0.8s` in idle state directly sends `Return` to the focused allowlisted terminal/IDE (via `.cghidEventTap` for Electron/Orca compatibility, surviving terminal title spinner updates).
-- **Universal Voice-First Home Control (`Mic` from anywhere + `Power` quick toggle + `long-press Input`)**: Control ANY home appliance hands-free by voice or single button clicks without looking at your Mac screen—backed by `worker/home_devices.py` and `~/.local/share/vibe-remote/devices.json`:
+- **Unified Phone & Mac Fleet Remote (`worker/device_fleet.py` + `docs/devices.example.json`)**: Switch active remote targets via Menu Bar (`🎯 遥控目标`), `long-press Input` (`📱 手机` / `💻 电脑` tabs), or voice (`"控制主力手机"` / `"控制 iPhone"` / `"切回本机电脑"` — long-press `Back ≥ 0.8s` anytime to return to local Mac).
+  - **Android Phones (`android_adb`)**: USB or Wi-Fi ADB with strict `ro.product.model` verification, swipe/D-pad dual navigation (`Netflix` toggles), app launching by alias/package, battery, screenshot, and ASCII text input.
+  - **iPhone (`iphone_mirroring`)**: Native macOS `iPhone Mirroring` (`com.apple.ScreenContinuity`) gestures/shortcuts (`⌘1` Home, `⌘2` App Switcher, `⌘3` Spotlight, `Esc` Back, scroll/swipe, app launch via Spotlight + clipboard paste) and macOS `Shortcuts`.
+  - **Local & Remote Macs (`local` / `ssh`)**: Volume & mute (auto-falling back to BetterDisplay when HDMI/external audio returns `missing value`), media playback, window placement, display sleep/wake/brightness, `BatchMode=yes` SSH with `ControlMaster`, and safe `pbcopy`/base64 text input.
+- **Universal Voice-First Home Control (`Mic` from anywhere + `Power` quick toggle + `long-press Input`)**: Control ANY configured phone, computer, or home appliance hands-free by voice or single button clicks—backed by `worker/home_devices.py` and `~/.local/share/vibe-remote/devices.json` (see [docs/devices.example.json](docs/devices.example.json)):
   - **`Power` button & direct HVAC voice**: Short-press `Power` toggles the primary AC/device (`power_target`); long-press `Power` toggles the TV; hold `Mic` anywhere (standalone without needing an external Home Voice daemon) and speak natural commands like `制冷 26 度` / `高风` / `打开扫风` / `调风向` / `打开电视` / `关主屏`, or compound multi-device commands like `关闭主屏、副屏和远程 Mac`.
   - **Plug-in Multi-Backend Registry (`custom_devices` & `air_conditioners`)**: Supports Wi-Fi ADB (`adb_tv`), USB Android `ConsumerIrManager` (`android/home-remote-ir/`, `raw_ir`), Android Mi Remote UI automation (`android_miremote` via `com.duokan.phone.remotecontroller` for TVs & ACs calibrated in the phone app), BetterDisplay monitors (`display_ddc`), BatchMode SSH remote Macs (`ssh_mac`), **Zero-Phone Multi-Room IR** via local LAN `broadlink` hubs (BroadLink RM4 Mini / `pip3 install broadlink`) or `mijia` cloud (`mijia-login`), and arbitrary HTTP webhooks / Home Assistant (`http_webhook`).
 - **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) to reduce repeated macOS Bluetooth & Accessibility prompts across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
@@ -29,9 +33,11 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - 聚焦浏览器、备忘录、聊天框等任意桌面窗口时：说出「`输入：…` / `打字：…` / `输入文字…`」可直接把文字键入当前光标；说出家电指令直控全屋设备；其他自然语言提问或操作指令默认直连本机已登录配置的 `codex` CLI（`worker/codex_voice.py`，继承 `~/.codex/config.toml` 与现有登录鉴权，无须额外 API Key 或浏览器二次授权），并以 HUD 浮层 + 可选系统语音播报简洁结论。
   - **可选安全限制模式（Safety Mode）**：若在办公/多人环境需要严格防护，可在菜单栏开启「安全限制模式」，或设置 `VIBE_REMOTE_STRICT_SAFETY=1`、`VIBE_REMOTE_ENABLE_LOCK_GESTURE=1`、`VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 恢复高危长按 ≥0.8s 确认、长按 `Mute` 锁定与高危仅键盘确认。
 - **支持主流桌面 AI 编码工具链与全终端随时回车批准**：一键接入 Claude Code (`PermissionRequest`)、Codex CLI / ChatGPT Desktop (`PermissionRequest`)、Antigravity (`PreToolUse`，含 `call_mcp_tool`)、Cursor (`beforeShellExecution` / `beforeMCPExecution`)；16 款白名单终端/IDE 空闲态随时长按 `OK ≥ 0.8s` 即可发确认回车（通过 `.cghidEventTap` 兼容 Electron / Orca），长按 `Back ≥ 0.8s` 发送 `Ctrl+C`。
-- **通用全屋设备与自定义设备控制（`devices.json`）**：通过 `worker/home_devices.py` 支持任意家庭可遥控设备：
-  - 智能电视（Wi-Fi ADB / Android 红外 / 万能遥控 `android_miremote`）、本机 BetterDisplay 多屏与远程 SSH Mac 屏幕、空调（多型号松下/奥克斯红外、`android_miremote` 闭环调温度/模式/风速/风向/扫风，或可选 `mijia-login` 米家云端）；
-  - 通过 `custom_devices` 注册任意红外电器（`raw_ir`）、手机万能遥控器面板按钮（`android_miremote`）或 Home Assistant / 局域网 HTTP Webhook（`http_webhook`）；短按 `Power` 一键开关空调/主设备，长按 `Power` 开关电视，不看屏幕也能盲操。
+- **通用手机、电脑与全屋设备控制（`worker/device_fleet.py` + `worker/home_devices.py` + [配置模板](docs/devices.example.json)）**：通过菜单栏「🎯 遥控目标」、长按 `Input`（6 分组面板：`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷 / 📱 手机 / 💻 电脑`）或语音口令（`「控制主力手机 / iPhone / 远程 Mac」`、`「切回本机电脑」`，随时**长按 `Back ≥ 0.8s`** 一键退回本机电脑）实现跨设备接管与一句直控：
+  - **Android 手机（`android_adb`）**：支持 USB / Wi-Fi ADB 与严格 `ro.product.model` 型号校验，滑动翻页与方向键双模式切换（`Netflix` 键切换）、中英文应用名启动、电量查询、截屏与电源/音量控制；
+  - **iPhone（`iphone_mirroring`）**：基于 macOS 原生 **iPhone 镜像**（`com.apple.ScreenContinuity`）低延迟滚动/左右滑/`⌘1` 主屏幕/`⌘2` 多任务/`⌘3` 搜索打开 App/无痕剪贴板粘贴输入与快捷指令；
+  - **本机与远程 Mac（`local` / `ssh`）**：支持系统及 BetterDisplay HDMI 音量/静音回退、媒体播放、屏幕息屏/唤醒/亮度、窗口分屏与 `BatchMode=yes` SSH `ControlMaster` 远程控制；
+  - **智能家居**：智能电视（Wi-Fi ADB / Android 红外 / 万能遥控 `android_miremote`）、空调（多型号松下/奥克斯红外、`android_miremote`、`broadlink` RM4 Mini 或可选 `mijia-login` 米家云端）及 `custom_devices` HTTP Webhook。短按 `Power` 一键开关主设备，长按 `Power` 开关电视。
 - **稳定签名 + 开机自启**：自动复用或生成本地 10 年代码签名证书 `VibeRemote Local Signing`，以减少重建时重复申请蓝牙和辅助功能权限；支持 `LaunchAgent` 登录自启、崩溃拉起与单实例唤醒右上角浮层。
 - **区分已记录的 G9N9N 固件类型**：通过能力探针 `vibe-remote-probe` 自动区分原生 `IOHID` 批次与需要按需 `.mobileconfig` 日志恢复的短包批次。
 
@@ -125,13 +131,13 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 |---|---|---|
 | **Mic** | 按住说话，松开插入草稿（或免提点按） | 最长 310s（兼容批次 60s）安全停麦 |
 | **OK** | 批准 `LOW` 审批 / HUD 确认 / 草稿后发回车 / 家庭模式暂停继续 | ≥ 0.8s 见绿色确认条后松开，批准全部审批或直接向当前白名单终端发确认回车 |
-| **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` / 家庭模式退回智能联动 | ≥ 0.8s 在任意白名单终端内发 `Ctrl+C` |
-| **Up / Down** | 页面滚动（HUD/TUI 下为方向键，家庭模式调音量） | 连续滚动（编码滚动模式） |
-| **Left / Right** | 设备面板切分组 / HUD 左右切换 / 家庭模式切歌 | — |
-| **Home** | 打开白名单应用切换浮层 | — |
-| **YouTube** | 打开预设编程短语草稿菜单 | — |
-| **Netflix** | 切换临时 `TUI 方向键` 模式（15s 自动退出） | ≥ 0.55s 打开按键速查卡片 |
-| **Input** | 切换 `智能联动（默认）` / `随时控机` 模式 | ≥ 0.8s 打开四分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷`） |
+| **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` / 家庭模式退回智能联动 / 设备模式下返回 | ≥ 0.8s 在设备模式下**退回本机电脑**；本机终端内发 `Ctrl+C` |
+| **Up / Down** | 页面滚动（HUD/TUI 下为方向键，家庭模式调音量，设备模式下翻页/上下） | 连续滚动（编码滚动模式 / 设备遥控模式） |
+| **Left / Right** | 设备面板切分组 / HUD 左右切换 / 家庭模式切歌 / 设备模式左右滑 | — |
+| **Home** | 打开白名单应用切换浮层 / 设备模式下回设备主屏幕 | — |
+| **YouTube** | 打开预设编程短语草稿菜单 / 设备模式下切多任务视图 | — |
+| **Netflix** | 切换临时 `TUI 方向键` 模式（15s 自动退出）/ 设备模式切滑动与方向键或聚焦搜索 | ≥ 0.55s 打开按键速查卡片 |
+| **Input** | 切换 `智能联动（默认）` / `随时控机` 模式（设备模式下切回本机） | ≥ 0.8s 打开六分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷 / 📱 手机 / 💻 电脑`） |
 | **Vol+ / Vol- / Mute / Power** | 家庭语音调音量 / 打断播报；短按 **`Power` 开关空调/主设备**（`power_target`） | 长按 **`Power` ≥ 0.8s 开关电视**；开启安全模式后长按 `Mute ≥ 0.8s` 可锁定 |
 
 ---
