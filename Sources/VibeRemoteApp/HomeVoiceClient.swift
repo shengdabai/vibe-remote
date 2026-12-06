@@ -36,21 +36,18 @@ public final class HomeVoiceClient {
         }
     }
 
-    /// Synchronously performs bounded far-field wake suppression (`stand_down` ack <= 0.50s) and then schedules async `prewarm`.
+    /// Synchronously performs bounded far-field wake suppression (`stand_down` ack <= 0.50s).
+    /// Avoids calling `prewarm` on the daemon because leftover warm subprocesses can fail cleanup with PermissionError.
     @discardableResult
     public func handoffAndPrewarm() -> Bool {
         guard let standResp = sendRequest(["command": "stand_down"], timeoutSeconds: 0.50),
               (standResp["ok"] as? Bool) == true else {
             return false
         }
-        controlQueue.async { [weak self] in
-            guard let self else { return }
-            _ = self.sendRequest(["command": "prewarm", "channel": "local"], timeoutSeconds: 4.0)
-        }
         return true
     }
 
-    /// Serializes far-field mic handoff (`stand_down` -> verified `ok` -> `prewarm`) before voice recording starts.
+    /// Serializes far-field mic handoff (`stand_down` -> verified `ok`) before voice recording starts.
     public func prewarm(completion: ((Bool) -> Void)? = nil) {
         controlQueue.async { [weak self] in
             guard let self else {
@@ -62,9 +59,7 @@ public final class HomeVoiceClient {
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
-            let warmResp = self.sendRequest(["command": "prewarm", "channel": "local"], timeoutSeconds: 4.0)
-            let ok = (warmResp?["ok"] as? Bool) ?? false
-            DispatchQueue.main.async { completion?(ok) }
+            DispatchQueue.main.async { completion?(true) }
         }
     }
 
@@ -126,6 +121,13 @@ public final class HomeVoiceClient {
                         resp = self.sendRequest(payload, timeoutSeconds: 60.0)
                     }
                 }
+            }
+            if let currentResp = resp,
+               (currentResp["ok"] as? Bool) != true,
+               ((currentResp["error_type"] as? String) == "PermissionError" ||
+                ((currentResp["speech"] as? String)?.contains("这次请求没有完成") == true)),
+               self.stateLock.withLock({ self.askGeneration }) == capturedGen {
+                resp = self.sendRequest(payload, timeoutSeconds: 60.0)
             }
             guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else {
                 return

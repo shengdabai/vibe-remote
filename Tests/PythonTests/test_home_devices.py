@@ -109,11 +109,20 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ("松下 1 空调制热 24 度", ("ac_panasonic_1", "heat", {"mode": "heat", "temp": 24})),
                 ("松下2空调调到25度", ("ac_panasonic_2", "set_temp", {"mode": None, "temp": 25})),
                 ("关闭全部空调", ("ac_all", "off", {})),
+                ("主屏亮度调到80", ("primary", "brightness", {"value": 80})),
+                ("关闭远程Mac。", ("remote_mac", "off", {})),
+                ("把Air电脑打开一下", ("remote_mac", "on", {})),
+                ("帮我把副屏关掉吧", ("secondary", "off", {})),
+                ("关闭电脑屏幕", ("local_all", "off", {})),
+                ("帮我把智能电视打开一下", ("tv", "on", {})),
+                ("把电视声音调大一点", ("tv", "volume_up", {})),
+                ("电视切换输入源", ("tv", "source", {})),
+                ("把松下 1 的空调关一下", ("ac_panasonic_1", "off", {})),
             ]
             for text, want in expected:
                 self.assertEqual(ctrl.parse_voice_command(text), want, msg=text)
 
-            for non_device in ("今天天气怎么样", "放一首周杰伦", "帮我查明天日程", "主屏亮度调到80"):
+            for non_device in ("今天天气怎么样", "放一首周杰伦", "帮我查明天日程", "把电脑屏幕截图发我"):
                 self.assertIsNone(ctrl.parse_voice_command(non_device), msg=non_device)
                 self.assertEqual(ctrl.handle_voice(non_device), {"matched": False})
 
@@ -355,6 +364,32 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertEqual(screen["sweep"], "手动风向")
             self.assertTrue(ctrl.execute_action("power", "toggle")["ok"])
             self.assertFalse(screen["power"])
+
+    def test_broadlink_packet_encoding_and_ac_backend(self):
+        pkt = home_devices.pulses_to_broadlink_packet([9000, 4500, 560, 1690])
+        self.assertEqual(pkt[:2], b"\x26\x00")
+        body_len = int.from_bytes(pkt[2:4], "little")
+        self.assertEqual(len(pkt), 4 + body_len)
+        self.assertEqual(pkt[-2:], b"\x0d\x05")
+
+        sent: list[tuple[str, int, str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctrl = home_devices.HomeDevicesController(
+                config_path=tmp / "devices.json",
+                state_path=tmp / "device-state.json",
+                run=lambda _a, **_k: _ok(),
+                port_open=lambda *_a: False,
+                broadlink_runner=lambda cfg, pulses, label: (sent.append((cfg["broadlink_host"], len(pulses), label)) or {"ok": True}),
+                sleep=lambda _s: None,
+            )
+            ctrl.config["air_conditioners"]["ac_aux"]["backend"] = "broadlink"
+            ctrl.config["air_conditioners"]["ac_aux"]["broadlink_host"] = "192.0.2.99"
+            res = ctrl.execute_action("ac_aux", "cool", temp=25)
+            self.assertTrue(res["ok"])
+            self.assertIn("Wi-Fi 红外", res["speech"])
+            self.assertEqual(sent[0][0], "192.0.2.99")
+            self.assertGreater(sent[0][1], 50)
 
 
 if __name__ == "__main__":

@@ -694,7 +694,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             self.syncForegroundTarget()
             if resp.ok, let text = resp.text {
                 self.lastVoiceEvent = "asr_ok:\(text.count)chars"
-                self.logEvent("asr ok len=\(text.count) latencyMs=\(resp.latencyMs ?? 0)")
+                self.logEvent("asr ok len=\(text.count) text=\(String(text.prefix(40))) latencyMs=\(resp.latencyMs ?? 0)")
                 let shouldTryDeviceFirst = (
                     session.destination == .codingDraft &&
                     self.policy.workMode != .codingOnly &&

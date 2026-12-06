@@ -67,10 +67,9 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 ### 通用全屋设备与多后端控制（`worker/home_devices.py`）
 - **配置与状态隔离**：默认配置文件 `~/.local/share/vibe-remote/devices.json` 与状态文件 `device-state.json` 均以 `0600` 权限创建；所有子进程调用使用固定 `argv` 列表（禁止 `shell=True`），SSH 与 Webhook URL 均经过严格校验（HTTP/HTTPS 仅限安全方案）。
 - **电视 / 屏幕 / 空调 / `custom_devices` 后端**：
-  - 本地与远程屏幕通过 BetterDisplay CLI（DDC/亮度）及 `BatchMode=yes` SSH 控制；
-  - 智能电视优先走多网段局域网 Wi-Fi ADB，待机不可达时回退至 `android_miremote`（Android 万能遥控 UI 闭环）或 Android USB 红外桥；
-  - 红外桥接（`android/home-remote-ir/`）通过 `adb shell content call` 调用同步 `IrContentProvider`（兼容 Android O+ 后台限制，保留 `IrBroadcastReceiver` 兜底与 `WakeActivity` 解除安装停止态）；支持 `probe-panasonic` 遍历松下多机型码库；
-  - 空调与通用设备支持 `android_miremote` 闭环读取并调节开关、模式（制冷/制热/除湿/送风/自动）、温度、风速（高/中/低/自动）与风向/扫风，支持 `custom_devices` 接入任意 `raw_ir`、`android_miremote`、`mijia` 或 `http_webhook`（Home Assistant 等）。
+  - 本地与远程屏幕通过 BetterDisplay CLI（DDC/亮度）及 `BatchMode=yes` SSH 控制，支持自然口语与全显示器亮度语音调节；
+  - 智能电视优先走多网段局域网 Wi-Fi ADB（含独立端口回退），待机不可达时回退至 `android_miremote`（Android 万能遥控 UI 闭环 + `fcntl` 并发锁 + 坐标缓存）或 Android USB 红外桥；
+  - **免手机跨房间方案**：由于 G9N9N 遥控器自带红外 LED 为封闭固件查表仅限基础电视电源/音量、无法通过 BLE GATT 发送任意空调长帧，多房间红外空调推荐使用本地局域网 `broadlink`（如 BroadLink RM4 Mini，`pip3 install broadlink`，通过 `pulses_to_broadlink_packet` 直发 `0x26` 帧）、`mijia`（米家空调伴侣）或 Home Assistant `http_webhook`。
 
 ## 4. 信任边界与安全保护
 - Secure Input（`IsSecureEventInputEnabled`）或 `AXSecureTextField` 激活时立即锁定并拦截文本注入。
