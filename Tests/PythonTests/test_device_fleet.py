@@ -1942,6 +1942,72 @@ class DeviceFleetTests(unittest.TestCase):
         self.assertFalse(device_fleet._DEFERRED_SIGTERM)
         self.assertFalse(device_fleet._SHUTTING_DOWN)
 
+    def test_applescript_compilation_and_sysfs_battery_fallback(self):
+        # 1. Older Android devices lacking dumpsys battery service fall back to sysfs capacity/status (strict bounds)
+        def _sysfs_battery_run(argv: list[str], **_k):
+            cmd = " ".join(argv)
+            if "dumpsys battery" in cmd:
+                return _ok("Can't find service: battery\n")
+            if "/sys/class/power_supply/Battery" in cmd:
+                return _ok("CAP=84\r\nSTAT=Charging\r\n")
+            if cmd.endswith("devices"):
+                return _ok("List of devices attached\nSER-B\tdevice\n")
+            if "ro.product.model" in cmd:
+                return _ok("MODEL-B\n")
+            if "dumpsys power" in cmd:
+                return _ok("  mWakefulness=Awake\n")
+            return _ok()
+
+        backend = device_fleet.AndroidPhoneBackend(run=_sysfs_battery_run)
+        info = backend._battery_info("SER-B")
+        self.assertEqual(info, {"level": 84, "charging": True})
+        st = backend.status("android_secondary", {"name": "Phone B", "serial": "SER-B", "model": "MODEL-B"})
+        self.assertEqual(st, {"online": True, "transport": "usb", "name": "Phone B", "battery": 84, "awake": True})
+
+        for rc, sysfs_out, expected in (
+            (0, "CAP=100\nSTAT=Full\n", {"level": 100, "charging": True}),
+            (0, "CAP=65\nSTAT=Discharging\n", {"level": 65, "charging": False}),
+            (0, "CAP=101\nSTAT=Discharging\n", {"level": None, "charging": False}),
+            (0, "CAP=84invalid\nSTAT=Discharging\n", {"level": None, "charging": False}),
+            (0, "CAP=84\nSTAT=Charging invalid\n", {"level": 84, "charging": False}),
+            (1, "CAP=84\nSTAT=Charging\n", {"level": None, "charging": False}),
+        ):
+            def _case_run(argv: list[str], _rc=rc, _out=sysfs_out, **_k):
+                if argv[-2:] == ["dumpsys", "battery"]:
+                    return _ok("Can't find service: battery\n")
+                return _ok(_out, returncode=_rc)
+
+            self.assertEqual(device_fleet.AndroidPhoneBackend(run=_case_run)._battery_info("SER-B"), expected, sysfs_out)
+
+        # 2. All System Events IPhoneMirrorBackend AppleScript templates compile cleanly without LaunchServices lookup
+        if sys.platform == "darwin" and Path(device_fleet.OSASCRIPT_BIN).exists():
+            captured: dict[str, str] = {}
+
+            def _capture_osa(argv: list[str], **_k):
+                if argv and argv[0] == device_fleet.OSASCRIPT_BIN and "-e" in argv and "-l" not in argv:
+                    captured[f"s{len(captured)}"] = argv[argv.index("-e") + 1]
+                return _ok(f"{device_fleet.IPHONE_MIRROR_BUNDLE_ID}\n")
+
+            ip = device_fleet.IPhoneMirrorBackend(run=_capture_osa, sleep=lambda _d: None)
+            cfg = {"name": "iPhone"}
+            ip.status("iphone", cfg)
+            ip._verify_frontmost_mirror()
+            ip._guarded_keystroke('keystroke "1" using {command down}', menu_char="1")
+            ip._guarded_keystroke('keystroke "v" using {command down}', menu_char="v", ownership=(10, "a" * 32))
+            ip._guarded_keystroke("key code 36")
+            ip._guarded_keystroke("key code 36", ownership=(10, "a" * 32))
+            self.assertEqual(len(captured), 6)
+            for tag, script in captured.items():
+                wrapped = f"script _verify_compile\n{script}\nend script"
+                proc = subprocess.run(
+                    [device_fleet.OSASCRIPT_BIN, "-l", "AppleScript", "-e", wrapped],
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(proc.returncode, 0, f"{tag} AppleScript syntax error: {proc.stderr}\n{script}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -939,6 +939,32 @@ class AndroidPhoneBackend:
             k in out
             for k in ("AC powered: true", "USB powered: true", "Wireless powered: true")
         )
+        if level is None:
+            c2, out2 = self._cmd(
+                [
+                    ADB_BIN,
+                    "-s",
+                    serial,
+                    "shell",
+                    'for d in /sys/class/power_supply/Battery /sys/class/power_supply/battery; do '
+                    'if [ -r "$d/capacity" ]; then echo "CAP=$(cat "$d/capacity")"; '
+                    '[ -r "$d/status" ] && echo "STAT=$(cat "$d/status")"; break; fi; done',
+                ],
+                timeout=3.0,
+            )
+            if c2 == 0:
+                cap_m = re.search(r"(?m)^CAP=(\d+)\r?$", out2)
+                if cap_m:
+                    pct = int(cap_m.group(1))
+                    if 0 <= pct <= 100:
+                        level = pct
+                stat_m = re.search(
+                    r"(?m)^STAT=(charging|full|discharging|not charging|unknown)\r?$",
+                    out2,
+                    re.IGNORECASE,
+                )
+                if stat_m and stat_m.group(1).lower() in ("charging", "full"):
+                    charging = True
         return {"level": level, "charging": charging}
 
     def _resolve_package(self, app_raw: str, cfg: dict[str, Any]) -> str:
@@ -1668,9 +1694,20 @@ class IPhoneMirrorBackend:
             'try\n'
             'set m to menu 1 of menu bar item 4 of menu bar 1\n'
             'repeat with mi in menu items of m\n'
+            'try\n'
             'if value of attribute "AXMenuItemCmdChar" of mi is "1" then\n'
-            'if enabled of mi then return "connected" else return "standby"\n'
-            'end if\nend repeat\nend try\nreturn "running"\nend tell\nend tell'
+            'if enabled of mi then\n'
+            'return "connected"\n'
+            'else\n'
+            'return "standby"\n'
+            'end if\n'
+            'end if\n'
+            'end try\n'
+            'end repeat\n'
+            'end try\n'
+            'return "running"\n'
+            'end tell\n'
+            'end tell'
         )
         try:
             c, out = self._cmd([OSASCRIPT_BIN, "-e", script], timeout=3.0)
