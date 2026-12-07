@@ -90,7 +90,11 @@ def choose_tier(text: str) -> str:
     if m:
         return {"terra": "fast", "sol": "medium", "astra": "complex"}[m.group(1).lower()]
     if _DEVICE_ACTION.match(t) and not any(h in t for h in _DEVICE_STOP) and not _FOLLOW_UP.search(_LEAD.sub("", t, count=1)[1:]):
-        return "fast"
+        # A task word anywhere is a second job ("播放音乐外加搜索歌手"), except the how-to phrasing of the
+        # operation itself ("打开微信怎么弄"), which _DEVICE_ACTION already allows at the end.
+        rest = re.sub(r"(?:怎么弄|怎么办|怎么开|怎么调)[。.!！?？]?$", "", t)
+        if not any(h in rest for h in _MEDIUM_HINTS):
+            return "fast"
     if any(h in t for h in _COMPLEX_HINTS) or len(t) > 120:
         return "complex"
     if any(h in t for h in _MEDIUM_HINTS):

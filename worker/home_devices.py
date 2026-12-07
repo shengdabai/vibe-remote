@@ -1818,7 +1818,7 @@ class HomeDevicesController:
         return None
 
     def _is_local_mac_active(self, active_target: str | None) -> bool:
-        if active_target in (None, "", "local", "local_mac", "__probe__"):
+        if active_target in (None, "", "local", "local_mac"):
             return True
         local_id = self._local_computer_id()
         return bool(local_id and active_target == local_id)
@@ -2016,13 +2016,23 @@ class HomeDevicesController:
             return (True, None)
         return (True, (resolved_target, "input_text", {"text": body}))
 
+    @staticmethod
+    def _literal_body(raw_clause: str) -> str:
+        """The text after '输入：', or "" when the clause is not literal input."""
+        m_lit = re.match(
+            r"^(?:(?P<prefix>.+?)[ \t]*)?(?:输入文字|打字输入|输入|打字)(?:[:：][ \t]*|[，,][ \t]*|[ \t]+)(?P<body>.+)$",
+            raw_clause.lstrip(" \t\r\n").rstrip(" \t"),
+            flags=re.I | re.S,
+        )
+        return m_lit.group("body").strip() if m_lit else ""
+
     def _split_literal_tail(self, stripped_prefix: str) -> tuple[str, str] | None:
         for m in self._CLAUSE_BOUNDARY_RE.finditer(stripped_prefix):
             head = stripped_prefix[: m.start()].strip()
             tail = stripped_prefix[m.end() :].lstrip(" \t\r\n").rstrip(" \t")
             if not head or not tail:
                 continue
-            if self._is_empty_literal_input(tail) or self._parse_literal_input_clause(tail, "__probe__")[0]:
+            if self._is_empty_literal_input(tail) or self._parse_literal_input_clause(tail, None)[0]:
                 return (head, tail)
         return None
 
@@ -2355,13 +2365,11 @@ class HomeDevicesController:
                 and head_cmds[-1][1] == "open_app"
             ):
                 app_name = str(head_cmds[-1][2].get("app") or "").strip()
-                lit_ok_local, tail_local = self._parse_literal_input_clause(lit_raw, "__probe__")
                 # Inherit the app only when the tail names no device of its own: "在主力手机输入：…" keeps its target.
-                # Asked again with no active target: only a device named in the clause itself resolves then, so a
-                # configured device id can never be mistaken for the probe marker.
-                explicit_target = self._parse_literal_input_clause(lit_raw, None)[1] is not None
-                if lit_ok_local and tail_local is not None and app_name and not explicit_target:
-                    body_text = str(tail_local[2].get("text") or "").strip()
+                # With no active target, only a device named in the clause itself resolves.
+                lit_ok_local, explicit_cmd = self._parse_literal_input_clause(lit_raw, None)
+                if lit_ok_local and explicit_cmd is None and app_name:
+                    body_text = self._literal_body(lit_raw)
                     if body_text:
                         return list(head_cmds[:-1]) + [(local_id, "app_input_text", {"app": app_name, "text": body_text})]
             lit_ok, tail_cmd = self._parse_literal_input_clause(lit_raw, provisional)
@@ -2510,7 +2518,7 @@ class HomeDevicesController:
             _, lit_raw = split_tail
             if self._is_empty_literal_input(lit_raw):
                 return "要输入的文本为空"
-            if self._parse_literal_input_clause(lit_raw, "__probe__")[0]:
+            if self._parse_literal_input_clause(lit_raw, None)[0]:
                 return "当前未选定可输入的远程设备，已取消输入"
         return None
 

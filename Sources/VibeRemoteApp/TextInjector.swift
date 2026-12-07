@@ -569,22 +569,38 @@ public final class TextInjector {
         case aborted
     }
 
-    private func verifyLiveTargetBeforeKey(_ target: TargetSnapshot) -> Bool {
+    private func verifyLiveTargetBeforeKey(_ target: TargetSnapshot, pinnedKey: String? = nil) -> Bool {
         guard !isSecureInputActive(),
               hasAccessibilityPermission(prompt: false) else {
             return false
         }
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let (live, _) = captureCurrentTarget()
-        return target.matchesLiveExecutionTarget(
-            live,
+        let cap = captureCurrentTargetWithElement()
+        guard target.matchesLiveExecutionTarget(
+            cap.snapshot,
             frontmostBundleID: frontApp?.bundleIdentifier,
             frontmostPID: frontApp?.processIdentifier,
             requireResolvedFocus: true
-        )
+        ) else {
+            return false
+        }
+        return pinnedKeyMatches(pinnedKey, liveElement: cap.element)
     }
 
-    public func execute(_ effect: PolicyEffect, catalog: [String: AppSurfaceProfile]) -> Bool {
+    /// The last check before a key: the element focused now must be the pinned AX element itself (CFEqual),
+    /// not one that only looks like it. No key means nothing was pinned for this action.
+    private func pinnedKeyMatches(_ key: String?, liveElement: AXUIElement?) -> Bool {
+        guard let key else { return true }
+        pinLock.lock()
+        let pinned = pinnedElements[key]
+        pinLock.unlock()
+        guard let pinned, let liveElement else { return false }
+        return CFEqual(pinned.element, liveElement)
+    }
+
+    /// `pinnedKey`: when set, every key is sent only while the focused element is that pinned AX element,
+    /// checked on the same capture the key is sent against.
+    public func execute(_ effect: PolicyEffect, catalog: [String: AppSurfaceProfile], pinnedKey: String? = nil) -> Bool {
         if case .switchApp(let bundleID) = effect {
             guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else {
                 return false
@@ -594,7 +610,8 @@ public final class TextInjector {
 
         guard !isSecureInputActive(), hasAccessibilityPermission(prompt: false) else { return false }
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let (live, _) = captureCurrentTarget()
+        let liveCap = captureCurrentTargetWithElement()
+        let live = liveCap.snapshot
 
         func matchesFrontmostTarget(_ target: TargetSnapshot, requireSameElement: Bool = true) -> Bool {
             target.matchesLiveExecutionTarget(
@@ -603,28 +620,28 @@ public final class TextInjector {
                 frontmostPID: frontApp?.processIdentifier,
                 requireResolvedFocus: true,
                 requireSameElement: requireSameElement
-            )
+            ) && (!requireSameElement || pinnedKeyMatches(pinnedKey, liveElement: liveCap.element))
         }
 
         switch effect {
         case .sendConfirmReturn(let target):
             guard matchesFrontmostTarget(target) else { return false }
-            switch pressFocusedOrDefaultButtonIfApplicable(target: target) {
+            switch pressFocusedOrDefaultButtonIfApplicable(target: target, pinnedKey: pinnedKey) {
             case .pressed:
                 return true
             case .aborted:
                 return false
             case .notApplicable:
-                guard verifyLiveTargetBeforeKey(target) else { return false }
+                guard verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
                 return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
             }
 
         case .sendReturn(let target):
-            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target) else { return false }
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
             return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .sendEscape(let target):
-            guard matchesFrontmostTarget(target) else { return false }
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
             return postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .sendCtrlC(let target):
@@ -632,12 +649,12 @@ public final class TextInjector {
             return postKey(virtualKey: CGKeyCode(kVK_ANSI_C), flags: .maskControl, targetPID: target.pid, useHIDTap: true)
 
         case .arrowKey(let direction, let target):
-            guard matchesFrontmostTarget(target) else { return false }
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
             let code = CGKeyCode(direction == .up ? kVK_UpArrow : kVK_DownArrow)
             return postKey(virtualKey: code, flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .navKey(let key, let target):
-            guard matchesFrontmostTarget(target) else { return false }
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
             guard let code = virtualKey(for: key) else { return false }
             return postKey(virtualKey: code, flags: [], targetPID: target.pid, useHIDTap: true)
 
@@ -865,7 +882,7 @@ public final class TextInjector {
         return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
     }
 
-    private func pressFocusedOrDefaultButtonIfApplicable(target: TargetSnapshot) -> ButtonConfirmResult {
+    private func pressFocusedOrDefaultButtonIfApplicable(target: TargetSnapshot, pinnedKey: String? = nil) -> ButtonConfirmResult {
         let live = captureCurrentTargetWithElement()
         let frontApp = NSWorkspace.shared.frontmostApplication
         guard !isSecureInputActive(),
@@ -874,7 +891,8 @@ public final class TextInjector {
                 frontmostBundleID: frontApp?.bundleIdentifier,
                 frontmostPID: frontApp?.processIdentifier,
                 requireResolvedFocus: true
-              ) else {
+              ),
+              pinnedKeyMatches(pinnedKey, liveElement: live.element) else {
             return .aborted
         }
         if let elem = live.element {

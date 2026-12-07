@@ -898,7 +898,7 @@ _JXA_MAC_PREPARE_INPUT = (
     '} else if (fieldHint === "search") { '
     'sePrep.keystroke("f", {using: ["command down"]}); '
     '$.NSThread.sleepForTimeInterval(0.20); '
-    '} else if (payload.appName === "Notes") { '
+    '} else if (payload.isNotes === true) { '
     'const curNotes = inspectFocusedElement(proc0, false, false); '
     'let notesReady = !!(curNotes && curNotes.role === "AXTextArea"); '
     'if (!notesReady) { '
@@ -929,7 +929,7 @@ _JXA_MAC_PREPARE_INPUT = (
     'payload.requireEditableFocus = true; '
     'const info = checkTargetFocus(null); '
     'if (!info || info.bypass) return JSON.stringify({ok: false, reason: "no_editable_focus"}); '
-    'if (payload.appName === "Notes" && fieldHint !== "search" && info.role !== "AXTextArea") { '
+    'if (payload.isNotes === true && fieldHint !== "search" && info.role !== "AXTextArea") { '
     'return JSON.stringify({ok: false, reason: "notes_body_not_focused"}); '
     '} '
     'const metaText = (info.desc + " " + info.title + " " + info.id + " " + info.placeholder).toLowerCase(); '
@@ -940,7 +940,7 @@ _JXA_MAC_PREPARE_INPUT = (
     'let afterWinCount = -1; '
     'try { const w1 = proc0.windows ? proc0.windows() : null; if (w1 && typeof w1.length === "number") afterWinCount = w1.length; } catch (_aw) { afterWinCount = -1; } '
     'const winAdded = (beforeWinCount >= 0 && afterWinCount > beforeWinCount); '
-    'const ctxChanged = !!beforeNewFocus && (info.winTitle !== beforeNewFocus.winTitle || info.winId !== beforeNewFocus.winId || (info.id && info.id !== beforeNewFocus.id)); '
+    'const ctxChanged = !!beforeNewFocus && (info.winTitle !== beforeNewFocus.winTitle || info.winId !== beforeNewFocus.winId); '
     'const transitionedFromNonEmpty = !!(beforeNewFocus && beforeNewFocus.valReadable && beforeNewFocus.valLen > 0 && info.valReadable && info.valLen === 0); '
     'const newDocProved = winAdded || ctxChanged || transitionedFromNonEmpty; '
     'if (!newDocProved || !info.valReadable || info.valLen > 0) { '
@@ -2370,6 +2370,8 @@ class MacComputerBackend:
                 "isSubmit": bool(submit),
                 "expectedAppNames": expected_front,
                 "allowTerminalGroup": (target_app in MAC_PURE_TERMINAL_APPS),
+                # By canonical name or bundle id: the opened name can be the localized "备忘录".
+                "isNotes": target_app == "Notes" or (front_bundle_id or "").lower() == "com.apple.notes",
             }
             if front_pid is not None:
                 prep_req["expectedPid"] = front_pid

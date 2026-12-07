@@ -617,7 +617,9 @@ public final class VibeRemoteAppDelegate: NSObject,
             case .sendConfirmReturn(let target):
                 let pinKey = activeVoiceSessionIDForInsert ?? "direct-ok"
                 let pinOK = injector.verifyPinnedElement(forKey: pinKey, expectedTarget: target, consume: true)
-                let ok = pinOK && injector.execute(eff, catalog: policy.catalog)
+                // In option mode the confirmation must also land on the control the mode began on.
+                let optionKey = optionModePinned ? Self.optionPinKey : nil
+                let ok = pinOK && injector.execute(eff, catalog: policy.catalog, pinnedKey: optionKey)
                 logEvent("sendConfirmReturn target=\(target.bundleID) pid=\(target.pid) pinOK=\(pinOK) ok=\(ok)")
                 let name = policy.catalog[target.bundleID]?.displayName ?? (target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName)
                 latestToast = ok
@@ -636,7 +638,8 @@ public final class VibeRemoteAppDelegate: NSObject,
                 } else {
                     let pinOK = !optionModePinned
                         || injector.verifyPinnedElement(forKey: Self.optionPinKey, expectedTarget: target, consume: false)
-                    let ok = pinOK && injector.execute(eff, catalog: policy.catalog)
+                    let ok = pinOK && injector.execute(eff, catalog: policy.catalog,
+                                                       pinnedKey: optionModePinned ? Self.optionPinKey : nil)
                     logEvent("sendReturn target=\(target.bundleID) optionPinOK=\(pinOK) ok=\(ok)")
                     latestToast = ok
                         ? "⏎ 已确认 → \(name)"
@@ -668,7 +671,8 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                     continue
                 }
-                let sent = injector.execute(eff, catalog: policy.catalog)
+                let sent = injector.execute(eff, catalog: policy.catalog,
+                                            pinnedKey: optionModePinned ? Self.optionPinKey : nil)
                 if !sent {
                     // Report the real result: the toast that follows must not claim the key went out.
                     logEvent("option key not sent target=\(target.bundleID) pid=\(target.pid)")

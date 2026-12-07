@@ -2031,6 +2031,7 @@ class DeviceFleetTests(unittest.TestCase):
                     return _ok(json.dumps({"pasted": True}))
                 if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_PREPARE_INPUT]:
                     payload = json.loads((kwargs.get("input_data") or b"{}").decode("utf-8"))
+                    prepare_payloads.append(payload)
                     is_term = (payload.get("appName") == "Orca") or bool(payload.get("allowTerminalGroup"))
                     return _ok(json.dumps({
                         "ok": True,
