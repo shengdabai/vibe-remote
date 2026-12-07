@@ -65,7 +65,7 @@ public final class TextInjector {
               snap.bundleID == expectedTarget.bundleID,
               snap.pid == expectedTarget.pid,
               snap.windowID == expectedTarget.windowID,
-              snap.matchesInputElement(expectedTarget) else {
+              snap.matchesSameBoundControl(expectedTarget) else {
             return
         }
         pinLock.lock()
@@ -74,6 +74,34 @@ public final class TextInjector {
         }
         pinnedElements[key] = (elem, snap.windowID, snap.bundleID, snap.pid)
         pinLock.unlock()
+    }
+
+    public func verifyPinnedElement(forKey key: String, expectedTarget: TargetSnapshot, consume: Bool = false) -> Bool {
+        pinLock.lock()
+        let pinned = consume ? pinnedElements.removeValue(forKey: key) : pinnedElements[key]
+        pinLock.unlock()
+        guard let pinned,
+              !isSecureInputActive(),
+              hasAccessibilityPermission(prompt: false),
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.bundleIdentifier == expectedTarget.bundleID,
+              frontApp.processIdentifier == expectedTarget.pid else {
+            return false
+        }
+        let liveCapture = captureCurrentTargetWithElement()
+        guard let live = liveCapture.snapshot,
+              let liveElem = liveCapture.element,
+              live.focusResolved,
+              !live.isSecureField,
+              !isElementSecure(liveElem),
+              live.matchesSameBoundControl(expectedTarget),
+              pinned.bundleID == live.bundleID,
+              pinned.pid == live.pid,
+              pinned.windowID == live.windowID,
+              CFEqual(pinned.element, liveElem) else {
+            return false
+        }
+        return true
     }
 
     public func unpinElement(forKey key: String) {

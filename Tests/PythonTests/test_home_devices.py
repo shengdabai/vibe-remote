@@ -541,10 +541,26 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 "去 Safari 搜索 Claude Code 可以不可以",
                 "去 Safari 搜索 Claude Code 好不好",
                 "去 Safari 搜索 Claude Code 行不行",
+                "去 Safari 搜索 Claude Code，行不行？",
+                "去 Safari 搜索 Claude Code，可以吗？",
                 "打开电视可以不可以",
+                "打开电视，可以吗？",
             ):
                 self.assertEqual(ctrl.parse_voice_commands(q), [], q)
                 self.assertEqual(ctrl.handle_voice(q), {"matched": False}, q)
+
+            # Round-5 regressions: "再去" preserves "去" for compound cross-app dictation & phone literal prefix wins before app-tail split
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开 Safari，再去备忘录输入：买牛奶，关空调"),
+                [
+                    ("local_mac", "open_app", {"app": "Safari"}),
+                    ("local_mac", "app_input_text", {"app": "Notes", "text": "买牛奶，关空调"}),
+                ],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("在主力手机输入：待办，然后去备忘录输入：内容"),
+                [("android_primary", "input_text", {"text": "待办，然后去备忘录输入：内容"})],
+            )
 
 
 if __name__ == "__main__":

@@ -736,6 +736,10 @@ public final class ActionPolicyEngine {
         return lastCommittedDraftToken
     }
 
+    public var hasActiveDirectConfirmHold: Bool {
+        boundDirectConfirmDown != nil
+    }
+
     public var isApprovalHoldReady: Bool {
         (boundApprovalDown?.elevatedThresholdMet == true) || (boundDirectConfirmDown?.thresholdMet == true)
     }
@@ -1527,7 +1531,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: req.requestID, decision: .allow),
-                .showToast(message: "✓ 语音已批准（\(req.toolName)）"),
                 .updateHUD
             ])
         case .deny:
@@ -1538,10 +1541,9 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: req.requestID, decision: .deny),
-                .showToast(message: "✕ 语音已拒绝（\(req.toolName)）"),
                 .updateHUD
             ])
-        case .selectOption(let n):
+        case .selectOption:
             guard perm.allowed, !perm.requiresHold else {
                 let denyReason = perm.rejectToast.isEmpty ? "受安全限制不可遥控交还终端，请回键盘或按要求确认" : "受安全限制不可交还终端：\(perm.rejectToast)"
                 return PolicyResult(effects: [.showToast(message: denyReason), .updateHUD])
@@ -1554,7 +1556,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .passthroughApproval(requestID: req.requestID),
-                .showToast(message: "已交还终端；请确认焦点在原会话后手动选择第 \(n) 项"),
                 .updateHUD
             ])
         case .switchToOptions:
@@ -1570,7 +1571,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .passthroughApproval(requestID: req.requestID),
-                .showToast(message: "已交还终端；请确认焦点在原会话后按 ←/→ 或手动选择"),
                 .updateHUD
             ])
         case .customDecision(let message):
@@ -2113,7 +2113,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: req.requestID, decision: .allow),
-                .showToast(message: "✓ 已批准请求（\(req.toolName)）"),
                 .updateHUD
             ])
         }
@@ -2211,7 +2210,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: request.requestID, decision: .deny),
-                .showToast(message: "✕ 已拒绝请求（\(request.toolName)）"),
                 .updateHUD
             ])
         case .ok:
@@ -2241,7 +2239,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: request.requestID, decision: .allow),
-                .showToast(message: "✓ 已批准请求（\(request.toolName)）"),
                 .updateHUD
             ])
         case .up, .down, .left, .right:
@@ -2258,7 +2255,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .passthroughApproval(requestID: request.requestID),
-                .showToast(message: "已交还终端；请确认焦点在原会话后按 ←/→ 或手动选择"),
                 .updateHUD
             ])
         default:

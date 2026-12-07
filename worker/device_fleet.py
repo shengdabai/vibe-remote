@@ -648,6 +648,20 @@ _JXA_FOCUS_CHECK_FN = (
     '} '
     '} catch (_rv) { valReadable = false; valStr = ""; } '
     'const valLen = valStr.trim().length; '
+    'let selText = ""; '
+    'try { const st = _attrStr(elem, "AXSelectedText", null); if (st) selText = st; } catch (_st) {} '
+    'let selLoc = -1; let selLen = -1; '
+    'try { '
+    'const srAttr = elem.attributes.byName("AXSelectedTextRange"); '
+    'if (srAttr) { '
+    'const sr = srAttr.value(); '
+    'if (sr !== undefined && sr !== null && (!sr.isNil || !sr.isNil())) { '
+    'const u = (typeof ObjC !== "undefined" && ObjC.unwrap) ? ObjC.unwrap(sr) : sr; '
+    'if (u && typeof u.location === "number" && typeof u.length === "number") { selLoc = u.location; selLen = u.length; } '
+    'else { const rp = _parsePair(String(u)); if (rp && rp.length >= 2) { selLoc = rp[0]; selLen = rp[1]; } } '
+    '} '
+    '} '
+    '} catch (_sr) { selLoc = -1; selLen = -1; } '
     'const descLow = desc.toLowerCase(); const titleLow = title.toLowerCase(); '
     'const hasTermLabel = descLow.includes("terminal input") || titleLow.includes("terminal input"); '
     'const termRoles = ["AXTextField", "AXTextArea", "AXSearchField", "AXGroup", "AXScrollArea"]; '
@@ -701,9 +715,9 @@ _JXA_FOCUS_CHECK_FN = (
     'const parentPos = paneParent ? _attrStr(paneParent, "AXPosition", el => el.position()) : ""; '
     'const parentSize = paneParent ? _attrStr(paneParent, "AXSize", el => el.size()) : ""; '
     'const paneIdentifiable = !!(hasParent && parentId && parentRole !== "AXSplitGroup" && paneChildCount >= 0 && paneChildCount <= 1); '
-    'return {role, subrole, id, desc, title, placeholder, pos, size, valReadable, valStr, valLen, isTerminal, isSmallCaret, inWebArea, inToolbar, paneIdentifiable, hasWin, winTitle, winSubrole, winId, winPos, winSize, hasParent, parentRole, parentId, parentPos, parentSize}; '
+    'return {role, subrole, id, desc, title, placeholder, pos, size, valReadable, valStr, valLen, selText, selLoc, selLen, isTerminal, isSmallCaret, inWebArea, inToolbar, paneIdentifiable, hasWin, winTitle, winSubrole, winId, winPos, winSize, hasParent, parentRole, parentId, parentPos, parentSize}; '
     '}; '
-    'const verifyPasteApplied = (beforeF, afterF, expectedTxt) => { '
+    'const verifyPasteApplied = (beforeF, afterF, expectedTxt, isFullReplace) => { '
     'const exp = String(expectedTxt || ""); '
     'const expTrim = exp.trim(); '
     'if (!expTrim || !beforeF || !afterF) return false; '
@@ -711,7 +725,17 @@ _JXA_FOCUS_CHECK_FN = (
     'const bStr = String(beforeF.valStr || ""); '
     'const aStr = String(afterF.valStr || ""); '
     'if (aStr === bStr) return false; '
-    'return aStr.includes(exp) || aStr.includes(expTrim); '
+    'if (isFullReplace === true) { '
+    'return aStr.trim() === expTrim; '
+    '} '
+    'if (beforeF.selLoc >= 0 && beforeF.selLen >= 0 && beforeF.selLoc + beforeF.selLen <= bStr.length) { '
+    'const expectedFull = bStr.slice(0, beforeF.selLoc) + exp + bStr.slice(beforeF.selLoc + beforeF.selLen); '
+    'return aStr === expectedFull || aStr.trim() === expectedFull.trim(); '
+    '} '
+    'if (beforeF.selText && bStr.includes(beforeF.selText) && bStr.indexOf(beforeF.selText) === bStr.lastIndexOf(beforeF.selText)) { '
+    'return aStr === bStr.replace(beforeF.selText, exp); '
+    '} '
+    'return aStr === exp || aStr === (bStr + exp) || aStr === (exp + bStr) || (bStr === "" && aStr.trim() === expTrim); '
     '}; '
     'const focusMatches = (cur, exp, postPaste) => { '
     'if (!cur || !exp) return false; '
@@ -828,7 +852,7 @@ _JXA_MAC_OWNED_PASTE = (
     'const afterFocus = checkTargetFocus(beforeFocus); '
     'if (!afterFocus) { '
     'JSON.stringify({pasted: true, submitted: false, reason: "focus_changed"}); '
-    '} else if (!verifyPasteApplied(beforeFocus, afterFocus, payload.expectedText)) { '
+    '} else if (!verifyPasteApplied(beforeFocus, afterFocus, payload.expectedText, payload.isFullReplace === true)) { '
     'JSON.stringify({pasted: true, submitted: false, reason: "paste_unverified"}); '
     '} else { '
     'seKey.keyCode(36); '
@@ -912,16 +936,16 @@ _JXA_MAC_PREPARE_INPUT = (
     'try { const w1 = proc0.windows ? proc0.windows() : null; if (w1 && typeof w1.length === "number") afterWinCount = w1.length; } catch (_aw) { afterWinCount = -1; } '
     'const winAdded = (beforeWinCount >= 0 && afterWinCount > beforeWinCount); '
     'const ctxChanged = !beforeNewFocus || (info.winTitle !== beforeNewFocus.winTitle || info.winId !== beforeNewFocus.winId || info.id !== beforeNewFocus.id || info.pos !== beforeNewFocus.pos); '
-    'if (info.valReadable) { '
-    'if (info.valLen > 0) { return JSON.stringify({ok: false, reason: "new_document_not_created"}); } '
-    '} else if (!winAdded && !ctxChanged) { '
+    'const transitionedFromNonEmpty = !!(beforeNewFocus && beforeNewFocus.valReadable && beforeNewFocus.valLen > 0 && info.valReadable && info.valLen === 0); '
+    'const newDocProved = winAdded || ctxChanged || transitionedFromNonEmpty; '
+    'if (!newDocProved || (info.valReadable && info.valLen > 0)) { '
     'return JSON.stringify({ok: false, reason: "new_document_not_created"}); '
     '} '
     '} else if (payload.isBrowser !== true && fieldHint === "search") { '
     'if (info.role !== "AXSearchField" && info.subrole !== "AXSearchField") { '
-    'const hasSearchCue = /(search|find|filter|query|lookup|搜索|查找|检索|筛选)/.test(metaText); '
-    'const hasBodyCue = /(body|content|note|editor|document|memo|正文|内容|笔记|备忘录|文档)/.test(metaText); '
-    'if (!hasSearchCue || (info.role === "AXTextArea" && hasBodyCue)) { '
+    'const hasSearchCue = /(?:^|[^a-z])(search|find|filter|query)(?:[^a-z]|$)|(?:搜索|查找|检索|筛选)/.test(metaText); '
+    'const hasNonSearchCue = /(?:title|subject|body|content|note|editor|document|memo|comment|bio|profile|rename|标题|主题|正文|内容|笔记|备忘录|文档|评论|简介|重命名)/.test(metaText); '
+    'if (info.role !== "AXTextField" || !hasSearchCue || hasNonSearchCue) { '
     'return JSON.stringify({ok: false, reason: "search_field_not_focused"}); '
     '} '
     '} '
@@ -1045,7 +1069,7 @@ _JXA_MAC_REMOTE_PASTE = (
     '$.NSThread.sleepForTimeInterval(0.05); '
     'const afterFocus = checkTargetFocus(beforeFocus); '
     'if (!afterFocus) { pasteReason = "focus_changed"; } '
-    'else if (!verifyPasteApplied(beforeFocus, afterFocus, expectedText)) { pasteReason = "paste_unverified"; } '
+    'else if (!verifyPasteApplied(beforeFocus, afterFocus, expectedText, payload.isFullReplace === true)) { pasteReason = "paste_unverified"; } '
     'else { seKey.keyCode(36); submitted = true; } '
     '} '
     '} catch (pasteErr) { pasteReason = String(pasteErr && pasteErr.message ? pasteErr.message : pasteErr) || "paste_failed"; } '
@@ -2171,6 +2195,8 @@ class MacComputerBackend:
                         r_payload["requireSpotlightFocus"] = True
                     if submit_return:
                         r_payload["submitReturn"] = True
+                    if is_browser or target_app == "Spotlight":
+                        r_payload["isFullReplace"] = True
                     c_p, out_p = self._exec_target(
                         cfg,
                         [OSASCRIPT_BIN, "-l", "JavaScript", "-e", _JXA_MAC_REMOTE_PASTE],
@@ -2226,6 +2252,8 @@ class MacComputerBackend:
                         paste_req["requireSpotlightFocus"] = True
                     if submit_return:
                         paste_req["submitReturn"] = True
+                    if is_browser or target_app == "Spotlight":
+                        paste_req["isFullReplace"] = True
                     c_p, out_p = self._exec_target(
                         cfg,
                         [OSASCRIPT_BIN, "-l", "JavaScript", "-e", _JXA_MAC_OWNED_PASTE],

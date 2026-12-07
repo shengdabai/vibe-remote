@@ -1948,9 +1948,9 @@ class HomeDevicesController:
         return (True, (local_id, "app_input_text", kwargs))
 
     _CLAUSE_BOUNDARY_RE = re.compile(
-        r"(?:(?<=[！？!?])[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将)?|"
-        r"[，,;；。\n]+(?:[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将))?|"
-        r"[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将)|"
+        r"(?:(?<=[！？!?])[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再(?=去)|再来|再将)?|"
+        r"[，,;；。\n]+(?:[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再(?=去)|再来|再将))?|"
+        r"[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再(?=去)|再来|再将)|"
         r"(?<![不别没])再(?=[ \t]*(?:把|去|来|将)?[ \t]*(?:开|关|打|调|升|降|退|切|投|设|输)))"
     )
 
@@ -2304,12 +2304,16 @@ class HomeDevicesController:
             return []
         stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
 
-        if self._is_empty_local_app_input(stripped_prefix):
+        if self._is_empty_local_app_input(stripped_prefix) or self._is_empty_literal_input(stripped_prefix):
             return []
 
         is_app_in, app_in_cmd = self._parse_local_app_input_clause(stripped_prefix, active_target)
         if is_app_in and app_in_cmd is not None:
             return [app_in_cmd]
+
+        is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
+        if is_lit:
+            return [lit_cmd] if lit_cmd is not None else []
 
         app_tail = self._split_app_input_tail(stripped_prefix)
         if app_tail is not None:
@@ -2326,10 +2330,6 @@ class HomeDevicesController:
             if not app_ok or tail_cmd is None:
                 return []
             return list(head_cmds) + [tail_cmd]
-
-        is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
-        if is_lit:
-            return [lit_cmd] if lit_cmd is not None else []
 
         def _prep(s: str) -> str:
             c = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", s)
@@ -2369,11 +2369,26 @@ class HomeDevicesController:
         if not whole_lower:
             return []
 
-        raw_clauses = [
+        if re.search(
+            r"[，,、 \t]+(?:请问|那|这|你觉得|你看|觉得)?(?:可以吗|好吗|行吗|对吗|是吗|行不行|好不好|要不要|可以不可以|可不可以|能不能|是不是|对不对|准不准)[ \t?？。!！~～]*$",
+            stripped_prefix,
+        ):
+            return []
+
+        _raw_parts = [
             p.strip()
-            for p in re.split(r"(?<=[！？!?])\s*|[，,;；。\n]+|(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|(?<=.)(?:再把|再将|再(?=开|关|打|调|升|降|退|切|投|设|输)))", stripped_prefix)
+            for p in re.split(r"(?<=[！？!?])\s*|[，,;；。\n]+|(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|(?<=.)(?:再把|再将|再(?=去)|再(?=开|关|打|调|升|降|退|切|投|设|输)))", stripped_prefix)
             if p.strip()
         ]
+        _tag_q_re = re.compile(
+            r"^(?:请问|那|这|你觉得|你看|觉得)?(?:可以吗|好吗|行吗|对吗|是吗|吗|么|呢|行不行|好不好|要不要|可以不可以|可不可以|能不能|是不是|对不对|准不准)[ \t?？。!！~～]*$"
+        )
+        raw_clauses: list[str] = []
+        for rc in _raw_parts:
+            if _tag_q_re.match(rc) and raw_clauses:
+                raw_clauses[-1] = f"{raw_clauses[-1]}，{rc}"
+            else:
+                raw_clauses.append(rc)
         if len(raw_clauses) > 1:
             clause_lowers = [_prep(c) for c in raw_clauses]
             shared_disp_op: str | None = None

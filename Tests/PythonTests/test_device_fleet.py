@@ -2261,6 +2261,8 @@ class DeviceFleetTests(unittest.TestCase):
           const webAreaBox = makeBox({{role: "AXWebArea", pos: [0, 80], size: [1200, 720]}}, null, 0);
           const fieldA = makeElem({{role: "AXTextField", id: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", pos: [10, 20], size: [300, 28], editable: true, val: "", valSettable: true, selSettable: true}}, winA, browserToolbar);
           const fieldAApplied = makeElem({{role: "AXTextField", id: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", pos: [10, 20], size: [300, 28], editable: true, val: "hello", valSettable: true, selSettable: true}}, winA, browserToolbar);
+          const fieldAManualOld = makeElem({{role: "AXTextField", id: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", pos: [10, 20], size: [300, 28], editable: true, val: "old hello", valSettable: true, selSettable: true}}, winA, browserToolbar);
+          const fieldASubstringDrift = makeElem({{role: "AXTextField", id: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", pos: [10, 20], size: [300, 28], editable: true, val: "old hello updated", valSettable: true, selSettable: true}}, winA, browserToolbar);
           const fieldB = makeElem({{role: "AXTextField", id: "search", pos: [500, 20], size: [220, 28], editable: true, valSettable: true, selSettable: true}}, winA);
           const readonlyField = makeElem({{role: "AXTextField", id: "ro", pos: [10, 90], size: [200, 24], editable: false, valSettable: false, selSettable: false}}, winA);
           const commentArea = makeElem({{role: "AXTextArea", id: "comment-input", desc: "Comment", pos: [100, 350], size: [500, 120], editable: true, valSettable: true, selSettable: true}}, winA, webAreaBox);
@@ -2313,6 +2315,9 @@ class DeviceFleetTests(unittest.TestCase):
           const vsTermGroup = makeElem({{role: "AXGroup", id: "xterm-term-1", desc: "Terminal input", title: "Terminal input", pos: [20, 400], size: [900, 260], editable: false}}, winA);
           const notesExistingNonEmpty = makeElem({{role: "AXTextArea", id: "note-body", desc: "备忘录正文", pos: [200, 200], size: [400, 300], editable: true, val: "existing old note", valSettable: true, selSettable: true}}, winA);
           const notesFreshEmpty = makeElem({{role: "AXTextArea", id: "note-body", desc: "备忘录正文", pos: [200, 200], size: [400, 300], editable: true, val: "", valSettable: true, selSettable: true}}, winA);
+          const winNewNote = makeWin({{title: "New Note", pos: [20, 20], size: [1200, 800]}});
+          const notesFreshEmptyNewWin = makeElem({{role: "AXTextArea", id: "note-body-2", desc: "备忘录正文", pos: [200, 200], size: [400, 300], editable: true, val: "", valSettable: true, selSettable: true}}, winNewNote);
+          const researchTitleField = makeElem({{role: "AXTextField", id: "research-title", desc: "Research Title", pos: [200, 90], size: [300, 28], editable: true, valSettable: true, selSettable: true}}, winA);
           const plainGroup = makeElem({{role: "AXGroup", desc: "Sidebar", pos: [0, 40], size: [200, 700], editable: false}}, winA);
           const spotlightField = makeElem({{role: "AXTextField", id: "SPOTLIGHT_TEXT_FIELD", pos: [300, 120], size: [400, 32], editable: true, valSettable: true, selSettable: true}}, winA);
 
@@ -2322,9 +2327,11 @@ class DeviceFleetTests(unittest.TestCase):
             unixId: 2002,
             elem: fieldA,
             win: winA,
+            wins: [winA],
           }};
           let events = [];
           let onNextPaste = null;
+          let onNextKeystrokeN = null;
 
           const spotlightProc = {{
             name: () => "Spotlight",
@@ -2346,7 +2353,7 @@ class DeviceFleetTests(unittest.TestCase):
               name: () => activeProc.name,
               bundleIdentifier: () => activeProc.bundleIdentifier,
               unixId: () => activeProc.unixId,
-              windows: () => [activeProc.win],
+              windows: () => activeProc.wins || [activeProc.win],
               attributes: {{
                 byName: (n) => {{
                   if (n === "AXFocusedUIElement") return makeAttr(activeProc.elem, false);
@@ -2363,6 +2370,9 @@ class DeviceFleetTests(unittest.TestCase):
                 events.push("ks:" + ch);
                 if (onNextPaste && ch === "v") {{
                   const cb = onNextPaste; onNextPaste = null; cb();
+                }}
+                if (onNextKeystrokeN && ch === "n") {{
+                  const cbN = onNextKeystrokeN; onNextKeystrokeN = null; cbN();
                 }}
               }},
               keyCode: (code) => {{ events.push("kc:" + code); }},
@@ -2412,30 +2422,50 @@ class DeviceFleetTests(unittest.TestCase):
           activeProc.elem = plainGroup;
           const prepPlainGroup = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Visual Studio Code", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Code"], expectedPid: 5005, expectedBundleID: "com.microsoft.VSCode", allowTerminalGroup: false}}));
 
-          // 4b. field="new" rejects existing non-empty doc if Cmd+N failed, accepts empty new doc; non-browser search rejects body & accepts AXSearchField; non-browser address rejected
-          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: notesExistingNonEmpty, win: winA}};
+          // 4b. field="new" rejects existing non-empty doc OR unchanged already-empty doc if Cmd+N fails, accepts real newly created doc; non-browser search rejects "research-title" & accepts AXSearchField
+          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: notesExistingNonEmpty, win: winA, wins: [winA]}};
           const prepNewNotCreated = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "new", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: notesFreshEmpty, win: winA, wins: [winA]}};
+          const prepNewEmptyUnchanged = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "new", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
           const prepNonBrowserSearchFail = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "search", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+          activeProc.elem = researchTitleField;
+          const prepNonBrowserTitleSubstring = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "search", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
           const prepNonBrowserAddressFail = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "address", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
-          activeProc.elem = notesFreshEmpty;
+          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: notesFreshEmpty, win: winA, wins: [winA]}};
+          onNextKeystrokeN = () => {{ activeProc.elem = notesFreshEmptyNewWin; activeProc.win = winNewNote; activeProc.wins = [winA, winNewNote]; }};
           const prepNewOk = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "new", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
-          activeProc.elem = searchField;
+          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: searchField, win: winA, wins: [winA]}};
           const prepNonBrowserSearchOk = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "search", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
 
-          // 4c. Local & remote paste with submitReturn=true abort Return (paste_unverified) if AXValue did not change, and send Return only after AXValue reflects pasted text
-          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: fieldA, win: winA}};
+          // 4c. Local & remote paste with submitReturn=true abort Return if AXValue is unchanged OR substring-drifted ("old hello" -> "old hello updated"), and send Return on exact match
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: fieldA, win: winA, wins: [winA]}};
           const cc4c = seedClipboard("tok-unv-local");
           events = [];
-          const localPasteUnchanged = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4c, expectedText: "hello", markerToken: "tok-unv-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const localPasteUnchanged = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4c, expectedText: "hello", markerToken: "tok-unv-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true, isFullReplace: true}}));
           const localPasteUnchangedEvents = events.slice();
           events = [];
-          const remotePasteUnchanged = JSON.parse(runProd(SCRIPTS.remote, {{textB64: "aGVsbG8=", markerToken: "tok-unv-ssh", delayMs: 10, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const remotePasteUnchanged = JSON.parse(runProd(SCRIPTS.remote, {{textB64: "aGVsbG8=", markerToken: "tok-unv-ssh", delayMs: 10, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true, isFullReplace: true}}));
           const remotePasteUnchangedEvents = events.slice();
+
+          const prepOldHello = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Safari", fieldHint: "address", isBrowser: true, isSubmit: true, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", allowTerminalGroup: false}}));
+          activeProc.elem = fieldAManualOld;
+          const prepOldFocus = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Safari", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", allowTerminalGroup: false}}));
+          const cc4Sub = seedClipboard("tok-sub-local");
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = fieldASubstringDrift; }};
+          const localPasteSubstringReject = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4Sub, expectedText: "hello", markerToken: "tok-sub-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepOldFocus.focus, requireEditableFocus: true, submitReturn: true}}));
+          const localPasteSubstringEvents = events.slice();
+          activeProc.elem = fieldAManualOld;
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = fieldASubstringDrift; }};
+          const remotePasteSubstringReject = JSON.parse(runProd(SCRIPTS.remote, {{textB64: "aGVsbG8=", markerToken: "tok-sub-ssh", delayMs: 10, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepOldFocus.focus, requireEditableFocus: true, submitReturn: true}}));
+          const remotePasteSubstringEvents = events.slice();
+
           activeProc.elem = fieldA;
           const cc4d = seedClipboard("tok-ok-local");
           events = [];
           onNextPaste = () => {{ activeProc.elem = fieldAApplied; }};
-          const localPasteApplied = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4d, expectedText: "hello", markerToken: "tok-ok-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const localPasteApplied = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4d, expectedText: "hello", markerToken: "tok-ok-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true, isFullReplace: true}}));
           const localPasteAppliedEvents = events.slice();
 
           // 5. Clipboard replaced DURING checkTargetFocus() -> ownership_changed BEFORE Cmd+V in both local AND remote paste!
@@ -2549,7 +2579,9 @@ class DeviceFleetTests(unittest.TestCase):
             pasteVsTermEvents,
             prepPlainGroup,
             prepNewNotCreated,
+            prepNewEmptyUnchanged,
             prepNonBrowserSearchFail,
+            prepNonBrowserTitleSubstring,
             prepNonBrowserAddressFail,
             prepNewOk: prepNewOk.ok,
             prepNonBrowserSearchOk: prepNonBrowserSearchOk.ok,
@@ -2557,6 +2589,10 @@ class DeviceFleetTests(unittest.TestCase):
             localPasteUnchangedEvents,
             remotePasteUnchanged,
             remotePasteUnchangedEvents,
+            localPasteSubstringReject,
+            localPasteSubstringEvents,
+            remotePasteSubstringReject,
+            remotePasteSubstringEvents,
             localPasteApplied,
             localPasteAppliedEvents,
             localFocusRace,
@@ -2610,7 +2646,9 @@ class DeviceFleetTests(unittest.TestCase):
         self.assertEqual(res["pasteVsTermEvents"], ["ks:v"])
         self.assertFalse(res["prepPlainGroup"]["ok"])
         self.assertEqual(res["prepNewNotCreated"], {"ok": False, "reason": "new_document_not_created"})
+        self.assertEqual(res["prepNewEmptyUnchanged"], {"ok": False, "reason": "new_document_not_created"})
         self.assertEqual(res["prepNonBrowserSearchFail"], {"ok": False, "reason": "search_field_not_focused"})
+        self.assertEqual(res["prepNonBrowserTitleSubstring"], {"ok": False, "reason": "search_field_not_focused"})
         self.assertEqual(res["prepNonBrowserAddressFail"], {"ok": False, "reason": "unsupported_field"})
         self.assertTrue(res["prepNewOk"])
         self.assertTrue(res["prepNonBrowserSearchOk"])
@@ -2619,6 +2657,11 @@ class DeviceFleetTests(unittest.TestCase):
         self.assertFalse(res["remotePasteUnchanged"]["submitted"])
         self.assertEqual(res["remotePasteUnchanged"]["reason"], "paste_unverified")
         self.assertEqual(res["remotePasteUnchangedEvents"], ["ks:v"])
+        self.assertEqual(res["localPasteSubstringReject"], {"pasted": True, "submitted": False, "reason": "paste_unverified"})
+        self.assertEqual(res["localPasteSubstringEvents"], ["ks:v"])
+        self.assertFalse(res["remotePasteSubstringReject"]["submitted"])
+        self.assertEqual(res["remotePasteSubstringReject"]["reason"], "paste_unverified")
+        self.assertEqual(res["remotePasteSubstringEvents"], ["ks:v"])
         self.assertEqual(res["localPasteApplied"], {"pasted": True, "submitted": True})
         self.assertEqual(res["localPasteAppliedEvents"], ["ks:v", "kc:36"])
         self.assertEqual(res["localFocusRace"], {"pasted": False, "reason": "ownership_changed"})

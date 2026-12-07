@@ -469,6 +469,9 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
         let (target, running) = injector.captureCurrentTarget()
         let res = policy.updateTarget(target, runningBundleIDs: running)
+        if !policy.hasActiveDirectConfirmHold {
+            injector.unpinElement(forKey: "direct-ok")
+        }
         if !res.effects.isEmpty {
             applyEffects(res.effects)
         }
@@ -504,6 +507,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         var latestToast: String?
         var shouldUpdateHUD = false
         var suppressedOptimisticToastPrefix: String?
+        var suppressVoiceOptionToast = false
         for eff in effects {
             switch eff {
             case .invalidateActiveGestures:
@@ -516,6 +520,9 @@ public final class VibeRemoteAppDelegate: NSObject,
                 if let prefix = suppressedOptimisticToastPrefix, msg.hasPrefix(prefix) {
                     continue
                 }
+                if suppressVoiceOptionToast && (msg.hasPrefix("🎯") || msg.hasPrefix("Esc 语音取消")) {
+                    continue
+                }
                 latestToast = msg
                 shouldUpdateHUD = true
             case .updateHUD:
@@ -523,10 +530,32 @@ public final class VibeRemoteAppDelegate: NSObject,
             case .resolveApproval(let requestID, let decision):
                 let hookMode = approvalHookModes.removeValue(forKey: requestID)
                 logEvent("resolveApproval requestID=\(requestID) decision=\(decision.rawValue) hookMode=\(hookMode ?? "unknown")")
-                if decision == .allow && hookMode == "pre_tool_use" && !policy.preToolUseApprovalEnabled {
-                    ipcServer.resolveRaw(requestID: requestID, decision: "passthrough")
+                let downgraded = (decision == .allow && hookMode == "pre_tool_use" && !policy.preToolUseApprovalEnabled)
+                let ipcCompletion: (Bool) -> Void = { [weak self] ok in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.logEvent("resolveApprovalResult requestID=\(requestID) decision=\(downgraded ? "passthrough" : decision.rawValue) ok=\(ok)")
+                        guard self.policy.armed && !self.policy.secureInputActive && self.policy.currentTarget?.isSecureField != true else {
+                            return
+                        }
+                        let toast: String
+                        if !ok {
+                            toast = "⚠️ 审批连接已断开或发送失败，请回原客户端确认"
+                        } else if downgraded {
+                            toast = "已交还终端；请确认焦点在原会话后手动选择"
+                        } else if decision == .allow {
+                            toast = "✓ 已批准请求"
+                        } else {
+                            toast = "✕ 已拒绝请求"
+                        }
+                        self.hud.refresh(policy: self.policy, toast: toast)
+                        self.rebuildMenu()
+                    }
+                }
+                if downgraded {
+                    ipcServer.resolveRaw(requestID: requestID, decision: "passthrough", completion: ipcCompletion)
                 } else {
-                    ipcServer.resolve(requestID: requestID, decision: decision)
+                    ipcServer.resolve(requestID: requestID, decision: decision, completion: ipcCompletion)
                 }
             case .resolveApprovalWithMessage(let requestID, let decision, let message):
                 let hookMode = approvalHookModes.removeValue(forKey: requestID)
@@ -535,6 +564,9 @@ public final class VibeRemoteAppDelegate: NSObject,
                     DispatchQueue.main.async {
                         guard let self else { return }
                         self.logEvent("resolveApprovalWithMessageResult requestID=\(requestID) ok=\(ok)")
+                        guard self.policy.armed && !self.policy.secureInputActive && self.policy.currentTarget?.isSecureField != true else {
+                            return
+                        }
                         let toast = ok
                             ? "🗣️ 已发送语音决策：\(String(message.prefix(40)))"
                             : "⚠️ 审批连接已断开或发送失败，请回原客户端确认"
@@ -545,7 +577,20 @@ public final class VibeRemoteAppDelegate: NSObject,
             case .passthroughApproval(let requestID):
                 approvalHookModes.removeValue(forKey: requestID)
                 logEvent("passthroughApproval requestID=\(requestID)")
-                ipcServer.resolveRaw(requestID: requestID, decision: "passthrough")
+                ipcServer.resolveRaw(requestID: requestID, decision: "passthrough") { [weak self] ok in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.logEvent("passthroughApprovalResult requestID=\(requestID) ok=\(ok)")
+                        guard self.policy.armed && !self.policy.secureInputActive && self.policy.currentTarget?.isSecureField != true else {
+                            return
+                        }
+                        let toast = ok
+                            ? "已交还终端；请确认焦点在原会话后按 ←/→ 或手动选择"
+                            : "⚠️ 审批连接已断开或发送失败，请回原客户端确认"
+                        self.hud.refresh(policy: self.policy, toast: toast)
+                        self.rebuildMenu()
+                    }
+                }
             case .insertDraft(let token, let text, let target):
                 let profile = policy.catalog[target.bundleID]
                 guard target.isEditableTextFocus || target.isTerminalInput else {
@@ -567,12 +612,14 @@ public final class VibeRemoteAppDelegate: NSObject,
                 )
                 applyEffects(confirm.effects)
             case .sendConfirmReturn(let target):
-                let ok = injector.execute(eff, catalog: policy.catalog)
-                logEvent("sendConfirmReturn target=\(target.bundleID) pid=\(target.pid) ok=\(ok)")
+                let pinKey = activeVoiceSessionIDForInsert ?? "direct-ok"
+                let pinOK = injector.verifyPinnedElement(forKey: pinKey, expectedTarget: target, consume: true)
+                let ok = pinOK && injector.execute(eff, catalog: policy.catalog)
+                logEvent("sendConfirmReturn target=\(target.bundleID) pid=\(target.pid) pinOK=\(pinOK) ok=\(ok)")
                 let name = policy.catalog[target.bundleID]?.displayName ?? (target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName)
                 latestToast = ok
                     ? "⏎ 已批准确认 → \(name)"
-                    : "⚠️ 目标窗口或焦点不可核验，已取消批准确认"
+                    : "⚠️ 目标控件已变化或无法绑定，已取消批准确认"
                 shouldUpdateHUD = true
             case .sendReturn(let target):
                 let name = policy.catalog[target.bundleID]?.displayName ?? (target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName)
@@ -599,7 +646,17 @@ public final class VibeRemoteAppDelegate: NSObject,
                     latestToast = "⚠️ 目标焦点不可核验，已取消发送 Ctrl+C"
                     shouldUpdateHUD = true
                 }
-            case .sendEscape, .scroll, .arrowKey, .navKey, .switchApp:
+            case .sendEscape(let target), .arrowKey(_, let target), .navKey(_, let target):
+                if let voiceSID = activeVoiceSessionIDForInsert,
+                   !injector.verifyPinnedElement(forKey: voiceSID, expectedTarget: target, consume: false) {
+                    logEvent("voice option skipped due to pinned AX element mismatch target=\(target.bundleID)")
+                    suppressVoiceOptionToast = true
+                    latestToast = "⚠️ 目标控件已变化或无法绑定，已取消语音选项操作"
+                    shouldUpdateHUD = true
+                    continue
+                }
+                _ = injector.execute(eff, catalog: policy.catalog)
+            case .scroll, .switchApp:
                 _ = injector.execute(eff, catalog: policy.catalog)
             case .cancelPendingHomeVoice:
                 homeVoice.cancelPendingAsks()
@@ -890,6 +947,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         case .approvalDecision:
             startToast = "🔴 请说审批决策（批准 / 拒绝 / 交回终端 / 或说「回复：…」）"
         case .tuiOptionDecision:
+            injector.pinFocusedElement(forKey: session.sessionID, expectedTarget: session.target)
             startToast = "🔴 请说选项决策（批准 / 拒绝 / 选第几个 / 上一个 / 下一个）"
         case .homeVoice:
             if policy.workMode == .auto && !policy.accessibilityTrusted && policy.currentTarget.flatMap({ policy.catalog[$0.bundleID] }) != nil {
@@ -1110,7 +1168,24 @@ public final class VibeRemoteAppDelegate: NSObject,
             } else if case .shortPress(let btn, _, _, _) = ev, btn == .ok || btn == .back || btn == .netflix {
                 logEvent("hid gesture=\(btn.rawValue)_short overlay=\(policy.overlay == .none ? "none" : "modal") tui=\(policy.tuiArrowMode) target=\(policy.currentTarget?.bundleID ?? "none")")
             }
-            applyEffects(policy.handleGesture(ev).effects)
+            handleGestureWithPin(ev)
+        }
+    }
+
+    private func handleGestureWithPin(_ ev: GestureEvent) {
+        let res = policy.handleGesture(ev)
+        if case .down(let btn, _, _) = ev, btn == .ok, policy.hasActiveDirectConfirmHold {
+            if let target = policy.currentTarget {
+                injector.pinFocusedElement(forKey: "direct-ok", expectedTarget: target)
+            } else {
+                injector.unpinElement(forKey: "direct-ok")
+            }
+            applyEffects(res.effects)
+            return
+        }
+        applyEffects(res.effects)
+        if !policy.hasActiveDirectConfirmHold {
+            injector.unpinElement(forKey: "direct-ok")
         }
     }
 
@@ -1122,7 +1197,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         syncGestureRepeatEnabled()
         let events = gestureFSM.applySnapshot(buttons, source: .btleServerLog, eventTimestamp: ProcessInfo.processInfo.systemUptime)
         for ev in events {
-            applyEffects(policy.handleGesture(ev).effects)
+            handleGestureWithPin(ev)
         }
     }
 

@@ -1734,5 +1734,35 @@ final class GestureAndPolicyTests: XCTestCase {
         let closedSendOk = ApprovalIPCFraming.sendAll(fd: closedPair[0], data: encoded, timeoutMs: 200)
         close(closedPair[0])
         XCTAssertFalse(closedSendOk)
+
+        // 11. Round-5 regressions: approve/deny/passthrough NEVER emit premature optimistic success toasts from policy
+        let reqToastCheck = ApprovalRequest(requestID: "req-tc", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastCheck)
+        _ = policy.handleGesture(.down(button: .ok, source: .iohid, generation: 50))
+        let resApproveBtn = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 50, holdDuration: 0.1))
+        XCTAssertTrue(resApproveBtn.effects.contains(.resolveApproval(requestID: "req-tc", decision: .allow)))
+        XCTAssertFalse(resApproveBtn.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已批准") }; return false }))
+
+        let reqToastDeny = ApprovalRequest(requestID: "req-td", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastDeny)
+        _ = policy.handleGesture(.down(button: .back, source: .iohid, generation: 51))
+        let resDenyBtn = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 51, holdDuration: 0.1))
+        XCTAssertTrue(resDenyBtn.effects.contains(.resolveApproval(requestID: "req-td", decision: .deny)))
+        XCTAssertFalse(resDenyBtn.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已拒绝") }; return false }))
+
+        let reqToastPass = ApprovalRequest(requestID: "req-tp", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastPass)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 52))
+        let resPassBtn = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 52, holdDuration: 0.1))
+        XCTAssertTrue(resPassBtn.effects.contains(.passthroughApproval(requestID: "req-tp")))
+        XCTAssertFalse(resPassBtn.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已交还终端") }; return false }))
+
+        let reqToastVoice = ApprovalRequest(requestID: "req-tv", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastVoice)
+        let vApprove = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vApprove.sessionID)
+        let rVoiceApp = policy.handleCompletedTranscription(sessionID: vApprove.sessionID, rawText: "批准", targetAtStart: vApprove.target, focusGenerationAtStart: vApprove.focusGeneration)
+        XCTAssertTrue(rVoiceApp.effects.contains(.resolveApproval(requestID: "req-tv", decision: .allow)))
+        XCTAssertFalse(rVoiceApp.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已批准") }; return false }))
     }
 }
