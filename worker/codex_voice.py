@@ -66,6 +66,10 @@ _DEVICE_STOP = ("报错", "错误", "修复", "排查", "调试", "debug", "写�
 # The target is a short name with no conjunction and no task verb: "打开终端并翻译" and "打开终端，帮我总结" are
 # a device step plus more work.
 _DEVICE_TARGET = r"(?:(?!并|然后|再|和|帮|给我|翻译|总结|分析|解释)[^\s，,。；;！!？?]){1,10}?"
+# A connector means a second step follows ("播放音乐顺便搜索歌手", "播放音乐之后比较音质"). Listing every task verb
+# cannot be complete, so any connector takes the sentence off the device fast path.
+_LEAD = re.compile(r"^\s*(?:请|麻烦|把|将|帮我|给我)+\s*")
+_FOLLOW_UP = re.compile(r"并|然后|顺便|之后|以后|随后|接着|同时|还要|再|并且|而且|帮我|给我")
 _DEVICE_ACTION = re.compile(
     r"^(?:把|将|帮我|给我|请)?\s*(?:"
     r"(?:打开|关闭|关掉|启动|退出|切换到|切到|全屏|最小化|隐藏)\s*" + _DEVICE_TARGET +
@@ -85,7 +89,7 @@ def choose_tier(text: str) -> str:
     m = _EXPLICIT_TIER.search(t)
     if m:
         return {"terra": "fast", "sol": "medium", "astra": "complex"}[m.group(1).lower()]
-    if _DEVICE_ACTION.match(t) and not any(h in t for h in _DEVICE_STOP):
+    if _DEVICE_ACTION.match(t) and not any(h in t for h in _DEVICE_STOP) and not _FOLLOW_UP.search(_LEAD.sub("", t, count=1)[1:]):
         return "fast"
     if any(h in t for h in _COMPLEX_HINTS) or len(t) > 120:
         return "complex"

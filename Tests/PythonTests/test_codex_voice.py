@@ -83,7 +83,8 @@ class CodexVoiceTests(unittest.TestCase):
         for text in ("调试一下网络报错", "屏幕共享报错怎么修复", "放弃这个方案，重新写代码", "打开代码编辑器帮我写代码",
                      "打开终端并重构这个模块", "打开终端并重构", "打开这份报错"):
             self.assertEqual(codex_voice.choose_tier(text), "complex", text)
-        for text in ("打开这个链接，帮我总结正文", "打开终端并翻译", "打开终端并总结", "播放音乐并翻译这句话"):
+        for text in ("打开这个链接，帮我总结正文", "打开终端并翻译", "打开终端并总结", "播放音乐并翻译这句话",
+                     "播放音乐顺便搜索歌手", "播放音乐之后比较音质"):
             self.assertEqual(codex_voice.choose_tier(text), "medium", text)
         # Explicit choice: only at the start, as a whole word, followed by a separator or the end.
         self.assertEqual(codex_voice.choose_tier("用 sol 打开微信"), "medium")

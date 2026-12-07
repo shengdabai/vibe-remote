@@ -37,6 +37,9 @@ public final class VibeRemoteAppDelegate: NSObject,
     private static let strictSafetyPrefKey = "VibeRemoteStrictSafetyMode"
     private static let workModePrefKey = "VibeRemoteWorkMode"
     private var approvalHookModes: [String: String] = [:]
+    // Option mode holds the real AX element focused when it began. A fingerprint can match two controls.
+    private static let optionPinKey = "tui-option"
+    private var optionModePinned = false
     private var tickTimer: Timer?
     private var focusObserver: NSObjectProtocol?
     private var lastPersistedWorkMode: RemoteWorkMode = .auto
@@ -631,8 +634,10 @@ public final class VibeRemoteAppDelegate: NSObject,
                         : "⚠️ 输入框焦点已变化，已取消发送回车"
                     shouldUpdateHUD = true
                 } else {
-                    let ok = injector.execute(eff, catalog: policy.catalog)
-                    logEvent("sendReturn target=\(target.bundleID) ok=\(ok)")
+                    let pinOK = !optionModePinned
+                        || injector.verifyPinnedElement(forKey: Self.optionPinKey, expectedTarget: target, consume: false)
+                    let ok = pinOK && injector.execute(eff, catalog: policy.catalog)
+                    logEvent("sendReturn target=\(target.bundleID) optionPinOK=\(pinOK) ok=\(ok)")
                     latestToast = ok
                         ? "⏎ 已确认 → \(name)"
                         : "⚠️ 目标焦点不可核验，已取消发送回车"
@@ -652,6 +657,14 @@ public final class VibeRemoteAppDelegate: NSObject,
                     logEvent("voice option skipped due to pinned AX element mismatch target=\(target.bundleID)")
                     suppressVoiceOptionToast = true
                     latestToast = "⚠️ 目标控件已变化或无法绑定，已取消语音选项操作"
+                    shouldUpdateHUD = true
+                    continue
+                }
+                if optionModePinned,
+                   !injector.verifyPinnedElement(forKey: Self.optionPinKey, expectedTarget: target, consume: false) {
+                    logEvent("option key skipped: focused control is not the one option mode began on target=\(target.bundleID)")
+                    suppressVoiceOptionToast = true
+                    latestToast = "⚠️ 焦点控件已变化，按键未发送，请重新进入选项模式"
                     shouldUpdateHUD = true
                     continue
                 }
@@ -871,6 +884,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
         persistWorkModeIfNeeded()
         syncGestureRepeatEnabled()
+        if optionModePinned && !policy.tuiArrowMode {
+            injector.unpinElement(forKey: Self.optionPinKey)
+            optionModePinned = false
+        }
         if shouldUpdateHUD || latestToast != nil {
             hud.refresh(policy: policy, toast: latestToast)
             rebuildMenu()
@@ -1180,7 +1197,16 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     private func handleGestureWithPin(_ ev: GestureEvent) {
+        let wasOptionMode = policy.tuiArrowMode
         let res = policy.handleGesture(ev)
+        if !wasOptionMode && policy.tuiArrowMode {
+            // Pinned before any effect runs: an arrow that enters the mode also sends its key.
+            injector.unpinElement(forKey: Self.optionPinKey)
+            if let target = policy.currentTarget {
+                injector.pinFocusedElement(forKey: Self.optionPinKey, expectedTarget: target)
+            }
+            optionModePinned = true
+        }
         if case .down(let btn, _, _) = ev, btn == .ok, policy.hasActiveDirectConfirmHold {
             if let target = policy.currentTarget {
                 injector.pinFocusedElement(forKey: "direct-ok", expectedTarget: target)

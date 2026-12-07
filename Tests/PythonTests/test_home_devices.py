@@ -570,6 +570,12 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.parse_voice_commands("打开备忘录，然后输入：hello"),
                 [("local_mac", "app_input_text", {"app": "Notes", "text": "hello"})],
             )
+            # A device whose configured id happens to equal an internal marker is still an explicit target.
+            ctrl.config["phones"]["__probe__"] = ctrl.config["phones"].pop("android_primary")
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后在主力手机输入：hello"),
+                [("local_mac", "open_app", {"app": "Notes"}), ("__probe__", "input_text", {"text": "hello"})],
+            )
 
 
 if __name__ == "__main__":
