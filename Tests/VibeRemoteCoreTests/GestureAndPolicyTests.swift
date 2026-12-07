@@ -295,6 +295,28 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertNil(policy.authorizeIncomingVoiceStream())
     }
 
+    func testOptionModeExitsWhenTheFocusedControlChangesInTheSameWindow() {
+        now = 350.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        let first = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 4242, windowTitle: "claude-code", focusedElementFingerprint: "AXTextArea|||a", focusResolved: true, isSecureField: false)
+        let other = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 4242, windowTitle: "claude-code", focusedElementFingerprint: "AXTextArea|||b", focusResolved: true, isSecureField: false)
+        _ = policy.updateTarget(first)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        _ = policy.updateTarget(other)
+        XCTAssertFalse(policy.tuiArrowMode)
+        let ok = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertFalse(ok.effects.contains(.sendReturn(target: other)))
+
+        // Entering with an arrow binds the control the same way.
+        _ = policy.updateTarget(first)
+        _ = policy.handleGesture(.shortPress(button: .left, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        _ = policy.updateTarget(other)
+        XCTAssertFalse(policy.tuiArrowMode)
+    }
+
     func testLogCompatibilityGatingAndUnqualifiedFailClosed() {
         now = 400.0
         let policy = ActionPolicyEngine(clock: { self.now })

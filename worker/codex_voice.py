@@ -69,7 +69,7 @@ _DEVICE_TARGET = r"(?:(?!并|然后|再|和|帮|给我|翻译|总结|分析|解�
 _DEVICE_ACTION = re.compile(
     r"^(?:把|将|帮我|给我|请)?\s*(?:"
     r"(?:打开|关闭|关掉|启动|退出|切换到|切到|全屏|最小化|隐藏)\s*" + _DEVICE_TARGET +
-    r"|(?:播放|放(?!弃|心|下|假|学|松))\s*[^\s，,。；;！!？?]{0,12}?|暂停|继续播放|下一首|上一首|静音|取消静音|锁屏|截图|截屏"
+    r"|(?:播放|放(?!弃|心|下|假|学|松))\s*(?:" + _DEVICE_TARGET + r")?|暂停|继续播放|下一首|上一首|静音|取消静音|锁屏|截图|截屏"
     r"|(?:调一下|调|把)?\s*(?:音量|亮度|声音)\s*(?:调|调到|调高|调低|调大|调小|大一点|小一点|高一点|低一点)?\s*[\d%百分之一二三四五六七八九十点]*"
     r")\s*(?:一下|吧|啊|呢)?\s*(?:怎么弄|怎么办|怎么开|怎么调|在哪|在哪里)?[。.!！?？]?$"
 )
@@ -311,12 +311,14 @@ class CodexVoiceController:
     def build_exec_command(self, codex_bin: str, prompt: str, out_file: Path, tier: str = "fast") -> list[str]:
         sandbox = os.environ.get("VIBE_REMOTE_CODEX_SANDBOX", "workspace-write").strip() or "workspace-write"
         workdir = os.environ.get("VIBE_REMOTE_CODEX_WORKDIR", str(Path.home())).strip() or str(Path.home())
-        tier_model, effort = TIER_MODELS.get(tier, TIER_MODELS["fast"])
+        tier_model, _ = TIER_MODELS.get(tier, TIER_MODELS["fast"])
         pinned = os.environ.get("VIBE_REMOTE_CODEX_MODEL", "").strip()
         # The tier models are ChatGPT-login models. With a custom model_provider in config.toml the provider's own
         # model is kept unless one is pinned explicitly.
         model = pinned or (tier_model if self.lean() or self.builtin_provider_confirmed() else "")
-        effort = os.environ.get("VIBE_REMOTE_CODEX_EFFORT", "").strip() or effort
+        # Effort follows the model actually used: a pinned or configured model gets the low default.
+        default_effort = next((e for m, e in TIER_MODELS.values() if m == model), "low")
+        effort = os.environ.get("VIBE_REMOTE_CODEX_EFFORT", "").strip() or default_effort
         cmd = [
             codex_bin,
             "exec",

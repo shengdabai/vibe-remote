@@ -520,7 +520,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 if let prefix = suppressedOptimisticToastPrefix, msg.hasPrefix(prefix) {
                     continue
                 }
-                if suppressVoiceOptionToast && (msg.hasPrefix("🎯") || msg.hasPrefix("Esc 语音取消")) {
+                if suppressVoiceOptionToast && (msg.hasPrefix("🎯") || msg.hasPrefix("Esc")) {
                     continue
                 }
                 latestToast = msg
@@ -655,7 +655,14 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                     continue
                 }
-                _ = injector.execute(eff, catalog: policy.catalog)
+                let sent = injector.execute(eff, catalog: policy.catalog)
+                if !sent {
+                    // Report the real result: the toast that follows must not claim the key went out.
+                    logEvent("option key not sent target=\(target.bundleID) pid=\(target.pid)")
+                    suppressVoiceOptionToast = true
+                    latestToast = "⚠️ 目标焦点不可核验，按键未发送"
+                    shouldUpdateHUD = true
+                }
             case .scroll, .switchApp:
                 _ = injector.execute(eff, catalog: policy.catalog)
             case .cancelPendingHomeVoice:

@@ -922,6 +922,8 @@ _JXA_MAC_PREPARE_INPUT = (
     'if (!notesReady) { '
     'sePrep.keystroke("n", {using: ["command down"]}); '
     '$.NSThread.sleepForTimeInterval(0.35); '
+    'const afterNew = inspectFocusedElement(proc0, false, false); '
+    'if (!(afterNew && afterNew.role === "AXTextArea")) return JSON.stringify({ok: false, reason: "notes_body_not_focused"}); '
     '} '
     '} '
     'payload.requireEditableFocus = true; '
@@ -935,10 +937,10 @@ _JXA_MAC_PREPARE_INPUT = (
     'let afterWinCount = -1; '
     'try { const w1 = proc0.windows ? proc0.windows() : null; if (w1 && typeof w1.length === "number") afterWinCount = w1.length; } catch (_aw) { afterWinCount = -1; } '
     'const winAdded = (beforeWinCount >= 0 && afterWinCount > beforeWinCount); '
-    'const ctxChanged = !beforeNewFocus || (info.winTitle !== beforeNewFocus.winTitle || info.winId !== beforeNewFocus.winId || info.id !== beforeNewFocus.id || info.pos !== beforeNewFocus.pos); '
+    'const ctxChanged = !beforeNewFocus || (info.winTitle !== beforeNewFocus.winTitle || info.winId !== beforeNewFocus.winId || (info.id && info.id !== beforeNewFocus.id)); '
     'const transitionedFromNonEmpty = !!(beforeNewFocus && beforeNewFocus.valReadable && beforeNewFocus.valLen > 0 && info.valReadable && info.valLen === 0); '
     'const newDocProved = winAdded || ctxChanged || transitionedFromNonEmpty; '
-    'if (!newDocProved || (info.valReadable && info.valLen > 0)) { '
+    'if (!newDocProved || !info.valReadable || info.valLen > 0) { '
     'return JSON.stringify({ok: false, reason: "new_document_not_created"}); '
     '} '
     '} else if (payload.isBrowser !== true && fieldHint === "search") { '
@@ -2159,6 +2161,10 @@ class MacComputerBackend:
                 raise FleetError(f"{target_app} 不支持地址栏输入")
             if field_hint == "new" and target_app not in MAC_NEW_DOC_APPS:
                 raise FleetError(f"{target_app} 不支持新建文档输入")
+            # Browser submit targets the address/search bar. With any other named field it would ignore that
+            # field and send Return from the address bar, so refuse before a key is pressed.
+            if is_browser and submit and field_hint not in ("", "address", "search"):
+                raise FleetError(f"{target_app} 的「{field_hint}」字段不支持直接提交，已取消，未输入任何内容")
 
             def _paste_with_guard(
                 paste_text: str,

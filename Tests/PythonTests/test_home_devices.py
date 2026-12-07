@@ -561,6 +561,15 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.parse_voice_commands("在主力手机输入：待办，然后去备忘录输入：内容"),
                 [("android_primary", "input_text", {"text": "待办，然后去备忘录输入：内容"})],
             )
+            # A later clause that names its own device keeps it; only an unnamed one inherits the app.
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后在主力手机输入：hello"),
+                [("local_mac", "open_app", {"app": "Notes"}), ("android_primary", "input_text", {"text": "hello"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后输入：hello"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "hello"})],
+            )
 
 
 if __name__ == "__main__":

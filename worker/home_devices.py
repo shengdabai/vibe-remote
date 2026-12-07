@@ -2356,7 +2356,9 @@ class HomeDevicesController:
             ):
                 app_name = str(head_cmds[-1][2].get("app") or "").strip()
                 lit_ok_local, tail_local = self._parse_literal_input_clause(lit_raw, "__probe__")
-                if lit_ok_local and tail_local is not None and app_name:
+                # Inherit the app only when the tail names no device of its own: "在主力手机输入：…" keeps its target.
+                explicit_target = tail_local is not None and tail_local[0] not in ("__probe__", None)
+                if lit_ok_local and tail_local is not None and app_name and not explicit_target:
                     body_text = str(tail_local[2].get("text") or "").strip()
                     if body_text:
                         return list(head_cmds[:-1]) + [(local_id, "app_input_text", {"app": app_name, "text": body_text})]

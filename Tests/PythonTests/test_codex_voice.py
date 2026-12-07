@@ -83,7 +83,7 @@ class CodexVoiceTests(unittest.TestCase):
         for text in ("调试一下网络报错", "屏幕共享报错怎么修复", "放弃这个方案，重新写代码", "打开代码编辑器帮我写代码",
                      "打开终端并重构这个模块", "打开终端并重构", "打开这份报错"):
             self.assertEqual(codex_voice.choose_tier(text), "complex", text)
-        for text in ("打开这个链接，帮我总结正文", "打开终端并翻译", "打开终端并总结"):
+        for text in ("打开这个链接，帮我总结正文", "打开终端并翻译", "打开终端并总结", "播放音乐并翻译这句话"):
             self.assertEqual(codex_voice.choose_tier(text), "medium", text)
         # Explicit choice: only at the start, as a whole word, followed by a separator or the end.
         self.assertEqual(codex_voice.choose_tier("用 sol 打开微信"), "medium")
@@ -204,6 +204,13 @@ class CodexVoiceTests(unittest.TestCase):
         with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-x"):
             cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
             self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-x")
+            self.assertIn('model_reasoning_effort="low"', cmd)
+        with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-6.1-terra"):
+            cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
+            self.assertIn('model_reasoning_effort="low"', cmd)  # Terra's default, not Astra's.
+        with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-6.1-terra", VIBE_REMOTE_CODEX_EFFORT="high"):
+            cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
+            self.assertIn('model_reasoning_effort="high"', cmd)
 
     def test_lean_mode_is_opt_in(self):
         ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo")

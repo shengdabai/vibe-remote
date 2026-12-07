@@ -1914,7 +1914,7 @@ public final class ActionPolicyEngine {
             guard let target = verifiedAnyLocalAppTarget(), target.focusResolved else {
                 return PolicyResult(effects: [.showToast(message: "未检测到可核验的当前应用焦点")])
             }
-            setTuiArrowMode(!tuiArrowMode, expiresAt: !tuiArrowMode ? (clock() + tuiArrowTimeoutSeconds) : nil, boundTarget: target)
+            setTuiArrowMode(!tuiArrowMode, expiresAt: !tuiArrowMode ? (clock() + tuiArrowTimeoutSeconds) : nil, boundTarget: target, bindElement: true)
             let msg = tuiArrowMode ? "🎯 选项/审批模式（↑↓←→选择 · OK确认 · Mic说决策 · Back退出）" : "已切回滚动模式"
             return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: msg), .updateHUD])
 
@@ -1922,7 +1922,7 @@ public final class ActionPolicyEngine {
             guard let target = verifiedAnyLocalAppTarget() else { return PolicyResult() }
             let navKey: NavKey = (button == .left) ? .left : .right
             if !tuiArrowMode {
-                setTuiArrowMode(true, expiresAt: clock() + tuiArrowTimeoutSeconds, boundTarget: target)
+                setTuiArrowMode(true, expiresAt: clock() + tuiArrowTimeoutSeconds, boundTarget: target, bindElement: true)
                 return PolicyResult(effects: [
                     .navKey(key: navKey, target: target),
                     .showToast(message: "🎯 选项/审批模式（↑↓←→选择 · OK确认 · Mic说决策 · Back退出）"),

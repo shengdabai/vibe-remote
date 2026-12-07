@@ -2123,6 +2123,15 @@ class DeviceFleetTests(unittest.TestCase):
                 ctrl_unv.execute_action("local_mac", "app_input_text", app="Safari", text="Claude Code", field="address", submit=True)
             self.assertIn("未确认内容写入", cm_unv.exception.speech)
 
+            # Browser submit with a field other than address/search is refused before anything runs.
+            submit_calls: list[list[str]] = []
+            ctrl_field = self._make_ctrl(tmp, lambda argv, **kw: submit_calls.append(argv) or _ok("OK\n"))
+            for bad_field in ("chat", "body"):
+                with self.assertRaises(home_devices.DeviceError) as cm_field:
+                    ctrl_field.execute_action("local_mac", "app_input_text", app="Safari", text="hi", field=bad_field, submit=True)
+                self.assertIn("不支持直接提交", cm_field.exception.speech)
+            self.assertEqual(submit_calls, [])
+
             # Verify terminal target flattens newlines AND tabs in app_input_text, whereas composer (ChatGPT) preserves newlines
             recorded_pastes: list[str] = []
 
