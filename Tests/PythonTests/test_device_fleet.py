@@ -2045,8 +2045,11 @@ class DeviceFleetTests(unittest.TestCase):
                     return _ok(f"{front_app}\t{front_bid}\t{front_pid}\n")
                 return _ok("ok\n")
 
+            prepare_payloads: list[dict] = []
             ctrl = self._make_ctrl(tmp, _app_run)
             res_notes = ctrl.execute_action("local_mac", "app_input_text", app="Notes", text="明天上午开会", field="new")
+            # Notes is recognised by its canonical name / bundle id, so the localized "备忘录" gets the same checks.
+            self.assertTrue(prepare_payloads[-1]["isNotes"])
             self.assertTrue(res_notes["ok"])
             self.assertIn("Notes", res_notes["speech"])
             self.assertTrue(any(c == [device_fleet.OPEN_BIN, "-a", "Notes"] for c in calls))

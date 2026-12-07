@@ -576,6 +576,10 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.parse_voice_commands("打开备忘录，然后在主力手机输入：hello"),
                 [("local_mac", "open_app", {"app": "Notes"}), ("__probe__", "input_text", {"text": "hello"})],
             )
+            # With that phone already the active target, the app opens and the text goes to the phone.
+            on_phone = ctrl.parse_voice_commands("打开备忘录，然后输入：hello", active_target="__probe__")
+            self.assertNotIn(("local_mac", "app_input_text", {"app": "Notes", "text": "hello"}), on_phone)
+            self.assertIn(("__probe__", "input_text", {"text": "hello"}), on_phone)
 
 
 if __name__ == "__main__":
