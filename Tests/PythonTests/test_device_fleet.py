@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -2007,6 +2008,648 @@ class DeviceFleetTests(unittest.TestCase):
                     stdin=subprocess.DEVNULL,
                 )
                 self.assertEqual(proc.returncode, 0, f"{tag} AppleScript syntax error: {proc.stderr}\n{script}")
+
+    def test_mac_app_input_text_focus_paste_and_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            calls: list[list[str]] = []
+            paste_payloads: list[dict] = []
+            front_app = "Notes"
+            front_bid = "com.apple.Notes"
+            front_pid = 1001
+
+            def _app_run(argv: list[str], **kwargs):
+                calls.append(list(argv))
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_OWNED_PASTE]:
+                    payload = json.loads((kwargs.get("input_data") or b"{}").decode("utf-8"))
+                    paste_payloads.append(payload)
+                    expected = [x.lower() for x in (payload.get("expectedAppNames") or [])]
+                    if (expected and front_app.lower() not in expected) or (payload.get("expectedPid") and payload["expectedPid"] != front_pid):
+                        return _ok(json.dumps({"pasted": False, "reason": "focus_changed"}))
+                    if payload.get("submitReturn"):
+                        return _ok(json.dumps({"pasted": True, "submitted": True}))
+                    return _ok(json.dumps({"pasted": True}))
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_PREPARE_INPUT]:
+                    payload = json.loads((kwargs.get("input_data") or b"{}").decode("utf-8"))
+                    is_term = (payload.get("appName") == "Orca") or bool(payload.get("allowTerminalGroup"))
+                    return _ok(json.dumps({
+                        "ok": True,
+                        "surface": "terminal" if is_term else "text",
+                        "focus": {"role": "AXTextField", "subrole": "", "id": "f1", "desc": "Terminal input" if is_term else "", "title": "", "placeholder": "", "pos": "10,20", "size": "200,30", "isTerminal": is_term, "hasWin": True, "winTitle": front_app, "winSubrole": "AXStandardWindow", "winId": "", "winPos": "0,0", "winSize": "1200,800"},
+                    }))
+                pb = _pb_jxa_reply(argv)
+                if pb is not None:
+                    return pb
+                if argv == [device_fleet.OSASCRIPT_BIN, "-e", device_fleet._AS_MAC_PROBE_FRONTMOST]:
+                    return _ok(f"{front_app}\t{front_bid}\t{front_pid}\n")
+                return _ok("ok\n")
+
+            ctrl = self._make_ctrl(tmp, _app_run)
+            res_notes = ctrl.execute_action("local_mac", "app_input_text", app="Notes", text="明天上午开会", field="new")
+            self.assertTrue(res_notes["ok"])
+            self.assertIn("Notes", res_notes["speech"])
+            self.assertTrue(any(c == [device_fleet.OPEN_BIN, "-a", "Notes"] for c in calls))
+            self.assertEqual(paste_payloads[-1]["expectedPid"], 1001)
+            self.assertEqual(paste_payloads[-1]["expectedBundleID"], "com.apple.Notes")
+            self.assertTrue(paste_payloads[-1]["requireEditableFocus"])
+            self.assertEqual(paste_payloads[-1]["expectedFocus"]["winTitle"], "Notes")
+
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("local_mac", "app_input_text", app="Safari", text="x", field="new")
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("local_mac", "app_input_text", app="Notes", text="x", field="address")
+
+            front_app = "Safari"
+            front_bid = "com.apple.Safari"
+            front_pid = 2002
+            calls.clear()
+            res_safari = ctrl.execute_action("local_mac", "app_input_text", app="Safari", text="Claude Code", field="address", submit=True)
+            self.assertTrue(res_safari["ok"])
+            self.assertTrue(paste_payloads[-1].get("submitReturn"))
+
+            # Fail closed if another app steals focus before paste
+            def _stolen_run(argv: list[str], **kwargs):
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_OWNED_PASTE]:
+                    return _ok(json.dumps({"pasted": False, "reason": "focus_changed"}))
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_PREPARE_INPUT]:
+                    return _ok(json.dumps({"ok": True, "surface": "text", "focus": {"role": "AXTextArea", "subrole": "", "id": "note", "desc": "", "title": "", "placeholder": "", "pos": "10,20", "size": "200,30", "isTerminal": False, "hasWin": True, "winTitle": "Notes", "winSubrole": "AXStandardWindow", "winId": "", "winPos": "0,0", "winSize": "1200,800"}}))
+                pb = _pb_jxa_reply(argv)
+                if pb is not None:
+                    return pb
+                if argv == [device_fleet.OSASCRIPT_BIN, "-e", device_fleet._AS_MAC_PROBE_FRONTMOST]:
+                    return _ok("Notes\tcom.apple.Notes\t1001\n")
+                return _ok("OK\n")
+
+            ctrl_stolen = self._make_ctrl(tmp, _stolen_run)
+            with self.assertRaises(home_devices.DeviceError) as cm_stolen:
+                ctrl_stolen.execute_action("local_mac", "app_input_text", app="Notes", text="stolen")
+            self.assertIn("未能聚焦", cm_stolen.exception.speech)
+
+            # Verify _JXA_MAC_PREPARE_INPUT failure aborts BEFORE paste or Return
+            fail_calls: list[list[str]] = []
+
+            def _prep_fail_run(argv: list[str], **kwargs):
+                fail_calls.append(list(argv))
+                if argv == [device_fleet.OSASCRIPT_BIN, "-e", device_fleet._AS_MAC_PROBE_FRONTMOST]:
+                    return _ok("Safari\tcom.apple.Safari\t2002\n")
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_PREPARE_INPUT]:
+                    return _ok(json.dumps({"ok": False, "reason": "no_editable_focus"}))
+                pb = _pb_jxa_reply(argv)
+                if pb is not None:
+                    return pb
+                return _ok("OK\n")
+
+            ctrl_prep_fail = self._make_ctrl(tmp, _prep_fail_run)
+            with self.assertRaises(home_devices.DeviceError) as cm_prep:
+                ctrl_prep_fail.execute_action("local_mac", "app_input_text", app="Safari", text="bad", field="address", submit=True)
+            self.assertIn("准备输入框失败", cm_prep.exception.speech)
+            self.assertFalse(any(device_fleet._JXA_MAC_OWNED_PASTE in c for c in fail_calls))
+
+            # Verify paste_unverified aborts with explicit error rather than claiming success
+            def _unverified_paste_run(argv: list[str], **kwargs):
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_OWNED_PASTE]:
+                    return _ok(json.dumps({"pasted": True, "submitted": False, "reason": "paste_unverified"}))
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_PREPARE_INPUT]:
+                    return _ok(json.dumps({"ok": True, "surface": "text", "focus": {"role": "AXTextField", "subrole": "", "id": "addr", "desc": "", "title": "", "placeholder": "", "pos": "10,20", "size": "200,30", "isTerminal": False, "hasWin": True, "winTitle": "Safari", "winSubrole": "AXStandardWindow", "winId": "", "winPos": "0,0", "winSize": "1200,800"}}))
+                pb = _pb_jxa_reply(argv)
+                if pb is not None:
+                    return pb
+                if argv == [device_fleet.OSASCRIPT_BIN, "-e", device_fleet._AS_MAC_PROBE_FRONTMOST]:
+                    return _ok("Safari\tcom.apple.Safari\t2002\n")
+                return _ok("OK\n")
+
+            ctrl_unv = self._make_ctrl(tmp, _unverified_paste_run)
+            with self.assertRaises(home_devices.DeviceError) as cm_unv:
+                ctrl_unv.execute_action("local_mac", "app_input_text", app="Safari", text="Claude Code", field="address", submit=True)
+            self.assertIn("未确认内容写入", cm_unv.exception.speech)
+
+            # Verify terminal target flattens newlines AND tabs in app_input_text, whereas composer (ChatGPT) preserves newlines
+            recorded_pastes: list[str] = []
+
+            def _surface_run(argv: list[str], **kwargs):
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_PB_SET]:
+                    payload = json.loads((kwargs.get("input_data") or b"{}").decode("utf-8"))
+                    if payload.get("textB64"):
+                        recorded_pastes.append(base64.b64decode(payload["textB64"]).decode("utf-8"))
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_OWNED_PASTE]:
+                    return _ok(json.dumps({"pasted": True}))
+                if argv == [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", device_fleet._JXA_MAC_PREPARE_INPUT]:
+                    payload = json.loads((kwargs.get("input_data") or b"{}").decode("utf-8"))
+                    is_term = payload.get("appName") == "Orca"
+                    return _ok(json.dumps({"ok": True, "surface": "terminal" if is_term else "text", "focus": {"role": "AXTextArea", "subrole": "", "id": "ed", "desc": "Terminal input" if is_term else "", "title": "", "placeholder": "", "pos": "10,20", "size": "200,30", "isTerminal": is_term, "hasWin": True, "winTitle": front_app, "winSubrole": "AXStandardWindow", "winId": "", "winPos": "0,0", "winSize": "1200,800"}}))
+                pb = _pb_jxa_reply(argv)
+                if pb is not None:
+                    return pb
+                if argv == [device_fleet.OSASCRIPT_BIN, "-e", device_fleet._AS_MAC_PROBE_FRONTMOST]:
+                    return _ok(f"{front_app}\t{front_bid}\t{front_pid}\n")
+                return _ok("OK\n")
+
+            front_app = "Orca"
+            front_bid = "com.stablyai.orca"
+            front_pid = 3003
+            ctrl_surface = self._make_ctrl(tmp, _surface_run)
+            res_term = ctrl_surface.execute_action("local_mac", "app_input_text", app="Orca", text="line1\tcol2\nline2")
+            self.assertTrue(res_term["ok"])
+            self.assertEqual(recorded_pastes[-1], "line1 col2 line2")
+
+            front_app = "ChatGPT"
+            front_bid = "com.openai.chat"
+            front_pid = 4004
+            res_chat = ctrl_surface.execute_action("local_mac", "app_input_text", app="ChatGPT", text="para1\npara2")
+            self.assertTrue(res_chat["ok"])
+            self.assertEqual(recorded_pastes[-1], "para1\npara2")
+
+            # Generic "Electron" fallback process name must not be trusted for VS Code
+            self.assertNotIn("Electron", device_fleet.MAC_APP_FALLBACK_NAMES.get("Visual Studio Code", []))
+
+            # Verify _AS_MAC_PROBE_FRONTMOST compiles cleanly as AppleScript
+            if sys.platform == "darwin" and Path(device_fleet.OSASCRIPT_BIN).exists():
+                wrapped = f"script _verify_probe_frontmost\n{device_fleet._AS_MAC_PROBE_FRONTMOST}\nend script"
+                proc = subprocess.run(
+                    [device_fleet.OSASCRIPT_BIN, "-l", "AppleScript", "-e", wrapped],
+                    capture_output=True, text=True, timeout=4.0, stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_jxa_prepare_and_paste_same_pid_element_and_clipboard_guards(self):
+        if sys.platform != "darwin" or not Path(device_fleet.OSASCRIPT_BIN).exists():
+            self.skipTest("macOS osascript required")
+        scripts_json = json.dumps(
+            {
+                "set": device_fleet._JXA_PB_SET,
+                "prepare": device_fleet._JXA_MAC_PREPARE_INPUT,
+                "paste": device_fleet._JXA_MAC_OWNED_PASTE,
+                "remote": device_fleet._JXA_MAC_REMOTE_PASTE,
+            }
+        )
+        jxa_harness = f"""
+        (() => {{
+          ObjC.import("AppKit"); ObjC.import("Foundation");
+          const SCRIPTS = {scripts_json};
+          const uniqPb = $.NSPasteboard.pasteboardWithUniqueName;
+          if (!uniqPb || uniqPb.isNil()) return JSON.stringify({{sandboxUnavailable: true}});
+
+          const makeAttr = (val, isSettable) => ({{
+            value: () => val,
+            settable: () => !!isSettable,
+          }});
+          const makeElem = (spec, winObj, ancChain) => ({{
+            role: () => spec.role,
+            subrole: () => spec.subrole || "",
+            description: () => spec.desc || "",
+            title: () => spec.title || "",
+            position: () => spec.pos || [10, 20],
+            size: () => spec.size || [200, 30],
+            attributes: {{
+              byName: (n) => {{
+                if (n === "AXRole") return makeAttr(spec.role, false);
+                if (n === "AXSubrole") return makeAttr(spec.subrole || "", false);
+                if (n === "AXDescription") return makeAttr(spec.desc || "", false);
+                if (n === "AXTitle") return makeAttr(spec.title || "", false);
+                if (n === "AXIdentifier") return makeAttr(spec.id || "", false);
+                if (n === "AXPlaceholderValue") return makeAttr(spec.placeholder || "", false);
+                if (n === "AXPosition") return makeAttr(spec.pos || [10, 20], false);
+                if (n === "AXSize") return makeAttr(spec.size || [200, 30], false);
+                if (n === "AXEditable") return makeAttr(spec.editable === true, false);
+                if (n === "AXEnabled") return makeAttr(spec.enabled !== false, false);
+                if (n === "AXValue") return makeAttr(spec.val !== undefined ? spec.val : "v", spec.valSettable === true);
+                if (n === "AXSelectedText") return makeAttr("", spec.selSettable === true);
+                if (n === "AXWindow") return makeAttr(winObj, false);
+                if (n === "AXParent" && ancChain) return makeAttr(ancChain, false);
+                return null;
+              }}
+            }}
+          }});
+          const makeBox = (spec, parentObj, childrenCount) => ({{
+            role: () => spec.role,
+            subrole: () => "",
+            description: () => spec.desc || "",
+            title: () => spec.title || "",
+            position: () => spec.pos || [0, 0],
+            size: () => spec.size || [1200, 800],
+            uiElements: childrenCount ? () => new Array(childrenCount).fill(null) : () => [],
+            attributes: {{
+              byName: (n) => {{
+                if (n === "AXRole") return makeAttr(spec.role, false);
+                if (n === "AXIdentifier") return makeAttr(spec.id || "", false);
+                if (n === "AXPosition") return makeAttr(spec.pos || [0, 0], false);
+                if (n === "AXSize") return makeAttr(spec.size || [1200, 800], false);
+                if (n === "AXParent" && parentObj) return makeAttr(parentObj, false);
+                return null;
+              }}
+            }}
+          }});
+          const makeWin = (wSpec) => ({{
+            title: () => wSpec.title || "Main",
+            subrole: () => wSpec.subrole || "AXStandardWindow",
+            position: () => wSpec.pos || [0, 0],
+            size: () => wSpec.size || [1200, 800],
+            attributes: {{
+              byName: (n) => {{
+                if (n === "AXTitle") return makeAttr(wSpec.title || "Main", false);
+                if (n === "AXSubrole") return makeAttr(wSpec.subrole || "AXStandardWindow", false);
+                if (n === "AXIdentifier") return makeAttr(wSpec.id || "", false);
+                if (n === "AXPosition") return makeAttr(wSpec.pos || [0, 0], false);
+                if (n === "AXSize") return makeAttr(wSpec.size || [1200, 800], false);
+                return null;
+              }}
+            }}
+          }});
+
+          const winA = makeWin({{title: "WinA", pos: [0, 0], size: [1200, 800]}});
+          const browserToolbar = makeBox({{role: "AXToolbar", pos: [0, 0], size: [1200, 80]}}, null, 0);
+          const webAreaBox = makeBox({{role: "AXWebArea", pos: [0, 80], size: [1200, 720]}}, null, 0);
+          const fieldA = makeElem({{role: "AXTextField", id: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", pos: [10, 20], size: [300, 28], editable: true, val: "", valSettable: true, selSettable: true}}, winA, browserToolbar);
+          const fieldAApplied = makeElem({{role: "AXTextField", id: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", pos: [10, 20], size: [300, 28], editable: true, val: "hello", valSettable: true, selSettable: true}}, winA, browserToolbar);
+          const fieldB = makeElem({{role: "AXTextField", id: "search", pos: [500, 20], size: [220, 28], editable: true, valSettable: true, selSettable: true}}, winA);
+          const readonlyField = makeElem({{role: "AXTextField", id: "ro", pos: [10, 90], size: [200, 24], editable: false, valSettable: false, selSettable: false}}, winA);
+          const commentArea = makeElem({{role: "AXTextArea", id: "comment-input", desc: "Comment", pos: [100, 350], size: [500, 120], editable: true, valSettable: true, selSettable: true}}, winA, webAreaBox);
+          const topWebSearch = makeElem({{role: "AXTextField", placeholder: "Search", pos: [10, 95], size: [260, 28], editable: true, valSettable: true, selSettable: true}}, winA, webAreaBox);
+          const searchField = makeElem({{role: "AXSearchField", desc: "Search messages", pos: [10, 50], size: [220, 26], editable: true, valSettable: true, selSettable: true}}, winA);
+          const groupTitleField = makeElem({{role: "AXTextField", desc: "群名称", pos: [300, 90], size: [200, 24], editable: true, valSettable: true, selSettable: true}}, winA);
+          const chatComposer = makeElem({{role: "AXTextArea", id: "chat-input", pos: [260, 620], size: [500, 80], editable: true, valSettable: true, selSettable: true}}, winA);
+          const browserTabSearch = makeElem({{role: "AXTextField", id: "tab-search", desc: "Search tabs", pos: [900, 20], size: [180, 28], editable: true, valSettable: true, selSettable: true}}, winA, browserToolbar);
+          const unlabeledBioArea = makeElem({{role: "AXTextArea", id: "profile-bio", desc: "About me", pos: [200, 200], size: [400, 100], editable: true, valSettable: true, selSettable: true}}, winA);
+          const notesBodyArea = makeElem({{role: "AXTextArea", id: "note-body", desc: "备忘录正文", pos: [200, 200], size: [400, 300], editable: true, valSettable: true, selSettable: true}}, winA);
+          const pane1Box = makeBox({{role: "AXGroup", id: "pane-left", pos: [20, 400], size: [440, 260]}}, winA, 1);
+          const pane2Box = makeBox({{role: "AXGroup", id: "pane-right", pos: [500, 400], size: [440, 260]}}, winA, 1);
+          const paneUnreadableBox = Object.assign({{}}, pane1Box, {{uiElements: () => {{ throw new Error("ax_unreadable"); }}}});
+          const sharedOuterGroup = makeBox({{role: "AXGroup", id: "", pos: [0, 350], size: [1000, 350]}}, null, 2);
+          const makePaneElem = (spec, paneBox) => ({{
+            role: () => spec.role,
+            subrole: () => "",
+            description: () => spec.desc || "",
+            title: () => spec.title || "",
+            position: () => spec.pos,
+            size: () => spec.size,
+            attributes: {{
+              byName: (n) => {{
+                if (n === "AXRole") return makeAttr(spec.role, false);
+                if (n === "AXSubrole") return makeAttr("", false);
+                if (n === "AXDescription") return makeAttr(spec.desc || "", false);
+                if (n === "AXTitle") return makeAttr(spec.title || "", false);
+                if (n === "AXIdentifier") return makeAttr(spec.id || "", false);
+                if (n === "AXPlaceholderValue") return makeAttr("", false);
+                if (n === "AXPosition") return makeAttr(spec.pos, false);
+                if (n === "AXSize") return makeAttr(spec.size, false);
+                if (n === "AXEditable") return makeAttr(spec.editable === true, false);
+                if (n === "AXEnabled") return makeAttr(true, false);
+                if (n === "AXValue") return makeAttr(spec.val !== undefined ? spec.val : "v", spec.valSettable === true);
+                if (n === "AXSelectedText") return makeAttr("", spec.selSettable === true);
+                if (n === "AXWindow") return makeAttr(winA, false);
+                if (n === "AXParent") return makeAttr(paneBox, false);
+                return null;
+              }}
+            }}
+          }});
+          const orcaPane1Start = makePaneElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [35, 620], size: [9, 18], val: "", valSettable: true, selSettable: true}}, pane1Box);
+          const orcaPane1Moved = makePaneElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [75, 620], size: [9, 18], val: "hello", valSettable: true, selSettable: true}}, pane1Box);
+          const orcaPane2Moved = makePaneElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [520, 620], size: [9, 18], valSettable: true, selSettable: true}}, pane2Box);
+          const sharedPane1Caret = makePaneElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [35, 620], size: [9, 18], valSettable: true, selSettable: true}}, sharedOuterGroup);
+          const sharedPane2Caret = makePaneElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [520, 620], size: [9, 18], valSettable: true, selSettable: true}}, sharedOuterGroup);
+          const noParentStart = makeElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [35, 620], size: [9, 18], valSettable: true, selSettable: true}}, winA);
+          const noParentMoved = makeElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [75, 620], size: [9, 18], valSettable: true, selSettable: true}}, winA);
+          const unreadablePaneCaret = makePaneElem({{role: "AXTextField", desc: "Terminal input", title: "Terminal input", pos: [35, 620], size: [9, 18], valSettable: true, selSettable: true}}, paneUnreadableBox);
+          const vsTermGroup = makeElem({{role: "AXGroup", id: "xterm-term-1", desc: "Terminal input", title: "Terminal input", pos: [20, 400], size: [900, 260], editable: false}}, winA);
+          const notesExistingNonEmpty = makeElem({{role: "AXTextArea", id: "note-body", desc: "备忘录正文", pos: [200, 200], size: [400, 300], editable: true, val: "existing old note", valSettable: true, selSettable: true}}, winA);
+          const notesFreshEmpty = makeElem({{role: "AXTextArea", id: "note-body", desc: "备忘录正文", pos: [200, 200], size: [400, 300], editable: true, val: "", valSettable: true, selSettable: true}}, winA);
+          const plainGroup = makeElem({{role: "AXGroup", desc: "Sidebar", pos: [0, 40], size: [200, 700], editable: false}}, winA);
+          const spotlightField = makeElem({{role: "AXTextField", id: "SPOTLIGHT_TEXT_FIELD", pos: [300, 120], size: [400, 32], editable: true, valSettable: true, selSettable: true}}, winA);
+
+          let activeProc = {{
+            name: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            unixId: 2002,
+            elem: fieldA,
+            win: winA,
+          }};
+          let events = [];
+          let onNextPaste = null;
+
+          const spotlightProc = {{
+            name: () => "Spotlight",
+            bundleIdentifier: () => "com.apple.Spotlight",
+            unixId: () => 9009,
+            windows: () => [winA],
+            attributes: {{
+              byName: (n) => {{
+                if (n === "AXFocusedUIElement") return makeAttr(spotlightField, false);
+                if (n === "AXFocusedWindow") return makeAttr(winA, false);
+                return null;
+              }}
+            }}
+          }};
+          const runProd = (scriptSrc, stdinObj) => {{
+            globalThis.__pbProxy = uniqPb;
+            globalThis.__stdinData = $(JSON.stringify(stdinObj)).dataUsingEncoding($.NSUTF8StringEncoding);
+            const mkProc = () => ({{
+              name: () => activeProc.name,
+              bundleIdentifier: () => activeProc.bundleIdentifier,
+              unixId: () => activeProc.unixId,
+              windows: () => [activeProc.win],
+              attributes: {{
+                byName: (n) => {{
+                  if (n === "AXFocusedUIElement") return makeAttr(activeProc.elem, false);
+                  if (n === "AXFocusedWindow") return makeAttr(activeProc.win, false);
+                  return null;
+                }}
+              }}
+            }});
+            globalThis.__sysEvents = {{
+              processes: {{
+                whose: (q) => () => (q && q.name === "Spotlight" ? [spotlightProc] : [mkProc()]),
+              }},
+              keystroke: (ch) => {{
+                events.push("ks:" + ch);
+                if (onNextPaste && ch === "v") {{
+                  const cb = onNextPaste; onNextPaste = null; cb();
+                }}
+              }},
+              keyCode: (code) => {{ events.push("kc:" + code); }},
+            }};
+            const patched = scriptSrc
+              .replaceAll("$.NSPasteboard.generalPasteboard", "__pbProxy")
+              .replaceAll("$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile", "__stdinData")
+              .replaceAll('Application("System Events")', "__sysEvents");
+            return eval(patched);
+          }};
+
+          const seedClipboard = (tok) => {{
+            const s = JSON.parse(runProd(SCRIPTS.set, {{beforeChangeCount: Number(uniqPb.changeCount), textB64: "aGVsbG8=", markerToken: tok}}));
+            return s.changeCount;
+          }};
+
+          // 1. Same-PID switch between Prepare (fieldA) and Paste (fieldB) -> focus_changed, 0 keystrokes
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: fieldA, win: winA}};
+          const prepA = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Safari", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", allowTerminalGroup: false}}));
+          const cc1 = seedClipboard("tok-switch1");
+          activeProc.elem = fieldB;
+          events = [];
+          const switchBeforePaste = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc1, markerToken: "tok-switch1", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const switchBeforePasteEvents = events.slice();
+
+          // 2. Same-PID switch between Cmd+V (fieldA) and submitReturn (fieldB) -> pasted: true, submitted: false, 0 keyCode(36)
+          activeProc.elem = fieldA;
+          const cc2 = seedClipboard("tok-switch2");
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = fieldB; }};
+          const switchBeforeReturn = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc2, markerToken: "tok-switch2", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const switchBeforeReturnEvents = events.slice();
+
+          // 3. Read-only AXTextField rejected by both Prepare and Paste
+          activeProc.elem = readonlyField;
+          const prepReadonly = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Safari", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", allowTerminalGroup: false}}));
+          const cc3 = seedClipboard("tok-ro");
+          const pasteReadonly = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc3, markerToken: "tok-ro", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", requireEditableFocus: true}}));
+
+          // 4. VS Code integrated terminal AXGroup ("Terminal input") passes Prepare & Paste, refuses opaque submitReturn without readable AXValue, while plain AXGroup fails
+          activeProc = {{name: "Code", bundleIdentifier: "com.microsoft.VSCode", unixId: 5005, elem: vsTermGroup, win: winA}};
+          const prepVsTerm = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Visual Studio Code", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Code"], expectedPid: 5005, expectedBundleID: "com.microsoft.VSCode", allowTerminalGroup: false}}));
+          const cc4 = seedClipboard("tok-vsterm");
+          events = [];
+          const pasteVsTerm = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4, expectedText: "hello", markerToken: "tok-vsterm", expectedAppNames: ["Code"], expectedPid: 5005, expectedBundleID: "com.microsoft.VSCode", expectedFocus: prepVsTerm.focus, requireEditableFocus: true, submitReturn: true}}));
+          const pasteVsTermEvents = events.slice();
+          activeProc.elem = plainGroup;
+          const prepPlainGroup = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Visual Studio Code", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Code"], expectedPid: 5005, expectedBundleID: "com.microsoft.VSCode", allowTerminalGroup: false}}));
+
+          // 4b. field="new" rejects existing non-empty doc if Cmd+N failed, accepts empty new doc; non-browser search rejects body & accepts AXSearchField; non-browser address rejected
+          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: notesExistingNonEmpty, win: winA}};
+          const prepNewNotCreated = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "new", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+          const prepNonBrowserSearchFail = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "search", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+          const prepNonBrowserAddressFail = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "address", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+          activeProc.elem = notesFreshEmpty;
+          const prepNewOk = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "new", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+          activeProc.elem = searchField;
+          const prepNonBrowserSearchOk = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "search", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+
+          // 4c. Local & remote paste with submitReturn=true abort Return (paste_unverified) if AXValue did not change, and send Return only after AXValue reflects pasted text
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: fieldA, win: winA}};
+          const cc4c = seedClipboard("tok-unv-local");
+          events = [];
+          const localPasteUnchanged = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4c, expectedText: "hello", markerToken: "tok-unv-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const localPasteUnchangedEvents = events.slice();
+          events = [];
+          const remotePasteUnchanged = JSON.parse(runProd(SCRIPTS.remote, {{textB64: "aGVsbG8=", markerToken: "tok-unv-ssh", delayMs: 10, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const remotePasteUnchangedEvents = events.slice();
+          activeProc.elem = fieldA;
+          const cc4d = seedClipboard("tok-ok-local");
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = fieldAApplied; }};
+          const localPasteApplied = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc4d, expectedText: "hello", markerToken: "tok-ok-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const localPasteAppliedEvents = events.slice();
+
+          // 5. Clipboard replaced DURING checkTargetFocus() -> ownership_changed BEFORE Cmd+V in both local AND remote paste!
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: fieldA, win: winA}};
+          const raceWin = Object.assign({{}}, winA, {{
+            attributes: {{
+              byName: (n) => {{
+                if (n === "AXTitle") {{
+                  uniqPb.clearContents;
+                  uniqPb.setStringForType("foreign-stolen", $.NSPasteboardTypeString);
+                }}
+                return winA.attributes.byName(n);
+              }}
+            }}
+          }});
+          const raceField = Object.assign({{}}, fieldA, {{
+            attributes: {{
+              byName: (n) => (n === "AXWindow" ? makeAttr(raceWin, false) : fieldA.attributes.byName(n))
+            }}
+          }});
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: raceField, win: raceWin}};
+          const cc5 = seedClipboard("tok-race-local");
+          events = [];
+          const localFocusRace = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc5, markerToken: "tok-race-local", expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const localFocusRaceEvents = events.slice();
+
+          events = [];
+          const remoteFocusRace = JSON.parse(runProd(SCRIPTS.remote, {{textB64: "aGVsbG8=", markerToken: "tok-race-ssh", delayMs: 10, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", expectedFocus: prepA.focus, requireEditableFocus: true, submitReturn: true}}));
+          const remoteFocusRaceEvents = events.slice();
+
+          // 6. Browser address & search Cmd+L reject AXWebArea inputs (comment + top in-page Search); chat rejects group title and accepts AXTextArea
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: commentArea, win: winA}};
+          const prepBrowserComment = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Safari", fieldHint: "search", isBrowser: true, isSubmit: true, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", allowTerminalGroup: false}}));
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: topWebSearch, win: winA}};
+          const prepBrowserTopWeb = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Safari", fieldHint: "address", isBrowser: true, isSubmit: true, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", allowTerminalGroup: false}}));
+          activeProc = {{name: "WeChat", bundleIdentifier: "com.tencent.xinWeChat", unixId: 6006, elem: searchField, win: winA}};
+          const prepChatSearch = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "WeChat", fieldHint: "chat", isBrowser: false, isSubmit: false, expectedAppNames: ["WeChat"], expectedPid: 6006, expectedBundleID: "com.tencent.xinWeChat", allowTerminalGroup: false}}));
+          activeProc = {{name: "WeChat", bundleIdentifier: "com.tencent.xinWeChat", unixId: 6006, elem: groupTitleField, win: winA}};
+          const prepChatTitle = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "WeChat", fieldHint: "chat", isBrowser: false, isSubmit: false, expectedAppNames: ["WeChat"], expectedPid: 6006, expectedBundleID: "com.tencent.xinWeChat", allowTerminalGroup: false}}));
+          activeProc = {{name: "WeChat", bundleIdentifier: "com.tencent.xinWeChat", unixId: 6006, elem: chatComposer, win: winA}};
+          const prepChatOk = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "WeChat", fieldHint: "chat", isBrowser: false, isSubmit: false, expectedAppNames: ["WeChat"], expectedPid: 6006, expectedBundleID: "com.tencent.xinWeChat", allowTerminalGroup: false}}));
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: browserTabSearch, win: winA}};
+          const prepBrowserTabSearch = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Safari", fieldHint: "address", isBrowser: true, isSubmit: true, expectedAppNames: ["Safari"], expectedPid: 2002, expectedBundleID: "com.apple.Safari", allowTerminalGroup: false}}));
+          activeProc = {{name: "WeChat", bundleIdentifier: "com.tencent.xinWeChat", unixId: 6006, elem: unlabeledBioArea, win: winA}};
+          const prepChatBio = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "WeChat", fieldHint: "chat", isBrowser: false, isSubmit: false, expectedAppNames: ["WeChat"], expectedPid: 6006, expectedBundleID: "com.tencent.xinWeChat", allowTerminalGroup: false}}));
+          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: unlabeledBioArea, win: winA}};
+          const prepBodyBio = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "body", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+          activeProc = {{name: "Notes", bundleIdentifier: "com.apple.Notes", unixId: 1001, elem: notesBodyArea, win: winA}};
+          const prepBodyOk = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Notes", fieldHint: "body", isBrowser: false, isSubmit: false, expectedAppNames: ["Notes"], expectedPid: 1001, expectedBundleID: "com.apple.Notes", allowTerminalGroup: false}}));
+
+          // 7. Spotlight rejected when Safari is frontmost even though Spotlight AX element exists
+          activeProc = {{name: "Safari", bundleIdentifier: "com.apple.Safari", unixId: 2002, elem: fieldA, win: winA}};
+          const prepSpotlightBg = JSON.parse(runProd(SCRIPTS.prepare, {{isSpotlight: true}}));
+          const cc6 = seedClipboard("tok-sp-bg");
+          events = [];
+          const pasteSpotlightBg = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc6, markerToken: "tok-sp-bg", expectedAppNames: ["Spotlight"], requireSpotlightFocus: true, requireEditableFocus: true, submitReturn: true}}));
+          const pasteSpotlightBgEvents = events.slice();
+
+          // 8. Terminal split-pane binding: identifiable pane submits same-pane move, while shared outer ancestor & moved no-parent abort Return; stationary no-parent succeeds
+          activeProc = {{name: "Orca", bundleIdentifier: "com.stablyai.orca", unixId: 3003, elem: orcaPane1Start, win: winA}};
+          const prepOrca1 = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Orca", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", allowTerminalGroup: false}}));
+          const cc7 = seedClipboard("tok-orca-same");
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = orcaPane1Moved; }};
+          const orcaSamePaneSubmit = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc7, expectedText: "hello", markerToken: "tok-orca-same", expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", expectedFocus: prepOrca1.focus, requireEditableFocus: true, submitReturn: true}}));
+          const orcaSamePaneEvents = events.slice();
+
+          activeProc.elem = orcaPane1Start;
+          const cc8 = seedClipboard("tok-orca-split");
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = orcaPane2Moved; }};
+          const orcaSplitSwitch = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc8, markerToken: "tok-orca-split", expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", expectedFocus: prepOrca1.focus, requireEditableFocus: true, submitReturn: true}}));
+          const orcaSplitSwitchEvents = events.slice();
+
+          activeProc.elem = sharedPane1Caret;
+          const prepShared = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Orca", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", allowTerminalGroup: false}}));
+          const cc9 = seedClipboard("tok-orca-shared");
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = sharedPane2Caret; }};
+          const orcaSharedAncestorSwitch = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc9, markerToken: "tok-orca-shared", expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", expectedFocus: prepShared.focus, requireEditableFocus: true, submitReturn: true}}));
+          const orcaSharedAncestorEvents = events.slice();
+
+          activeProc.elem = noParentStart;
+          const prepNoParent = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Orca", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", allowTerminalGroup: false}}));
+          const cc10 = seedClipboard("tok-np-stay");
+          events = [];
+          const orcaNoParentStationary = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc10, markerToken: "tok-np-stay", expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", expectedFocus: prepNoParent.focus, requireEditableFocus: true, submitReturn: true}}));
+          activeProc.elem = noParentStart;
+          const cc12 = seedClipboard("tok-np-move");
+          events = [];
+          onNextPaste = () => {{ activeProc.elem = noParentMoved; }};
+          const orcaNoParentMoved = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc12, markerToken: "tok-np-move", expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", expectedFocus: prepNoParent.focus, requireEditableFocus: true, submitReturn: true}}));
+
+          activeProc.elem = unreadablePaneCaret;
+          const prepUnreadable = JSON.parse(runProd(SCRIPTS.prepare, {{appName: "Orca", fieldHint: "", isBrowser: false, isSubmit: false, expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", allowTerminalGroup: false}}));
+          const cc13 = seedClipboard("tok-unreadable");
+          events = [];
+          const orcaUnreadablePaneSubmit = JSON.parse(runProd(SCRIPTS.paste, {{expectedChangeCount: cc13, markerToken: "tok-unreadable", expectedAppNames: ["Orca"], expectedPid: 3003, expectedBundleID: "com.stablyai.orca", expectedFocus: prepUnreadable.focus, requireEditableFocus: true, submitReturn: true}}));
+          const orcaUnreadablePaneEvents = events.slice();
+
+          return JSON.stringify({{
+            prepAOk: prepA.ok,
+            switchBeforePaste,
+            switchBeforePasteEvents,
+            switchBeforeReturn,
+            switchBeforeReturnEvents,
+            prepReadonly,
+            pasteReadonly,
+            prepVsTerm,
+            pasteVsTerm,
+            pasteVsTermEvents,
+            prepPlainGroup,
+            prepNewNotCreated,
+            prepNonBrowserSearchFail,
+            prepNonBrowserAddressFail,
+            prepNewOk: prepNewOk.ok,
+            prepNonBrowserSearchOk: prepNonBrowserSearchOk.ok,
+            localPasteUnchanged,
+            localPasteUnchangedEvents,
+            remotePasteUnchanged,
+            remotePasteUnchangedEvents,
+            localPasteApplied,
+            localPasteAppliedEvents,
+            localFocusRace,
+            localFocusRaceEvents,
+            remoteFocusRace,
+            remoteFocusRaceEvents,
+            prepBrowserComment,
+            prepBrowserTopWeb,
+            prepChatSearch,
+            prepChatTitle,
+            prepChatOk: prepChatOk.ok,
+            prepBrowserTabSearch,
+            prepChatBio,
+            prepBodyBio,
+            prepBodyOk: prepBodyOk.ok,
+            prepSpotlightBg,
+            pasteSpotlightBg,
+            pasteSpotlightBgEvents,
+            orcaSamePaneSubmit,
+            orcaSamePaneEvents,
+            orcaSplitSwitch,
+            orcaSplitSwitchEvents,
+            orcaSharedAncestorSwitch,
+            orcaSharedAncestorEvents,
+            orcaNoParentStationary,
+            orcaNoParentMoved,
+            orcaUnreadablePaneIdentifiable: prepUnreadable.focus ? prepUnreadable.focus.paneIdentifiable : null,
+            orcaUnreadablePaneSubmit,
+            orcaUnreadablePaneEvents,
+          }});
+        }})()
+        """
+        proc = subprocess.run(
+            [device_fleet.OSASCRIPT_BIN, "-l", "JavaScript", "-e", jxa_harness],
+            capture_output=True, text=True, timeout=10.0, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+        if res.get("sandboxUnavailable"):
+            self.skipTest("NSPasteboard.pasteboardWithUniqueName unavailable in restricted macOS sandbox")
+        self.assertTrue(res["prepAOk"])
+        self.assertEqual(res["switchBeforePaste"], {"pasted": False, "reason": "focus_changed"})
+        self.assertEqual(res["switchBeforePasteEvents"], [])
+        self.assertEqual(res["switchBeforeReturn"], {"pasted": True, "submitted": False, "reason": "focus_changed"})
+        self.assertEqual(res["switchBeforeReturnEvents"], ["ks:v"])
+        self.assertFalse(res["prepReadonly"]["ok"])
+        self.assertEqual(res["pasteReadonly"], {"pasted": False, "reason": "focus_changed"})
+        self.assertTrue(res["prepVsTerm"]["ok"])
+        self.assertEqual(res["prepVsTerm"]["surface"], "terminal")
+        self.assertEqual(res["pasteVsTerm"], {"pasted": True, "submitted": False, "reason": "paste_unverified"})
+        self.assertEqual(res["pasteVsTermEvents"], ["ks:v"])
+        self.assertFalse(res["prepPlainGroup"]["ok"])
+        self.assertEqual(res["prepNewNotCreated"], {"ok": False, "reason": "new_document_not_created"})
+        self.assertEqual(res["prepNonBrowserSearchFail"], {"ok": False, "reason": "search_field_not_focused"})
+        self.assertEqual(res["prepNonBrowserAddressFail"], {"ok": False, "reason": "unsupported_field"})
+        self.assertTrue(res["prepNewOk"])
+        self.assertTrue(res["prepNonBrowserSearchOk"])
+        self.assertEqual(res["localPasteUnchanged"], {"pasted": True, "submitted": False, "reason": "paste_unverified"})
+        self.assertEqual(res["localPasteUnchangedEvents"], ["ks:v"])
+        self.assertFalse(res["remotePasteUnchanged"]["submitted"])
+        self.assertEqual(res["remotePasteUnchanged"]["reason"], "paste_unverified")
+        self.assertEqual(res["remotePasteUnchangedEvents"], ["ks:v"])
+        self.assertEqual(res["localPasteApplied"], {"pasted": True, "submitted": True})
+        self.assertEqual(res["localPasteAppliedEvents"], ["ks:v", "kc:36"])
+        self.assertEqual(res["localFocusRace"], {"pasted": False, "reason": "ownership_changed"})
+        self.assertEqual(res["localFocusRaceEvents"], [])
+        self.assertEqual(res["remoteFocusRace"]["pasted"], False)
+        self.assertEqual(res["remoteFocusRace"]["submitted"], False)
+        self.assertEqual(res["remoteFocusRace"]["reason"], "ownership_changed")
+        self.assertEqual(res["remoteFocusRaceEvents"], [])
+        self.assertEqual(res["prepBrowserComment"], {"ok": False, "reason": "address_bar_not_focused"})
+        self.assertEqual(res["prepBrowserTopWeb"], {"ok": False, "reason": "address_bar_not_focused"})
+        self.assertEqual(res["prepChatSearch"], {"ok": False, "reason": "wrong_field_focused"})
+        self.assertEqual(res["prepChatTitle"], {"ok": False, "reason": "wrong_field_focused"})
+        self.assertTrue(res["prepChatOk"])
+        self.assertEqual(res["prepBrowserTabSearch"], {"ok": False, "reason": "address_bar_not_focused"})
+        self.assertEqual(res["prepChatBio"], {"ok": False, "reason": "wrong_field_focused"})
+        self.assertEqual(res["prepBodyBio"], {"ok": False, "reason": "wrong_field_focused"})
+        self.assertTrue(res["prepBodyOk"])
+        self.assertFalse(res["prepSpotlightBg"]["ok"])
+        self.assertEqual(res["pasteSpotlightBg"], {"pasted": False, "reason": "focus_changed"})
+        self.assertEqual(res["pasteSpotlightBgEvents"], [])
+        self.assertEqual(res["orcaSamePaneSubmit"], {"pasted": True, "submitted": True})
+        self.assertEqual(res["orcaSamePaneEvents"], ["ks:v", "kc:36"])
+        self.assertEqual(res["orcaSplitSwitch"], {"pasted": True, "submitted": False, "reason": "focus_changed"})
+        self.assertEqual(res["orcaSplitSwitchEvents"], ["ks:v"])
+        self.assertEqual(res["orcaSharedAncestorSwitch"], {"pasted": True, "submitted": False, "reason": "focus_changed"})
+        self.assertEqual(res["orcaSharedAncestorEvents"], ["ks:v"])
+        self.assertEqual(res["orcaNoParentStationary"], {"pasted": True, "submitted": False, "reason": "focus_changed"})
+        self.assertEqual(res["orcaNoParentMoved"], {"pasted": True, "submitted": False, "reason": "focus_changed"})
+        self.assertFalse(res["orcaUnreadablePaneIdentifiable"])
+        self.assertEqual(res["orcaUnreadablePaneSubmit"], {"pasted": True, "submitted": False, "reason": "focus_changed"})
+        self.assertEqual(res["orcaUnreadablePaneEvents"], ["ks:v"])
 
 
 if __name__ == "__main__":

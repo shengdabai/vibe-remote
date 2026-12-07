@@ -5,6 +5,7 @@ import VibeRemoteCore
 public final class HUDStateModel: ObservableObject {
     @Published public var isRecording: Bool = false
     @Published public var isHomeVoiceRecording: Bool = false
+    @Published public var isApprovalVoiceRecording: Bool = false
     @Published public var audioRMS: Double = 0
     @Published public var recordingDuration: Double = 0
     @Published public var armed: Bool = true
@@ -16,6 +17,7 @@ public final class HUDStateModel: ObservableObject {
     @Published public var approvalRemainingSeconds: Int = 0
     @Published public var approvalHoldReady: Bool = false
     @Published public var allowAllRemoteApprovals: Bool = true
+    @Published public var strictSafetyMode: Bool = false
     @Published public var controlTarget: RemoteControlTarget = .localMac
     @Published public var targetName: String = "未聚焦编码窗口"
 }
@@ -53,16 +55,18 @@ struct HUDOverlayView: View {
 
             if model.isRecording {
                 Text(
-                    model.isHomeVoiceRecording
-                        ? String(format: "正在听指令 %.1fs", model.recordingDuration)
-                        : String(format: "正在听写 %.1fs", model.recordingDuration)
+                    model.isApprovalVoiceRecording
+                        ? String(format: "正在听审批决策 %.1fs", model.recordingDuration)
+                        : (model.isHomeVoiceRecording
+                            ? String(format: "正在听指令 %.1fs", model.recordingDuration)
+                            : String(format: "正在听写 %.1fs", model.recordingDuration))
                 )
                 .font(.system(size: 12, weight: .semibold))
             } else if !model.armed {
                 Text("🔒 已锁定")
                     .font(.system(size: 12, weight: .semibold))
             } else if model.tuiArrowMode {
-                Text("↑↓ TUI · OK ↵")
+                Text("🎯 选项/审批 · OK ↵")
                     .font(.system(size: 12, weight: .bold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -185,15 +189,15 @@ struct HUDOverlayView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("G9N9N 按键速查（按任意确认/返回关闭）")
                     .font(.system(size: 11, weight: .bold))
-                Text("Mic：按住直接说话控电视/屏幕/空调/自定义设备，或对终端口述")
+                Text("审批：OK 批准 · Back 拒绝 · ↑↓←→ 选其他选项 · Mic 语音决策")
                     .font(.system(size: 11))
-                Text("OK：短按批全部终端请求或发草稿 · 长按≥0.8s随时批准当前终端 · Back：取消/Esc")
+                Text("终端/弹窗：长按 OK ≥0.8s 随时批准 · ←/→ 或 Netflix 切选项模式")
+                    .font(.system(size: 11))
+                Text("语音输入：光标在任意输入框即可听写；或说「去备忘录输入…」直达")
                     .font(.system(size: 11))
                 Text("Power：短按开关空调/主设备 · 长按开关电视 · 长按 Input：全屋设备面板")
                     .font(.system(size: 11))
-                Text("跨设备：Input→📱手机/💻电脑 接管手机或远程 Mac · 长按 Back 退回本机")
-                    .font(.system(size: 11))
-                Text("Home：切应用 · YouTube：预设草稿 · Netflix：TUI/设备模式切换")
+                Text("跨设备：Input→📱手机/💻电脑 接管手机或远程 Mac · 长按 Back 退回")
                     .font(.system(size: 11))
             }
         }
@@ -279,13 +283,16 @@ struct HUDOverlayView: View {
     }
 
     private func approvalHint(_ risk: ApprovalRiskLevel) -> String {
+        if !model.strictSafetyMode && (risk == .low || (model.allowAllRemoteApprovals && (risk == .elevated || risk == .destructive || risk == .unknown))) {
+            return "短按 OK 批准 · Back 拒绝 · ↑↓←→ 选其他选项 · Mic 语音决策"
+        }
         switch risk {
-        case .low: return "短按 OK 批准（长按亦可）· Back 拒绝"
-        case .elevated: return "长按 OK ≥0.8s 松开批准 · Back 拒绝"
+        case .low: return "短按 OK 批准 · Back 拒绝 · ↑↓←→ 选选项 · Mic 语音决策"
+        case .elevated: return "长按 OK ≥0.8s 松开批准 · Back 拒绝 · ↑↓←→ 选选项 · Mic 语音决策"
         case .destructive, .unknown:
             return model.allowAllRemoteApprovals
-                ? "高危确认：长按 OK ≥0.8s 松开批准 · Back 拒绝"
-                : "禁止遥控批准，请回键盘确认 · Back 可拒绝"
+                ? "高危确认：长按 OK ≥0.8s 松开批准 · Back 拒绝 · ↑↓←→ 选选项 · Mic 语音决策"
+                : "禁止遥控批准，请回键盘确认 · Back 可拒绝 · ↑↓ 选选项"
         }
     }
 }
@@ -315,7 +322,9 @@ public final class HUDPanelController {
 
     public func refresh(policy: ActionPolicyEngine, toast: String? = nil) {
         model.isRecording = policy.isRecording
-        model.isHomeVoiceRecording = (policy.activeVoiceSession?.destination == .homeVoice)
+        let dest = policy.activeVoiceSession?.destination
+        model.isHomeVoiceRecording = (dest == .homeVoice)
+        model.isApprovalVoiceRecording = (dest == .approvalDecision || dest == .tuiOptionDecision)
         model.armed = policy.armed
         model.tuiArrowMode = policy.tuiArrowMode
         model.workMode = policy.workMode
@@ -323,6 +332,7 @@ public final class HUDPanelController {
         model.pendingApprovalCount = policy.pendingApprovalQueue.count
         model.approvalHoldReady = policy.isApprovalHoldReady
         model.allowAllRemoteApprovals = policy.allowAllRemoteApprovals
+        model.strictSafetyMode = policy.strictSafetyMode
         model.controlTarget = policy.activeControlTarget
         if case .approval(let req) = policy.overlay {
             model.approvalRemainingSeconds = max(0, Int(ceil(req.expiresAt - ProcessInfo.processInfo.systemUptime)))
@@ -348,10 +358,17 @@ public final class HUDPanelController {
                 if policy.accessibilityTrusted,
                    let target = policy.currentTarget,
                    target.focusResolved,
-                   !target.isSecureField,
-                   let profile = policy.catalog[target.bundleID],
-                   profile.allowInteractiveLayerB {
-                    model.targetName = profile.displayName
+                   !target.isSecureField {
+                    if let profile = policy.catalog[target.bundleID], profile.allowInteractiveLayerB {
+                        model.targetName = profile.displayName
+                    } else if target.isEditableTextFocus {
+                        let appName = target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName
+                        model.targetName = "\(appName) · 可听写"
+                    } else if policy.homeVoiceAvailable {
+                        model.targetName = "自动 → 家庭语音"
+                    } else {
+                        model.targetName = target.appDisplayName.isEmpty ? "未聚焦编码窗口" : target.appDisplayName
+                    }
                 } else if policy.homeVoiceAvailable {
                     model.targetName = "自动 → 家庭语音"
                 } else {

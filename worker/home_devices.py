@@ -34,6 +34,8 @@ from typing import Any, Callable
 
 try:
     from .device_fleet import (
+        MAC_APP_ALIASES,
+        MAC_BROWSER_APPS,
         AndroidPhoneBackend,
         FleetError,
         IPhoneMirrorBackend,
@@ -53,6 +55,8 @@ try:
 except ImportError:  # Executed directly as script
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from device_fleet import (  # type: ignore
+        MAC_APP_ALIASES,
+        MAC_BROWSER_APPS,
         AndroidPhoneBackend,
         FleetError,
         IPhoneMirrorBackend,
@@ -324,6 +328,7 @@ class HomeDevicesController:
         )
         self.mac_backend = MacComputerBackend(
             run=run,
+            sleep=sleep,
             captures_dir=captures_dir or (state_path.parent / "captures"),
         )
         self.iphone_backend = IPhoneMirrorBackend(run=run, sleep=sleep)
@@ -1494,6 +1499,8 @@ class HomeDevicesController:
         swing: str | None = None,
         app: str | None = None,
         text: str | None = None,
+        field: str | None = None,
+        submit: bool = False,
     ) -> dict[str, Any]:
         if target == "control_target":
             if op != "switch":
@@ -1537,7 +1544,16 @@ class HomeDevicesController:
         if target in computers:
             cfg = computers[target]
             try:
-                return self.mac_backend.execute(target, cfg, op, app=app, text=text, value=value)
+                return self.mac_backend.execute(
+                    target,
+                    cfg,
+                    op,
+                    app=app,
+                    text=text,
+                    value=value,
+                    field=field,
+                    submit=submit,
+                )
             except FleetError as exc:
                 raise DeviceError(exc.speech) from exc
         if target in ("primary", "secondary", "local_all", "remote_mac"):
@@ -1794,6 +1810,143 @@ class HomeDevicesController:
 
         return []
 
+    def _local_computer_id(self) -> str | None:
+        computers = self.config.get("computers") or {}
+        for cid, cfg in computers.items():
+            if str((cfg or {}).get("backend") or "local").lower() == "local":
+                return str(cid)
+        return None
+
+    def _is_local_mac_active(self, active_target: str | None) -> bool:
+        if active_target in (None, "", "local", "local_mac", "__probe__"):
+            return True
+        local_id = self._local_computer_id()
+        return bool(local_id and active_target == local_id)
+
+    def _resolve_local_mac_app_alias(self, raw_app: str) -> tuple[str, str] | None:
+        cleaned = re.sub(r"[\s，,。!！?？、~～]+", "", (raw_app or "").strip()).lower()
+        if not cleaned:
+            return None
+        if self._match_fleet_target(cleaned) is not None:
+            return None
+        if any(w in cleaned for w in ("电视", "空调", "屏幕", "显示器", "横屏", "竖屏", "手机")):
+            return None
+        local_id = self._local_computer_id()
+        computers = self.config.get("computers") or {}
+        custom_apps: dict[str, str] = {}
+        if local_id and isinstance(computers.get(local_id), dict):
+            for k, v in ((computers[local_id].get("apps") or {})).items():
+                custom_apps[re.sub(r"\s+", "", str(k)).lower()] = str(v)
+        merged_aliases: dict[str, str] = {re.sub(r"\s+", "", k).lower(): v for k, v in MAC_APP_ALIASES.items()}
+        merged_aliases.update(custom_apps)
+        if cleaned in merged_aliases:
+            return merged_aliases[cleaned], cleaned
+        return None
+
+    def _parse_local_app_input_clause(
+        self,
+        raw_clause: str,
+        active_target: str | None,
+    ) -> tuple[bool, tuple[str, str, dict[str, Any]] | None]:
+        if not self._is_local_mac_active(active_target):
+            return (False, None)
+        local_id = self._local_computer_id()
+        if not local_id:
+            return (False, None)
+        stripped = raw_clause.lstrip(" \t\r\n").rstrip(" \t")
+        if not stripped:
+            return (False, None)
+
+        m = re.match(
+            r"^(?:请|帮我|帮|麻烦|我要|我想|先|现在|直接|再)*"
+            r"(?:去|到|在|用|打开|开启|切到|切换到|进入)\s*"
+            r"(?P<target>[A-Za-z0-9\u4e00-\u9fff ._-]{1,28}?)"
+            r"(?:\s*(?:里|里面|中|上|应用|软件|app))?"
+            r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
+            r"[ \t]*(?P<field>新建一条|新建笔记|新建备忘录|新建|地址栏|搜索栏|搜索框|输入框|聊天框|对话框|正文|里|里面|中|上)?"
+            r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
+            r"\s*(?P<verb>输入文字|打字输入|输入|打字|写入|写下|记下|记录|记一下|记个|写上|写|填上|填入|填写|发消息说|发送|搜一下|搜索|搜)"
+            r"(?P<sep>[ \t]*[:：,，][ \t]*|[ \t]*)(?P<body>.*)$",
+            stripped,
+            flags=re.I | re.S,
+        )
+        if not m:
+            return (False, None)
+        raw_target = (m.group("target") or "").strip()
+        field_raw = (m.group("field") or "").strip()
+        verb = (m.group("verb") or "").strip().lower()
+        sep = m.group("sep") or ""
+        body = (m.group("body") or "").strip()
+        if not body:
+            return (False, None)
+        if verb == "输入" and not sep and body.startswith("法"):
+            return (False, None)
+        has_explicit_colon = (":" in sep) or ("：" in sep)
+        if not has_explicit_colon:
+            stripped_tail = stripped.rstrip(" \t\r\n。.!！~～")
+            stripped_tail_lower = re.sub(r"[\s，,。!！?？、~～]+", "", stripped_tail).lower()
+            if (
+                ("?" in stripped_tail)
+                or ("？" in stripped_tail)
+                or ("还是" in stripped_tail_lower)
+                or self._is_question_or_negation(stripped_tail, stripped_tail_lower)
+                or re.search(
+                    r"(?:吗|么|呢|可以吗|好吗|行吗|可以不可以|可不可以|行不行|好不好|要不要|能不能|是不是|对不对)$",
+                    stripped_tail_lower,
+                )
+            ):
+                return (False, None)
+        else:
+            prefix_part = stripped[: m.start("sep")]
+            prefix_cleaned_lower = re.sub(r"[\s，,。!！?？、~～]+", "", prefix_part).lower()
+            if self._is_question_or_negation(prefix_part, prefix_cleaned_lower):
+                return (False, None)
+
+        # Strip optional field suffix embedded inside target when regex matched greedily/lazily
+        for f_tok in ("新建一条", "新建笔记", "新建备忘录", "新建", "地址栏", "搜索栏", "搜索框", "输入框", "聊天框", "对话框", "正文"):
+            if raw_target.endswith(f_tok) and len(raw_target) > len(f_tok):
+                raw_target = raw_target[: -len(f_tok)].strip()
+                if not field_raw:
+                    field_raw = f_tok
+                break
+        raw_target = re.sub(r"(?:里|里面|中|上|的)+$", "", raw_target).strip()
+
+        resolved = self._resolve_local_mac_app_alias(raw_target)
+        if not resolved:
+            return (False, None)
+        app_name, _ = resolved
+
+        is_search_verb = verb in ("搜一下", "搜索", "搜")
+        if is_search_verb and app_name not in MAC_BROWSER_APPS and app_name != "Spotlight":
+            return (False, None)
+        if verb == "发送" and not field_raw and app_name not in ("WeChat", "Feishu", "Lark", "Messages", "Slack", "Telegram"):
+            return (False, None)
+
+        body = re.sub(r"^(?:一条|个|一下)?\s*[:：,，]?\s*", "", body) if verb in ("记一下", "记个") else body
+        body = body.strip()
+        if not body:
+            return (False, None)
+
+        field_code: str | None = None
+        if field_raw in ("新建", "新建一条", "新建笔记", "新建备忘录"):
+            field_code = "new"
+        elif field_raw == "地址栏":
+            field_code = "address"
+        elif field_raw in ("搜索栏", "搜索框"):
+            field_code = "search"
+        elif field_raw in ("聊天框", "对话框"):
+            field_code = "chat"
+        elif field_raw == "正文":
+            field_code = "body"
+
+        submit = is_search_verb
+        kwargs: dict[str, Any] = {"app": app_name, "text": body}
+        if field_code:
+            kwargs["field"] = field_code
+        if submit:
+            kwargs["submit"] = True
+        return (True, (local_id, "app_input_text", kwargs))
+
     _CLAUSE_BOUNDARY_RE = re.compile(
         r"(?:(?<=[！？!?])[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将)?|"
         r"[，,;；。\n]+(?:[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再去|再来|再将))?|"
@@ -1886,9 +2039,51 @@ class HomeDevicesController:
             cleaned_l,
         ) or re.search(r"(?<![特分告识区])别(?=[开关打调升降低切退锁息亮截点滑回进停静换设按发播暂])", cleaned_l):
             return True
-        if (raw_stripped.endswith(("?", "？")) or re.search(r"吗$", normalized_lower)) and not is_status_query:
+        if (
+            raw_stripped.endswith(("?", "？"))
+            or re.search(r"(?:吗|么|呢|行不行|好不好|要不要|可以不可以|可不可以|能不能|是不是|对不对)$", cleaned_l)
+            or re.search(r"(?:可以不可以|可不可以|行不行|好不好)", cleaned_l)
+        ) and not is_status_query:
             return True
         return False
+
+    def _is_empty_local_app_input(self, text: str) -> bool:
+        raw = (text or "").lstrip(" \t\r\n").rstrip(" \t")
+        if not raw:
+            return False
+        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
+        m = re.match(
+            r"^(?:请|帮我|帮|麻烦|我要|我想|先|现在|直接|再)*"
+            r"(?:去|到|在|用|打开|开启|切到|切换到|进入)\s*"
+            r"(?P<target>[A-Za-z0-9\u4e00-\u9fff ._-]{1,28}?)"
+            r"(?:\s*(?:里|里面|中|上|应用|软件|app))?"
+            r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
+            r"[ \t]*(?P<field>新建一条|新建笔记|新建备忘录|新建|地址栏|搜索栏|搜索框|输入框|聊天框|对话框|正文|里|里面|中|上)?"
+            r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
+            r"\s*(?P<verb>输入文字|打字输入|输入|打字|写入|写下|记下|记录|记一下|记个|写上|写|填上|填入|填写|发消息说|发送|搜一下|搜索|搜)"
+            r"[ \t]*[:：,，][ \t\r\n]*$",
+            stripped_prefix,
+            flags=re.I,
+        )
+        if not m:
+            return False
+        raw_target = (m.group("target") or "").strip()
+        for f_tok in ("新建一条", "新建笔记", "新建备忘录", "新建", "地址栏", "搜索栏", "搜索框", "输入框", "聊天框", "对话框", "正文"):
+            if raw_target.endswith(f_tok) and len(raw_target) > len(f_tok):
+                raw_target = raw_target[: -len(f_tok)].strip()
+                break
+        raw_target = re.sub(r"(?:里|里面|中|上|的)+$", "", raw_target).strip()
+        return self._resolve_local_mac_app_alias(raw_target) is not None
+
+    def _split_app_input_tail(self, stripped_prefix: str) -> tuple[str, str] | None:
+        for m in self._CLAUSE_BOUNDARY_RE.finditer(stripped_prefix):
+            head = stripped_prefix[: m.start()].strip()
+            tail = stripped_prefix[m.end() :].lstrip(" \t\r\n").rstrip(" \t")
+            if not head or not tail:
+                continue
+            if self._is_empty_local_app_input(tail) or self._parse_local_app_input_clause(tail, None)[0]:
+                return (head, tail)
+        return None
 
     def _parse_single_clause(
         self,
@@ -1900,6 +2095,9 @@ class HomeDevicesController:
         active_target: str | None = None,
     ) -> list[tuple[str, str, dict[str, Any]]]:
         effective_raw = raw_clause or lower
+        is_app_in, app_in_cmd = self._parse_local_app_input_clause(effective_raw, active_target)
+        if is_app_in and app_in_cmd is not None:
+            return [app_in_cmd]
         is_lit, lit_cmd = self._parse_literal_input_clause(effective_raw, active_target)
         if is_lit:
             return [lit_cmd] if lit_cmd is not None else []
@@ -1990,7 +2188,18 @@ class HomeDevicesController:
             if res:
                 return res
 
-        # 2c. Standalone local Mac window voice commands
+        # 2c. Standalone local Mac open-app ("打开备忘录" / "切换到微信") & window voice commands
+        if self._is_local_mac_active(active_target):
+            m_open_local = re.match(
+                r"^(?:打开|开启|启动|切到|切换到|进入|去)(?P<app>[A-Za-z0-9._\u4e00-\u9fff]+)$",
+                lower,
+            )
+            if m_open_local:
+                resolved = self._resolve_local_mac_app_alias(m_open_local.group("app"))
+                local_id = self._local_computer_id()
+                if resolved and local_id:
+                    return [(local_id, "open_app", {"app": resolved[0]})]
+
         if any(w in lower for w in ("左屏", "右屏", "窗口全屏", "切换屏幕焦点")):
             local_id = "local_mac" if "local_mac" in (self.config.get("computers") or {}) else next(iter(self.config.get("computers") or {}), "")
             if local_id:
@@ -2095,6 +2304,29 @@ class HomeDevicesController:
             return []
         stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
 
+        if self._is_empty_local_app_input(stripped_prefix):
+            return []
+
+        is_app_in, app_in_cmd = self._parse_local_app_input_clause(stripped_prefix, active_target)
+        if is_app_in and app_in_cmd is not None:
+            return [app_in_cmd]
+
+        app_tail = self._split_app_input_tail(stripped_prefix)
+        if app_tail is not None:
+            head_raw, tail_raw = app_tail
+            if self._is_empty_local_app_input(tail_raw):
+                return []
+            head_cmds = self.parse_voice_commands(head_raw, active_target=active_target)
+            provisional = active_target
+            for t, op, kw in head_cmds:
+                if t == "control_target" and op == "switch":
+                    nxt = str(kw.get("text") or "local")
+                    provisional = nxt if self._is_valid_remote_input_target(nxt) else None
+            app_ok, tail_cmd = self._parse_local_app_input_clause(tail_raw, provisional)
+            if not app_ok or tail_cmd is None:
+                return []
+            return list(head_cmds) + [tail_cmd]
+
         is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
         if is_lit:
             return [lit_cmd] if lit_cmd is not None else []
@@ -2114,6 +2346,20 @@ class HomeDevicesController:
                 if t == "control_target" and op == "switch":
                     nxt = str(kw.get("text") or "local")
                     provisional = nxt if self._is_valid_remote_input_target(nxt) else None
+            local_id = self._local_computer_id()
+            if (
+                self._is_local_mac_active(provisional)
+                and local_id
+                and len(head_cmds) >= 1
+                and head_cmds[-1][0] == local_id
+                and head_cmds[-1][1] == "open_app"
+            ):
+                app_name = str(head_cmds[-1][2].get("app") or "").strip()
+                lit_ok_local, tail_local = self._parse_literal_input_clause(lit_raw, "__probe__")
+                if lit_ok_local and tail_local is not None and app_name:
+                    body_text = str(tail_local[2].get("text") or "").strip()
+                    if body_text:
+                        return list(head_cmds[:-1]) + [(local_id, "app_input_text", {"app": app_name, "text": body_text})]
             lit_ok, tail_cmd = self._parse_literal_input_clause(lit_raw, provisional)
             if not lit_ok or tail_cmd is None:
                 return []
@@ -2232,7 +2478,10 @@ class HomeDevicesController:
         if not raw:
             return None
         stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
-        if self._is_empty_literal_input(stripped_prefix):
+        if self._is_empty_literal_input(stripped_prefix) or self._is_empty_local_app_input(stripped_prefix):
+            return "要输入的文本为空"
+        app_tail = self._split_app_input_tail(stripped_prefix)
+        if app_tail is not None and self._is_empty_local_app_input(app_tail[1]):
             return "要输入的文本为空"
         is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
         if is_lit and lit_cmd is None:
@@ -2434,6 +2683,8 @@ def main(argv: list[str] | None = None) -> int:
     p_act.add_argument("--fan", default=None)
     p_act.add_argument("--swing", default=None)
     p_act.add_argument("--app", default=None)
+    p_act.add_argument("--field", default=None)
+    p_act.add_argument("--submit", action="store_true")
     p_act.add_argument("--text", default=None)
     p_act.add_argument("--text-stdin", action="store_true")
 
@@ -2473,6 +2724,8 @@ def main(argv: list[str] | None = None) -> int:
                     swing=args.swing,
                     app=args.app,
                     text=act_text,
+                    field=args.field,
+                    submit=args.submit,
                 )
                 print(json.dumps(res, ensure_ascii=False))
                 return 0

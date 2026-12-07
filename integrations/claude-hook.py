@@ -377,27 +377,31 @@ def verify_connected_peer_uid(sock: socket.socket) -> bool:
         return False
 
 
-def format_source_output(decision: str, source: str) -> dict | None:
+def format_source_output(decision: str, source: str, message: str | None = None) -> dict | None:
     if decision not in ("allow", "deny"):
         return None
+    msg = re.sub(r"[\x00-\x1f\x7f]", " ", (message or "")).strip()[:2000]
     if source in ("claude", "codex"):
+        decision_obj: dict[str, str] = {"behavior": decision}
+        if decision == "deny" and msg:
+            decision_obj["message"] = msg
         return {
             "hookSpecificOutput": {
                 "hookEventName": "PermissionRequest",
-                "decision": {
-                    "behavior": decision,
-                },
+                "decision": decision_obj,
             }
         }
     if source == "agy":
         return {
             "decision": decision,
-            "reason": f"{'Approved' if decision == 'allow' else 'Denied'} via VibeRemote G9N9N",
+            "reason": msg or f"{'Approved' if decision == 'allow' else 'Denied'} via VibeRemote G9N9N",
         }
     if source == "cursor":
-        return {
-            "permission": decision,
-        }
+        out: dict[str, str] = {"permission": decision}
+        if decision == "deny" and msg:
+            out["user_message"] = msg
+            out["agent_message"] = msg
+        return out
     return None
 
 
@@ -512,6 +516,10 @@ def request_remote_decision(
         hook_mode=mode,
         timeout_seconds=timeout_seconds,
     )
+    if wire_req.get("tool_name") == "AskUserQuestion":
+        if source == "agy":
+            return {"decision": "ask", "reason": "Interactive question handled in terminal"}
+        return None
     request_id = wire_req["request_id"]
 
     if not verify_socket_ownership(socket_path):
@@ -553,7 +561,9 @@ def request_remote_decision(
             return agy_ask
         if decision == "allow" and strict_keyboard_only and risk not in ("low", "elevated"):
             return {"decision": "force_ask", "reason": "High-risk/unknown tool requires keyboard confirmation"} if source == "agy" else None
-        return format_source_output(decision, source)
+        raw_message = resp.get("message")
+        message = raw_message if isinstance(raw_message, str) else None
+        return format_source_output(decision, source, message=message)
     except (OSError, json.JSONDecodeError):
         return agy_ask
     finally:
