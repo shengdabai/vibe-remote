@@ -144,6 +144,10 @@ public struct TargetSnapshot: Equatable, Sendable {
     public let focusedElementFingerprint: String
     public let focusResolved: Bool
     public let isSecureField: Bool
+    public let isEditableTextFocus: Bool
+    public let isTerminalInput: Bool
+    public let appDisplayName: String
+    public let windowID: UInt32?
 
     public init(
         bundleID: String,
@@ -151,7 +155,11 @@ public struct TargetSnapshot: Equatable, Sendable {
         windowTitle: String = "",
         focusedElementFingerprint: String = "",
         focusResolved: Bool = true,
-        isSecureField: Bool = false
+        isSecureField: Bool = false,
+        isEditableTextFocus: Bool? = nil,
+        isTerminalInput: Bool = false,
+        appDisplayName: String = "",
+        windowID: UInt32? = nil
     ) {
         self.bundleID = bundleID
         self.pid = pid
@@ -159,14 +167,78 @@ public struct TargetSnapshot: Equatable, Sendable {
         self.focusedElementFingerprint = focusedElementFingerprint
         self.focusResolved = focusResolved
         self.isSecureField = isSecureField
+        if let explicitEditable = isEditableTextFocus {
+            self.isEditableTextFocus = explicitEditable
+        } else {
+            let role = focusedElementFingerprint.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            self.isEditableTextFocus = focusResolved && !isSecureField && (isTerminalInput || role == "AXTextArea" || role == "AXTextField" || role == "AXSearchField")
+        }
+        self.isTerminalInput = isTerminalInput
+        self.appDisplayName = appDisplayName
+        self.windowID = windowID
     }
 
     public func matchesSurface(_ other: TargetSnapshot) -> Bool {
         bundleID == other.bundleID
             && pid == other.pid
+            && windowID == other.windowID
             && windowTitle == other.windowTitle
             && focusedElementFingerprint == other.focusedElementFingerprint
             && focusResolved == other.focusResolved
+    }
+
+    public func matchesInputElement(_ other: TargetSnapshot) -> Bool {
+        guard focusResolved,
+              other.focusResolved,
+              !focusedElementFingerprint.isEmpty,
+              !other.focusedElementFingerprint.isEmpty else {
+            return false
+        }
+        return bundleID == other.bundleID
+            && pid == other.pid
+            && windowID == other.windowID
+            && focusedElementFingerprint == other.focusedElementFingerprint
+    }
+
+    public func matchesSameBoundControl(_ other: TargetSnapshot) -> Bool {
+        guard bundleID == other.bundleID,
+              pid == other.pid,
+              windowID == other.windowID else {
+            return false
+        }
+        if !focusedElementFingerprint.isEmpty || !other.focusedElementFingerprint.isEmpty {
+            return matchesInputElement(other)
+        }
+        return focusResolved == other.focusResolved
+    }
+
+    public func matchesLiveExecutionTarget(
+        _ live: TargetSnapshot?,
+        frontmostBundleID: String?,
+        frontmostPID: Int32?,
+        requireResolvedFocus: Bool = true,
+        requireSameElement: Bool = true
+    ) -> Bool {
+        guard frontmostBundleID == bundleID,
+              frontmostPID == pid,
+              let live,
+              live.bundleID == bundleID,
+              live.pid == pid,
+              !live.isSecureField else {
+            return false
+        }
+        if requireResolvedFocus && !live.focusResolved {
+            return false
+        }
+        if let expectedWid = windowID {
+            guard let liveWid = live.windowID, liveWid == expectedWid else {
+                return false
+            }
+        }
+        if requireSameElement && focusResolved && !focusedElementFingerprint.isEmpty {
+            return live.matchesInputElement(self)
+        }
+        return true
     }
 }
 
@@ -242,6 +314,33 @@ public enum RemoteWorkMode: String, Codable, Sendable {
 public enum VoiceSessionDestination: String, Codable, Sendable {
     case codingDraft
     case homeVoice
+    case approvalDecision
+    case tuiOptionDecision
+}
+
+public enum NavKey: Equatable, Sendable {
+    case up
+    case down
+    case left
+    case right
+    case tab
+    case digit(Int)
+}
+
+public enum ApprovalVoiceIntent: Equatable, Sendable {
+    case approve
+    case deny
+    case selectOption(Int)
+    case switchToOptions
+    case customDecision(String)
+}
+
+public enum StandaloneVoiceControlCommand: Equatable, Sendable {
+    case confirm
+    case cancel
+    case selectOption(Int)
+    case arrow(ScrollDirection)
+    case reply(String)
 }
 
 public struct HomeQuickActionItem: Equatable, Codable, Sendable {
@@ -391,12 +490,23 @@ public struct StagedDraft: Equatable, Sendable {
     public let text: String
     public let target: TargetSnapshot
     public let insertedAt: TimeInterval
+    public let appGeneration: UInt64
+    public let elementGeneration: UInt64
 
-    public init(token: String, text: String, target: TargetSnapshot, insertedAt: TimeInterval) {
+    public init(
+        token: String,
+        text: String,
+        target: TargetSnapshot,
+        insertedAt: TimeInterval,
+        appGeneration: UInt64 = 1,
+        elementGeneration: UInt64 = 1
+    ) {
         self.token = token
         self.text = text
         self.target = target
         self.insertedAt = insertedAt
+        self.appGeneration = appGeneration
+        self.elementGeneration = elementGeneration
     }
 }
 
@@ -406,24 +516,59 @@ public struct PendingDraftInsertion: Equatable, Sendable {
     public let target: TargetSnapshot
     public let focusGeneration: UInt64
     public let displayName: String
+    public let appGeneration: UInt64
+    public let elementGeneration: UInt64
+
+    public init(
+        token: String,
+        text: String,
+        target: TargetSnapshot,
+        focusGeneration: UInt64,
+        displayName: String,
+        appGeneration: UInt64 = 1,
+        elementGeneration: UInt64 = 1
+    ) {
+        self.token = token
+        self.text = text
+        self.target = target
+        self.focusGeneration = focusGeneration
+        self.displayName = displayName
+        self.appGeneration = appGeneration
+        self.elementGeneration = elementGeneration
+    }
 }
 
 public struct VoiceSessionAuthorization: Equatable, Sendable {
     public let sessionID: String
     public let target: TargetSnapshot
     public let focusGeneration: UInt64
+    public let appGeneration: UInt64
+    public let elementGeneration: UInt64
     public let destination: VoiceSessionDestination
+    public let approvalRequestID: String?
+    public let tuiArrowModeAtStart: Bool
+    public let tuiModeGeneration: UInt64
 
     public init(
         sessionID: String,
         target: TargetSnapshot,
         focusGeneration: UInt64,
-        destination: VoiceSessionDestination = .codingDraft
+        appGeneration: UInt64 = 1,
+        elementGeneration: UInt64 = 1,
+        destination: VoiceSessionDestination = .codingDraft,
+        approvalRequestID: String? = nil,
+        tuiArrowModeAtStart: Bool = false,
+        tuiModeGeneration: UInt64 = 1
     ) {
         self.sessionID = sessionID
         self.target = target
         self.focusGeneration = focusGeneration
+        self.appGeneration = appGeneration
+        self.elementGeneration = elementGeneration
         self.destination = destination
+        self.approvalRequestID = approvalRequestID
+        self.tuiArrowModeAtStart = tuiArrowModeAtStart
+        self.tuiModeGeneration = tuiModeGeneration
     }
 }
 
@@ -438,8 +583,10 @@ public enum PolicyEffect: Equatable, Sendable {
     case sendCtrlC(target: TargetSnapshot)
     case scroll(direction: ScrollDirection, target: TargetSnapshot, useTerminalScrollbackBinding: Bool)
     case arrowKey(direction: ScrollDirection, target: TargetSnapshot)
+    case navKey(key: NavKey, target: TargetSnapshot)
     case switchApp(bundleID: String)
     case resolveApproval(requestID: String, decision: ApprovalDecision)
+    case resolveApprovalWithMessage(requestID: String, decision: ApprovalDecision, message: String)
     case passthroughApproval(requestID: String)
     case homeVoicePrewarm
     case homeVoiceAsk(text: String, audible: Bool)
@@ -528,11 +675,14 @@ public final class ActionPolicyEngine {
     public private(set) var overlay: OverlayMode = .none
     public private(set) var tuiArrowMode: Bool = false
     public private(set) var tuiArrowExpiresAt: TimeInterval?
+    public private(set) var tuiModeGeneration: UInt64 = 1
     public private(set) var stagedDraft: StagedDraft?
+    public private(set) var lastCommittedDraftToken: String?
     public private(set) var pendingDraftInsertion: PendingDraftInsertion?
     public private(set) var currentTarget: TargetSnapshot?
     public private(set) var focusGeneration: UInt64 = 1
     public private(set) var appGeneration: UInt64 = 1
+    public private(set) var elementGeneration: UInt64 = 1
     public private(set) var runningSwitchableApps: [AppSurfaceProfile] = []
     public private(set) var cannedPrompts: [CannedPromptItem] = CannedPromptItem.defaults
     public private(set) var homeQuickActions: [HomeQuickActionItem] = HomeQuickActionItem.defaults
@@ -545,6 +695,50 @@ public final class ActionPolicyEngine {
     private var boundApprovalDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64, elevatedThresholdMet: Bool)?
     private var boundApprovalBackDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64)?
     private var boundDirectConfirmDown: (target: TargetSnapshot, source: InputSourceKind, gestureGen: UInt64, appGen: UInt64, thresholdMet: Bool)?
+    private var tuiArrowBoundTarget: (bundleID: String, pid: Int32, windowID: UInt32?, boundElement: TargetSnapshot?)?
+
+    private func setTuiArrowMode(_ enabled: Bool, expiresAt: TimeInterval? = nil, boundTarget: TargetSnapshot? = nil, bindElement: Bool = false) {
+        if tuiArrowMode != enabled {
+            tuiModeGeneration &+= 1
+        }
+        tuiArrowMode = enabled
+        tuiArrowExpiresAt = enabled ? expiresAt : nil
+        if enabled {
+            if let t = boundTarget ?? currentTarget {
+                tuiArrowBoundTarget = (t.bundleID, t.pid, t.windowID, bindElement ? t : nil)
+            } else {
+                tuiArrowBoundTarget = nil
+            }
+        } else {
+            tuiArrowBoundTarget = nil
+        }
+    }
+
+    private func matchesTuiBoundTarget(_ target: TargetSnapshot) -> Bool {
+        guard activeControlTarget == .localMac, workMode != .homeVoice, target.focusResolved else {
+            return false
+        }
+        if let bound = tuiArrowBoundTarget {
+            guard target.bundleID == bound.bundleID
+                && target.pid == bound.pid
+                && target.windowID == bound.windowID else {
+                return false
+            }
+            if let boundElem = bound.boundElement {
+                return target.matchesInputElement(boundElem)
+            }
+        }
+        return true
+    }
+
+    public func consumeLastCommittedDraftToken() -> String? {
+        defer { lastCommittedDraftToken = nil }
+        return lastCommittedDraftToken
+    }
+
+    public var hasActiveDirectConfirmHold: Bool {
+        boundDirectConfirmDown != nil
+    }
 
     public var isApprovalHoldReady: Bool {
         (boundApprovalDown?.elevatedThresholdMet == true) || (boundDirectConfirmDown?.thresholdMet == true)
@@ -582,9 +776,9 @@ public final class ActionPolicyEngine {
         for queued in pendingApprovalQueue {
             effects.append(.passthroughApproval(requestID: queued.requestID))
         }
-        tuiArrowMode = false
-        tuiArrowExpiresAt = nil
+        setTuiArrowMode(false)
         stagedDraft = nil
+        lastCommittedDraftToken = nil
         pendingDraftInsertion = nil
         boundApprovalDown = nil
         boundApprovalBackDown = nil
@@ -592,6 +786,8 @@ public final class ActionPolicyEngine {
         pendingApprovalQueue.removeAll()
         overlay = .none
         focusGeneration &+= 1
+        appGeneration &+= 1
+        elementGeneration &+= 1
         _ = cancelAllVoiceSessions(into: &effects)
         effects.append(.showToast(message: "🔒 已锁定遥控器"))
         effects.append(.updateHUD)
@@ -614,9 +810,9 @@ public final class ActionPolicyEngine {
             effects.append(.passthroughApproval(requestID: queued.requestID))
         }
         _ = cancelAllVoiceSessions(into: &effects)
-        tuiArrowMode = false
-        tuiArrowExpiresAt = nil
+        setTuiArrowMode(false)
         stagedDraft = nil
+        lastCommittedDraftToken = nil
         pendingDraftInsertion = nil
         boundDirectConfirmDown = nil
         boundApprovalDown = nil
@@ -625,6 +821,7 @@ public final class ActionPolicyEngine {
         overlay = .none
         focusGeneration &+= 1
         appGeneration &+= 1
+        elementGeneration &+= 1
         effects.append(.showToast(message: toast))
         effects.append(.updateHUD)
         return PolicyResult(effects: effects)
@@ -636,10 +833,19 @@ public final class ActionPolicyEngine {
             .sorted { $0.displayName < $1.displayName }
 
         let appChanged: Bool
+        let windowChanged: Bool
+        let sameInputElement: Bool
+        let sameBoundControl: Bool
         if let prev = currentTarget, let next = target {
             appChanged = (prev.bundleID != next.bundleID) || (prev.pid != next.pid)
+            windowChanged = (prev.windowID != next.windowID)
+            sameInputElement = prev.matchesInputElement(next)
+            sameBoundControl = prev.matchesSameBoundControl(next)
         } else {
             appChanged = (currentTarget != nil) || (target != nil)
+            windowChanged = appChanged
+            sameInputElement = (currentTarget == nil) && (target == nil)
+            sameBoundControl = sameInputElement
         }
 
         let changed: Bool
@@ -656,16 +862,26 @@ public final class ActionPolicyEngine {
 
         if changed {
             focusGeneration &+= 1
-            if appChanged {
-                appGeneration &+= 1
+            if appChanged || windowChanged || !sameBoundControl {
+                if appChanged {
+                    appGeneration &+= 1
+                }
                 boundDirectConfirmDown = nil
             }
+            if !sameInputElement {
+                elementGeneration &+= 1
+                stagedDraft = nil
+                lastCommittedDraftToken = nil
+                pendingDraftInsertion = nil
+            }
             var effects: [PolicyEffect] = []
-            // Preserve in-flight modal approval holds and same-app direct-confirm holds across terminal window-title spinner updates.
+            // Preserve in-flight modal approval holds, same-control direct-confirm holds, and same-element title updates.
             let preserveHoldAcrossTitleChange: Bool
             if case .approval = overlay {
                 preserveHoldAcrossTitleChange = true
-            } else if overlay == .none && boundDirectConfirmDown != nil && !appChanged {
+            } else if overlay == .none && boundDirectConfirmDown != nil && sameBoundControl {
+                preserveHoldAcrossTitleChange = true
+            } else if !appChanged && sameInputElement {
                 preserveHoldAcrossTitleChange = true
             } else {
                 preserveHoldAcrossTitleChange = false
@@ -673,24 +889,29 @@ public final class ActionPolicyEngine {
             if !preserveHoldAcrossTitleChange {
                 effects.append(.invalidateActiveGestures)
             }
-            stagedDraft = nil
-            pendingDraftInsertion = nil
-            if tuiArrowMode {
-                tuiArrowMode = false
-                tuiArrowExpiresAt = nil
+            if (appChanged || windowChanged || (tuiArrowBoundTarget?.boundElement != nil && !sameInputElement)) && tuiArrowMode {
+                setTuiArrowMode(false)
                 effects.append(.updateHUD)
             }
-            let activeCoding = (activeVoiceSession?.destination == .codingDraft)
-            let hasPendingCoding = pendingTranscriptionSessions.values.contains { $0.destination == .codingDraft }
-            if activeCoding || hasPendingCoding {
-                if activeCoding {
-                    isRecording = false
-                    activeVoiceSession = nil
-                    effects.append(.stopVoiceCapture(cancel: true))
+            if !sameInputElement || appChanged || windowChanged {
+                let shouldCancelSession: (VoiceSessionAuthorization) -> Bool = { session in
+                    if session.destination == .codingDraft || session.destination == .tuiOptionDecision {
+                        return appChanged || windowChanged || !sameInputElement
+                    }
+                    return false
                 }
-                pendingTranscriptionSessions = pendingTranscriptionSessions.filter { $0.value.destination != .codingDraft }
-                effects.append(.showToast(message: "焦点已切换，录音已取消"))
-                effects.append(.updateHUD)
+                let activeShouldCancel = activeVoiceSession.map(shouldCancelSession) ?? false
+                let hasPendingToCancel = pendingTranscriptionSessions.values.contains(where: shouldCancelSession)
+                if activeShouldCancel || hasPendingToCancel {
+                    if activeShouldCancel {
+                        isRecording = false
+                        activeVoiceSession = nil
+                        effects.append(.stopVoiceCapture(cancel: true))
+                    }
+                    pendingTranscriptionSessions = pendingTranscriptionSessions.filter { !shouldCancelSession($0.value) }
+                    effects.append(.showToast(message: "焦点已切换，录音已取消"))
+                    effects.append(.updateHUD)
+                }
             }
             return PolicyResult(effects: effects)
         }
@@ -705,9 +926,9 @@ public final class ActionPolicyEngine {
             activeControlTarget = .localMac
             effects.append(.cancelPendingHomeVoice)
         }
-        tuiArrowMode = false
-        tuiArrowExpiresAt = nil
+        setTuiArrowMode(false)
         stagedDraft = nil
+        lastCommittedDraftToken = nil
         pendingDraftInsertion = nil
         boundDirectConfirmDown = nil
         if case .approval = overlay {
@@ -735,9 +956,9 @@ public final class ActionPolicyEngine {
         }
         var effects: [PolicyEffect] = [.cancelPendingDeviceControl, .invalidateActiveGestures]
         _ = cancelAllVoiceSessions(into: &effects)
-        tuiArrowMode = false
-        tuiArrowExpiresAt = nil
+        setTuiArrowMode(false)
         stagedDraft = nil
+        lastCommittedDraftToken = nil
         pendingDraftInsertion = nil
         boundDirectConfirmDown = nil
         if case .approval = overlay {
@@ -869,7 +1090,8 @@ public final class ActionPolicyEngine {
             return PolicyResult()
         }
 
-        // Clear any bound OK/Back press and cancel in-flight voice capture / pending Home Voice when an approval modal takes precedence!
+        // Clear any bound OK/Back press, stale tuiArrowMode, and cancel in-flight voice capture / pending Home Voice when an approval modal takes precedence!
+        setTuiArrowMode(false)
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         boundDirectConfirmDown = nil
@@ -917,10 +1139,9 @@ public final class ActionPolicyEngine {
         var effects: [PolicyEffect] = []
         var approvalExpired = false
         if tuiArrowMode, let exp = tuiArrowExpiresAt, now >= exp {
-            tuiArrowMode = false
-            tuiArrowExpiresAt = nil
+            setTuiArrowMode(false)
             effects.append(.invalidateActiveGestures)
-            effects.append(.showToast(message: "已自动退出 TUI 方向键模式"))
+            effects.append(.showToast(message: "已自动退出选项/审批导航模式"))
             effects.append(.updateHUD)
         }
         if case .approval(let req) = overlay, now >= req.expiresAt {
@@ -945,16 +1166,48 @@ public final class ActionPolicyEngine {
     }
 
     public func authorizeIncomingVoiceStreamResult() -> Result<VoiceSessionAuthorization, VoiceAuthorizationRejectReason> {
-        guard overlay == .none else { return .failure(.overlayActive) }
         guard !isRecording, activeVoiceSession == nil else { return .failure(.alreadyRecording) }
         guard armed else { return .failure(.locked) }
         guard !secureInputActive, currentTarget?.isSecureField != true else { return .failure(.secureInput) }
+
+        if case .approval(let req) = overlay {
+            guard qualificationTier == .native, clock() < req.expiresAt else {
+                return .failure(.overlayActive)
+            }
+            let session = VoiceSessionAuthorization(
+                sessionID: UUID().uuidString,
+                target: currentTarget ?? Self.homeVoiceTarget,
+                focusGeneration: focusGeneration,
+                appGeneration: appGeneration,
+                elementGeneration: elementGeneration,
+                destination: .approvalDecision,
+                approvalRequestID: req.requestID
+            )
+            isRecording = true
+            activeVoiceSession = session
+            return .success(session)
+        }
+
+        guard overlay == .none else { return .failure(.overlayActive) }
 
         let chosenDestination: VoiceSessionDestination
         let chosenTarget: TargetSnapshot
         if workMode != .codingOnly && activeControlTarget != .localMac && (deviceControlAvailable || homeVoiceAvailable) {
             chosenDestination = .homeVoice
             chosenTarget = Self.homeVoiceTarget
+        } else if activeControlTarget == .localMac && tuiArrowMode && workMode != .homeVoice {
+            guard accessibilityTrusted else { return .failure(.accessibilityRequired) }
+            if let editable = (verifiedAllowlistedTarget() ?? verifiedAnyEditableTextTarget()),
+               matchesTuiBoundTarget(editable) {
+                chosenDestination = .codingDraft
+                chosenTarget = editable
+            } else if let localTarget = verifiedAnyLocalAppTarget(),
+                      matchesTuiBoundTarget(localTarget) {
+                chosenDestination = .tuiOptionDecision
+                chosenTarget = localTarget
+            } else {
+                return .failure(.codingFocusUnresolved)
+            }
         } else {
             switch workMode {
             case .homeVoice:
@@ -963,11 +1216,13 @@ public final class ActionPolicyEngine {
                 chosenTarget = Self.homeVoiceTarget
             case .codingOnly:
                 guard accessibilityTrusted else { return .failure(.accessibilityRequired) }
-                guard let target = verifiedAllowlistedTarget() else { return .failure(.codingFocusUnresolved) }
+                guard let target = (verifiedAllowlistedTarget() ?? verifiedAnyEditableTextTarget()) else {
+                    return .failure(.codingFocusUnresolved)
+                }
                 chosenDestination = .codingDraft
                 chosenTarget = target
             case .auto:
-                if accessibilityTrusted, let target = verifiedAllowlistedTarget() {
+                if accessibilityTrusted, let target = (verifiedAllowlistedTarget() ?? verifiedAnyEditableTextTarget()) {
                     chosenDestination = .codingDraft
                     chosenTarget = target
                 } else if homeVoiceAvailable || deviceControlAvailable {
@@ -985,7 +1240,11 @@ public final class ActionPolicyEngine {
             sessionID: UUID().uuidString,
             target: chosenTarget,
             focusGeneration: focusGeneration,
-            destination: chosenDestination
+            appGeneration: appGeneration,
+            elementGeneration: elementGeneration,
+            destination: chosenDestination,
+            tuiArrowModeAtStart: tuiArrowMode,
+            tuiModeGeneration: tuiModeGeneration
         )
         isRecording = true
         activeVoiceSession = session
@@ -1023,8 +1282,129 @@ public final class ActionPolicyEngine {
         guard armed, !secureInputActive, currentTarget?.isSecureField != true else {
             return PolicyResult(effects: [.showToast(message: "遥控器已锁定或处于安全输入，草稿保留在浮窗")])
         }
+
+        if active.destination == .approvalDecision {
+            return handleApprovalVoiceDecision(session: active, rawText: rawText)
+        }
+
         guard overlay == .none else {
             return PolicyResult(effects: [.showToast(message: "审批/交互浮层激活中，已忽略延迟语音结果")])
+        }
+
+        let sameAppSession = (appGeneration == active.appGeneration)
+        let sameElementSession = sameAppSession && (elementGeneration == active.elementGeneration)
+
+        if activeControlTarget == .localMac,
+           active.tuiArrowModeAtStart,
+           tuiArrowMode,
+           active.tuiModeGeneration == tuiModeGeneration,
+           active.destination != .homeVoice,
+           accessibilityTrusted,
+           sameAppSession,
+           let boundCurrent = currentTarget,
+           boundCurrent.bundleID == active.target.bundleID,
+           boundCurrent.pid == active.target.pid,
+           !boundCurrent.isSecureField,
+           let cmd = Self.parseStandaloneApprovalOrOptionCommand(from: rawText) {
+            switch cmd {
+            case .confirm:
+                guard let target = verifiedAnyLocalAppTarget(),
+                      target.focusResolved,
+                      sameElementSession,
+                      target.matchesInputElement(active.target),
+                      matchesTuiBoundTarget(target) else {
+                    setTuiArrowMode(false)
+                    return PolicyResult(effects: [.showToast(message: "⚠️ 焦点已切换，已取消语音确认"), .updateHUD])
+                }
+                setTuiArrowMode(false)
+                stagedDraft = nil
+                lastCommittedDraftToken = nil
+                return PolicyResult(effects: [
+                    .invalidateActiveGestures,
+                    .sendConfirmReturn(target: target),
+                    .updateHUD
+                ])
+            case .cancel:
+                guard let target = verifiedAnyLocalAppTarget(),
+                      target.focusResolved,
+                      sameElementSession,
+                      target.matchesInputElement(active.target),
+                      matchesTuiBoundTarget(target) else {
+                    setTuiArrowMode(false)
+                    return PolicyResult(effects: [.showToast(message: "⚠️ 焦点已切换，已取消语音取消"), .updateHUD])
+                }
+                setTuiArrowMode(false)
+                return PolicyResult(effects: [
+                    .invalidateActiveGestures,
+                    .sendEscape(target: target),
+                    .showToast(message: "Esc 语音取消 → \(displayName(target))"),
+                    .updateHUD
+                ])
+            case .selectOption(let n):
+                guard let target = verifiedAnyLocalAppTarget(),
+                      target.focusResolved,
+                      sameElementSession,
+                      target.matchesInputElement(active.target),
+                      matchesTuiBoundTarget(target) else {
+                    setTuiArrowMode(false)
+                    return PolicyResult(effects: [.showToast(message: "⚠️ 焦点已切换，已取消选项选择"), .updateHUD])
+                }
+                tuiArrowExpiresAt = clock() + tuiArrowTimeoutSeconds
+                return PolicyResult(effects: [
+                    .invalidateActiveGestures,
+                    .navKey(key: .digit(n), target: target),
+                    .showToast(message: "🎯 已选第 \(n) 项 → \(displayName(target))"),
+                    .updateHUD
+                ])
+            case .arrow(let dir):
+                guard let target = verifiedAnyLocalAppTarget(),
+                      target.focusResolved,
+                      sameElementSession,
+                      target.matchesInputElement(active.target),
+                      matchesTuiBoundTarget(target) else {
+                    setTuiArrowMode(false)
+                    return PolicyResult(effects: [.showToast(message: "⚠️ 焦点已切换，已取消方向移动"), .updateHUD])
+                }
+                tuiArrowExpiresAt = clock() + tuiArrowTimeoutSeconds
+                return PolicyResult(effects: [
+                    .invalidateActiveGestures,
+                    .arrowKey(direction: dir, target: target),
+                    .showToast(message: "🎯 选项\(dir == .up ? "上移" : "下移") → \(displayName(target))"),
+                    .updateHUD
+                ])
+            case .reply(let body):
+                guard sameElementSession,
+                      let target = (verifiedAllowlistedTarget() ?? verifiedAnyEditableTextTarget()),
+                      target.matchesInputElement(active.target) else {
+                    return PolicyResult(effects: [.showToast(message: "⚠️ 输入焦点已变化或不可编辑，无法写入回复"), .updateHUD])
+                }
+                let isTerminal = (catalog[target.bundleID]?.isTerminal == true) || target.isTerminalInput
+                let cleanedBody = isTerminal
+                    ? TextSanitizer.sanitizeForTerminal(body)
+                    : TextSanitizer.sanitizeForDesktopComposer(body, allowMultiline: true)
+                guard !cleanedBody.isEmpty else {
+                    return PolicyResult(effects: [.showToast(message: "未检测到有效文本")])
+                }
+                stagedDraft = nil
+                let token = UUID().uuidString
+                pendingDraftInsertion = PendingDraftInsertion(
+                    token: token,
+                    text: cleanedBody,
+                    target: target,
+                    focusGeneration: focusGeneration,
+                    displayName: displayName(target),
+                    appGeneration: appGeneration,
+                    elementGeneration: elementGeneration
+                )
+                return PolicyResult(effects: [
+                    .insertDraft(token: token, text: cleanedBody, target: target),
+                    .updateHUD
+                ])
+            }
+        }
+
+        if active.destination == .tuiOptionDecision {
+            return PolicyResult(effects: [.showToast(message: "未识别到选项语音决策（请说批准 / 拒绝 / 选第几个）"), .updateHUD])
         }
 
         if active.destination == .homeVoice || targetAtStart.bundleID == Self.homeVoiceTarget.bundleID {
@@ -1052,20 +1432,26 @@ public final class ActionPolicyEngine {
             ])
         }
 
-        guard focusGeneration == focusGenerationAtStart,
-              focusGeneration == active.focusGeneration,
+        guard sameElementSession,
               let current = currentTarget,
-              current.matchesSurface(targetAtStart),
-              current.matchesSurface(active.target),
+              current.matchesInputElement(targetAtStart),
+              current.matchesInputElement(active.target),
               current.focusResolved,
-              !current.isSecureField,
-              let profile = catalog[current.bundleID],
-              profile.allowInteractiveLayerB else {
+              !current.isSecureField else {
             return PolicyResult(effects: [.showToast(message: "焦点已变化（未写入）：\(rawText)")])
         }
-        let cleaned = profile.isTerminal
-            ? TextSanitizer.sanitizeForTerminal(rawText)
-            : TextSanitizer.sanitizeForDesktopComposer(rawText, allowMultiline: true)
+        let profile = catalog[current.bundleID]
+        let allowedSurface = current.isEditableTextFocus || current.isTerminalInput
+        guard allowedSurface else {
+            return PolicyResult(effects: [.showToast(message: "焦点非可编辑文本（未写入）：\(rawText)")])
+        }
+        let isTerminal = (profile?.isTerminal == true) || current.isTerminalInput
+        let effectiveText = (active.destination == .codingDraft && activeControlTarget == .localMac && !active.tuiArrowModeAtStart)
+            ? (Self.extractDictateCommand(from: rawText) ?? rawText)
+            : rawText
+        let cleaned = isTerminal
+            ? TextSanitizer.sanitizeForTerminal(effectiveText)
+            : TextSanitizer.sanitizeForDesktopComposer(effectiveText, allowMultiline: true)
         guard !cleaned.isEmpty else {
             return PolicyResult(effects: [.showToast(message: "未检测到有效文本")])
         }
@@ -1078,12 +1464,126 @@ public final class ActionPolicyEngine {
             text: cleaned,
             target: current,
             focusGeneration: focusGeneration,
-            displayName: profile.displayName
+            displayName: displayName(current),
+            appGeneration: appGeneration,
+            elementGeneration: elementGeneration
         )
         return PolicyResult(effects: [
             .insertDraft(token: token, text: cleaned, target: current),
             .updateHUD
         ])
+    }
+
+    private func remoteApprovalPermission(for req: ApprovalRequest) -> (allowed: Bool, requiresHold: Bool, rejectToast: String) {
+        if req.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled {
+            return (false, false, "PreToolUse 审批已关闭")
+        }
+        switch req.risk {
+        case .low:
+            return (true, false, "")
+        case .elevated:
+            if !strictSafetyMode && allowAllRemoteApprovals {
+                return (true, false, "")
+            }
+            return (true, true, "请长按 OK ≥0.8s 后松开批准（\(req.toolName)）")
+        case .destructive, .unknown:
+            guard allowAllRemoteApprovals else {
+                return (false, false, "高危/未知操作禁止遥控批准，请回键盘确认")
+            }
+            if !strictSafetyMode {
+                return (true, false, "")
+            }
+            return (true, true, "高危/未知操作请长按 OK ≥0.8s 后松开批准（\(req.toolName)）")
+        }
+    }
+
+    private func handleApprovalVoiceDecision(session: VoiceSessionAuthorization, rawText: String) -> PolicyResult {
+        let now = clock()
+        guard case .approval(let req) = overlay,
+              req.requestID == session.approvalRequestID,
+              now < req.expiresAt,
+              qualificationTier == .native else {
+            return PolicyResult(effects: [.showToast(message: "审批请求已结束或过期，忽略语音决策"), .updateHUD])
+        }
+        guard let intent = Self.parseApprovalVoiceIntent(from: rawText) else {
+            return PolicyResult(effects: [.showToast(message: "未识别到明确语音决策（或为疑问句），请重试"), .updateHUD])
+        }
+        let perm = remoteApprovalPermission(for: req)
+        switch intent {
+        case .approve:
+            guard perm.allowed else {
+                if req.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled {
+                    boundApprovalDown = nil
+                    boundApprovalBackDown = nil
+                    overlay = .none
+                    _ = promoteNextApprovalIfNeeded(now: now)
+                    return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: perm.rejectToast), .updateHUD])
+                }
+                return PolicyResult(effects: [.showToast(message: perm.rejectToast), .updateHUD])
+            }
+            guard !perm.requiresHold else {
+                return PolicyResult(effects: [.showToast(message: "⚠️ 当前处于安全/长按模式，不可语音直接批准，\(perm.rejectToast)"), .updateHUD])
+            }
+            boundApprovalDown = nil
+            boundApprovalBackDown = nil
+            overlay = .none
+            _ = promoteNextApprovalIfNeeded(now: now)
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .resolveApproval(requestID: req.requestID, decision: .allow),
+                .updateHUD
+            ])
+        case .deny:
+            boundApprovalDown = nil
+            boundApprovalBackDown = nil
+            overlay = .none
+            _ = promoteNextApprovalIfNeeded(now: now)
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .resolveApproval(requestID: req.requestID, decision: .deny),
+                .updateHUD
+            ])
+        case .selectOption:
+            guard perm.allowed, !perm.requiresHold else {
+                let denyReason = perm.rejectToast.isEmpty ? "受安全限制不可遥控交还终端，请回键盘或按要求确认" : "受安全限制不可交还终端：\(perm.rejectToast)"
+                return PolicyResult(effects: [.showToast(message: denyReason), .updateHUD])
+            }
+            boundApprovalDown = nil
+            boundApprovalBackDown = nil
+            overlay = .none
+            _ = promoteNextApprovalIfNeeded(now: now)
+            setTuiArrowMode(false)
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .passthroughApproval(requestID: req.requestID),
+                .updateHUD
+            ])
+        case .switchToOptions:
+            guard perm.allowed, !perm.requiresHold else {
+                let denyReason = perm.rejectToast.isEmpty ? "受安全限制不可遥控交还终端，请回键盘或按要求确认" : "受安全限制不可交还终端：\(perm.rejectToast)"
+                return PolicyResult(effects: [.showToast(message: denyReason), .updateHUD])
+            }
+            boundApprovalDown = nil
+            boundApprovalBackDown = nil
+            overlay = .none
+            _ = promoteNextApprovalIfNeeded(now: now)
+            setTuiArrowMode(false)
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .passthroughApproval(requestID: req.requestID),
+                .updateHUD
+            ])
+        case .customDecision(let message):
+            boundApprovalDown = nil
+            boundApprovalBackDown = nil
+            overlay = .none
+            _ = promoteNextApprovalIfNeeded(now: now)
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .resolveApprovalWithMessage(requestID: req.requestID, decision: .deny, message: message),
+                .updateHUD
+            ])
+        }
     }
 
     /// Confirms whether a draft insertion actually succeeded in a verified surface before arming Return.
@@ -1097,7 +1597,7 @@ public final class ActionPolicyEngine {
             stagedDraft = nil
             if pastedUnconfirmed {
                 return PolicyResult(effects: [
-                    .showToast(message: "草稿已粘贴至 \(pending.displayName)（未确认回读，按 Netflix 切 TUI 或键盘回车发送）"),
+                    .showToast(message: "草稿已粘贴至 \(pending.displayName)（未确认回读，按 ←/→ 或 Netflix 选确认或键盘回车发送）"),
                     .updateHUD
                 ])
             }
@@ -1108,15 +1608,23 @@ public final class ActionPolicyEngine {
         }
 
         guard armed, !secureInputActive,
-              focusGeneration == pending.focusGeneration,
+              appGeneration == pending.appGeneration,
+              elementGeneration == pending.elementGeneration,
               let current = currentTarget,
-              current.matchesSurface(pending.target),
+              current.matchesInputElement(pending.target),
               !current.isSecureField else {
             stagedDraft = nil
             return PolicyResult(effects: [.showToast(message: "焦点已变化，未武装回车"), .updateHUD])
         }
 
-        stagedDraft = StagedDraft(token: token, text: pending.text, target: current, insertedAt: clock())
+        stagedDraft = StagedDraft(
+            token: token,
+            text: pending.text,
+            target: current,
+            insertedAt: clock(),
+            appGeneration: appGeneration,
+            elementGeneration: elementGeneration
+        )
         return PolicyResult(effects: [
             .showToast(message: "草稿已插入 \(pending.displayName)（按 OK 发送）"),
             .updateHUD
@@ -1189,7 +1697,7 @@ public final class ActionPolicyEngine {
             }
         } else if overlay == .none, button == .ok, activeControlTarget == .localMac {
             if isLayerBAllowed(source: source), armed, !secureInputActive,
-               let current = verifiedAllowlistedAppTarget() {
+               let current = verifiedAnyLocalAppTarget() {
                 boundDirectConfirmDown = (current, source, generation, appGeneration, false)
             } else {
                 boundDirectConfirmDown = nil
@@ -1387,11 +1895,10 @@ public final class ActionPolicyEngine {
                 return PolicyResult(effects: backEffects)
             }
             if tuiArrowMode {
-                tuiArrowMode = false
-                tuiArrowExpiresAt = nil
-                return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "已退出 TUI 方向键模式"), .updateHUD])
+                setTuiArrowMode(false)
+                return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "已退出选项/审批导航模式"), .updateHUD])
             }
-            guard let target = verifiedAllowlistedAppTarget() else { return PolicyResult() }
+            guard let target = verifiedAnyLocalAppTarget() else { return PolicyResult() }
             return PolicyResult(effects: [.sendEscape(target: target), .showToast(message: "Esc → \(displayName(target))")])
 
         case .home:
@@ -1404,41 +1911,66 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [.invalidateActiveGestures, .updateHUD])
 
         case .netflix:
-            guard verifiedAllowlistedAppTarget() != nil else {
-                return PolicyResult(effects: [.showToast(message: "当前不在支持的应用中")])
+            guard let target = verifiedAnyLocalAppTarget(), target.focusResolved else {
+                return PolicyResult(effects: [.showToast(message: "未检测到可核验的当前应用焦点")])
             }
-            tuiArrowMode.toggle()
-            tuiArrowExpiresAt = tuiArrowMode ? (clock() + tuiArrowTimeoutSeconds) : nil
-            let msg = tuiArrowMode ? "↑↓ TUI · OK ↵（15s 自动退出）" : "已切回滚动模式"
+            setTuiArrowMode(!tuiArrowMode, expiresAt: !tuiArrowMode ? (clock() + tuiArrowTimeoutSeconds) : nil, boundTarget: target, bindElement: true)
+            let msg = tuiArrowMode ? "🎯 选项/审批模式（↑↓←→选择 · OK确认 · Mic说决策 · Back退出）" : "已切回滚动模式"
             return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: msg), .updateHUD])
 
         case .left, .right:
-            return PolicyResult()
+            guard let target = verifiedAnyLocalAppTarget() else { return PolicyResult() }
+            let navKey: NavKey = (button == .left) ? .left : .right
+            if !tuiArrowMode {
+                setTuiArrowMode(true, expiresAt: clock() + tuiArrowTimeoutSeconds, boundTarget: target, bindElement: true)
+                return PolicyResult(effects: [
+                    .navKey(key: navKey, target: target),
+                    .showToast(message: "🎯 选项/审批模式（↑↓←→选择 · OK确认 · Mic说决策 · Back退出）"),
+                    .updateHUD
+                ])
+            }
+            guard matchesTuiBoundTarget(target) else {
+                setTuiArrowMode(false)
+                return PolicyResult(effects: [.showToast(message: "⚠️ 窗口已切换，已退出选项模式"), .updateHUD])
+            }
+            tuiArrowExpiresAt = clock() + tuiArrowTimeoutSeconds
+            return PolicyResult(effects: [.navKey(key: navKey, target: target)])
 
         case .up, .down:
             return handleUpDown(direction: button == .up ? .up : .down)
 
         case .ok:
-            if tuiArrowMode, let target = verifiedAllowlistedAppTarget() {
-                tuiArrowMode = false
-                tuiArrowExpiresAt = nil
+            if tuiArrowMode, let target = verifiedAnyLocalAppTarget() {
+                guard matchesTuiBoundTarget(target) else {
+                    setTuiArrowMode(false)
+                    stagedDraft = nil
+                    lastCommittedDraftToken = nil
+                    return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "⚠️ 窗口已切换，已取消选项确认"), .updateHUD])
+                }
+                setTuiArrowMode(false)
+                stagedDraft = nil
+                lastCommittedDraftToken = nil
                 return PolicyResult(effects: [
                     .invalidateActiveGestures,
                     .sendReturn(target: target),
-                    .showToast(message: "⏎ 已确认 → \(displayName(target))"),
                     .updateHUD
                 ])
             }
-            guard let target = verifiedAllowlistedTarget() else { return PolicyResult() }
-            if let draft = stagedDraft, draft.target.matchesSurface(target), (clock() - draft.insertedAt) <= draftReturnWindowSeconds {
+            if let target = (verifiedAllowlistedTarget() ?? verifiedAnyEditableTextTarget()),
+               let draft = stagedDraft,
+               draft.appGeneration == appGeneration,
+               draft.elementGeneration == elementGeneration,
+               draft.target.matchesInputElement(target),
+               (clock() - draft.insertedAt) <= draftReturnWindowSeconds {
                 stagedDraft = nil
+                lastCommittedDraftToken = draft.token
                 return PolicyResult(effects: [
                     .sendReturn(target: target),
-                    .showToast(message: "⏎ 已发送 → \(displayName(target))"),
                     .updateHUD
                 ])
             }
-            return PolicyResult(effects: [.showToast(message: "空闲态忽略短按 OK（长按 OK ≥0.8s 可直接批准当前终端）")])
+            guard verifiedAnyLocalAppTarget() != nil else { return PolicyResult() }
+            return PolicyResult(effects: [.showToast(message: "长按 OK ≥0.8s 直接批准；按 ←/→ 或 Netflix 选选项后短按 OK 确认")])
 
         default:
             return PolicyResult()
@@ -1473,14 +2005,13 @@ public final class ActionPolicyEngine {
                       threshold >= elevatedHoldRequiredSeconds else {
                     return PolicyResult(effects: [.showToast(message: "请在新请求出现后重新长按 OK ≥0.8s")])
                 }
-                let riskAllowed = (req.risk == .low || req.risk == .elevated)
-                    || (allowAllRemoteApprovals && (req.risk == .destructive || req.risk == .unknown))
-                if riskAllowed {
+                let perm = remoteApprovalPermission(for: req)
+                if perm.allowed {
                     boundApprovalDown = (bound.requestID, bound.source, bound.gestureGen, true)
                     return PolicyResult(effects: [.showToast(message: "✓ 已达长按阈值，松开 OK 即批准（\(req.toolName)）"), .updateHUD])
                 }
                 boundApprovalDown = nil
-                return PolicyResult(effects: [.showToast(message: "高危/未知操作禁止遥控批准，请在菜单栏开启全终端批准或回键盘确认"), .updateHUD])
+                return PolicyResult(effects: [.showToast(message: perm.rejectToast), .updateHUD])
             }
             return PolicyResult()
 
@@ -1501,9 +2032,9 @@ public final class ActionPolicyEngine {
         }
 
         if button == .ok && threshold >= elevatedHoldRequiredSeconds {
-            guard let current = verifiedAllowlistedAppTarget() else {
+            guard let current = verifiedAnyLocalAppTarget() else {
                 boundDirectConfirmDown = nil
-                return PolicyResult(effects: [.showToast(message: "当前窗口不在终端/编码白名单中（按 Home 切换窗口）"), .updateHUD])
+                return PolicyResult(effects: [.showToast(message: "未检测到可确认的应用窗口（或处于安全输入中）"), .updateHUD])
             }
             guard accessibilityTrusted else {
                 boundDirectConfirmDown = nil
@@ -1513,12 +2044,11 @@ public final class ActionPolicyEngine {
                   bound.source == source,
                   bound.gestureGen == generation,
                   bound.appGen == appGeneration,
-                  bound.target.bundleID == current.bundleID,
-                  bound.target.pid == current.pid else {
+                  bound.target.matchesSameBoundControl(current) else {
                 return PolicyResult(effects: [.showToast(message: "请重新长按 OK ≥0.8s 确认"), .updateHUD])
             }
             boundDirectConfirmDown = (bound.target, bound.source, bound.gestureGen, bound.appGen, true)
-            return PolicyResult(effects: [.showToast(message: "✓ 已达长按阈值，松开 OK 即向 \(displayName(current)) 发送回车批准"), .updateHUD])
+            return PolicyResult(effects: [.showToast(message: "✓ 已达长按阈值，松开 OK 即向 \(displayName(current)) 发送确认/批准"), .updateHUD])
         }
 
         if button == .input && threshold >= 0.75 {
@@ -1540,8 +2070,10 @@ public final class ActionPolicyEngine {
                   catalog[target.bundleID]?.isTerminal == true else {
                 return PolicyResult()
             }
-            tuiArrowMode = false
-            tuiArrowExpiresAt = nil
+            guard target.focusResolved else {
+                return PolicyResult(effects: [.showToast(message: "⚠️ 终端焦点未解析，已取消发送 Ctrl+C"), .updateHUD])
+            }
+            setTuiArrowMode(false)
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .sendCtrlC(target: target),
@@ -1562,13 +2094,11 @@ public final class ActionPolicyEngine {
             let bound = boundApprovalDown
             boundApprovalDown = nil
             boundApprovalBackDown = nil
-            let riskAllowed = (req.risk == .low || req.risk == .elevated)
-                || (allowAllRemoteApprovals && (req.risk == .destructive || req.risk == .unknown))
+            let perm = remoteApprovalPermission(for: req)
             guard qualificationTier == .native,
                   source == .iohid,
                   armed, !secureInputActive, currentTarget?.isSecureField != true,
-                  riskAllowed,
-                  !(req.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled),
+                  perm.allowed,
                   let bound,
                   bound.requestID == req.requestID,
                   bound.source == .iohid,
@@ -1583,7 +2113,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: req.requestID, decision: .allow),
-                .showToast(message: "✓ 已批准请求（\(req.toolName)）"),
                 .updateHUD
             ])
         }
@@ -1593,24 +2122,22 @@ public final class ActionPolicyEngine {
             guard armed, !secureInputActive,
                   accessibilityTrusted,
                   isLayerBAllowed(source: source),
-                  let current = verifiedAllowlistedAppTarget(),
+                  let current = verifiedAnyLocalAppTarget(),
                   let bound,
                   bound.thresholdMet,
                   bound.source == source,
                   bound.gestureGen == generation,
                   bound.appGen == appGeneration,
-                  bound.target.bundleID == current.bundleID,
-                  bound.target.pid == current.pid,
+                  bound.target.matchesSameBoundControl(current),
                   holdDuration >= elevatedHoldRequiredSeconds else {
                 return PolicyResult()
             }
-            tuiArrowMode = false
-            tuiArrowExpiresAt = nil
+            setTuiArrowMode(false)
             stagedDraft = nil
+            lastCommittedDraftToken = nil
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
-                .sendConfirmReturn(target: current),
-                .showToast(message: "⏎ 已批准确认 → \(displayName(current))"),
+                .sendConfirmReturn(target: bound.target),
                 .updateHUD
             ])
         }
@@ -1635,12 +2162,16 @@ public final class ActionPolicyEngine {
     }
 
     private func handleUpDown(direction: ScrollDirection) -> PolicyResult {
-        if tuiArrowMode, let target = verifiedAllowlistedAppTarget() {
+        if tuiArrowMode, let target = verifiedAnyLocalAppTarget() {
+            guard matchesTuiBoundTarget(target) else {
+                setTuiArrowMode(false)
+                return PolicyResult(effects: [.showToast(message: "⚠️ 窗口已切换，已退出选项模式"), .updateHUD])
+            }
             tuiArrowExpiresAt = clock() + tuiArrowTimeoutSeconds
             return PolicyResult(effects: [.arrowKey(direction: direction, target: target)])
         }
-        guard let target = verifiedAllowlistedAppTarget() else { return PolicyResult() }
-        let isTerminal = catalog[target.bundleID]?.isTerminal == true
+        guard let target = verifiedAnyLocalAppTarget() else { return PolicyResult() }
+        let isTerminal = (catalog[target.bundleID]?.isTerminal == true) || target.isTerminalInput
         return PolicyResult(effects: [
             .scroll(direction: direction, target: target, useTerminalScrollbackBinding: isTerminal)
         ])
@@ -1679,7 +2210,6 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .resolveApproval(requestID: request.requestID, decision: .deny),
-                .showToast(message: "✕ 已拒绝请求（\(request.toolName)）"),
                 .updateHUD
             ])
         case .ok:
@@ -1690,65 +2220,43 @@ public final class ActionPolicyEngine {
                   bound.gestureGen == generation else {
                 return PolicyResult(effects: [.showToast(message: "请在该审批出现后重新按下 OK")])
             }
-            switch request.risk {
-            case .low:
-                guard !(request.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled) else {
+            let perm = remoteApprovalPermission(for: request)
+            guard perm.allowed else {
+                if request.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled {
                     boundApprovalBackDown = nil
                     overlay = .none
                     _ = promoteNextApprovalIfNeeded(now: now)
-                    return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "PreToolUse 审批已关闭"), .updateHUD])
+                    return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: perm.rejectToast), .updateHUD])
                 }
-                boundApprovalBackDown = nil
-                overlay = .none
-                _ = promoteNextApprovalIfNeeded(now: now)
-                return PolicyResult(effects: [
-                    .invalidateActiveGestures,
-                    .resolveApproval(requestID: request.requestID, decision: .allow),
-                    .showToast(message: "✓ 已批准请求（\(request.toolName)）"),
-                    .updateHUD
-                ])
-            case .elevated:
-                if !strictSafetyMode && allowAllRemoteApprovals {
-                    guard !(request.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled) else {
-                        boundApprovalBackDown = nil
-                        overlay = .none
-                        _ = promoteNextApprovalIfNeeded(now: now)
-                        return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "PreToolUse 审批已关闭"), .updateHUD])
-                    }
-                    boundApprovalBackDown = nil
-                    overlay = .none
-                    _ = promoteNextApprovalIfNeeded(now: now)
-                    return PolicyResult(effects: [
-                        .invalidateActiveGestures,
-                        .resolveApproval(requestID: request.requestID, decision: .allow),
-                        .showToast(message: "✓ 已批准请求（\(request.toolName)）"),
-                        .updateHUD
-                    ])
-                }
-                return PolicyResult(effects: [.showToast(message: "请长按 OK ≥0.8s 后松开批准（\(request.toolName)）")])
-            case .destructive, .unknown:
-                if allowAllRemoteApprovals {
-                    if !strictSafetyMode {
-                        guard !(request.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled) else {
-                            boundApprovalBackDown = nil
-                            overlay = .none
-                            _ = promoteNextApprovalIfNeeded(now: now)
-                            return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "PreToolUse 审批已关闭"), .updateHUD])
-                        }
-                        boundApprovalBackDown = nil
-                        overlay = .none
-                        _ = promoteNextApprovalIfNeeded(now: now)
-                        return PolicyResult(effects: [
-                            .invalidateActiveGestures,
-                            .resolveApproval(requestID: request.requestID, decision: .allow),
-                            .showToast(message: "✓ 已批准请求（\(request.toolName)）"),
-                            .updateHUD
-                        ])
-                    }
-                    return PolicyResult(effects: [.showToast(message: "高危/未知操作请长按 OK ≥0.8s 后松开批准（\(request.toolName)）")])
-                }
-                return PolicyResult(effects: [.showToast(message: "高危/未知操作禁止遥控批准，请回键盘确认")])
+                return PolicyResult(effects: [.showToast(message: perm.rejectToast)])
             }
+            guard !perm.requiresHold else {
+                return PolicyResult(effects: [.showToast(message: perm.rejectToast)])
+            }
+            boundApprovalBackDown = nil
+            overlay = .none
+            _ = promoteNextApprovalIfNeeded(now: now)
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .resolveApproval(requestID: request.requestID, decision: .allow),
+                .updateHUD
+            ])
+        case .up, .down, .left, .right:
+            let perm = remoteApprovalPermission(for: request)
+            guard perm.allowed, !perm.requiresHold else {
+                let denyReason = perm.rejectToast.isEmpty ? "受安全限制不可遥控交还终端，请回键盘或按要求确认" : "受安全限制不可交还终端：\(perm.rejectToast)"
+                return PolicyResult(effects: [.showToast(message: denyReason), .updateHUD])
+            }
+            boundApprovalDown = nil
+            boundApprovalBackDown = nil
+            overlay = .none
+            _ = promoteNextApprovalIfNeeded(now: now)
+            setTuiArrowMode(false)
+            return PolicyResult(effects: [
+                .invalidateActiveGestures,
+                .passthroughApproval(requestID: request.requestID),
+                .updateHUD
+            ])
         default:
             return PolicyResult()
         }
@@ -1817,7 +2325,9 @@ public final class ActionPolicyEngine {
                 text: chosen.text,
                 target: target,
                 focusGeneration: focusGeneration,
-                displayName: profile.displayName
+                displayName: profile.displayName,
+                appGeneration: appGeneration,
+                elementGeneration: elementGeneration
             )
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
@@ -1945,13 +2455,14 @@ public final class ActionPolicyEngine {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let delimiters = CharacterSet(charactersIn: " \t,，:：!！?？、")
-        let trimSet = delimiters.union(.whitespacesAndNewlines)
 
         for directPrefix in ["输入文字", "打字输入", "帮我输入"] {
             if trimmed.hasPrefix(directPrefix) {
-                let rest = String(trimmed.dropFirst(directPrefix.count)).trimmingCharacters(in: trimSet)
-                if !rest.isEmpty {
-                    return rest
+                let after = trimmed.dropFirst(directPrefix.count)
+                let body = String(after.drop { ($0.unicodeScalars.first.map { delimiters.contains($0) } == true) || $0.isWhitespace })
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !body.isEmpty {
+                    return body
                 }
             }
         }
@@ -1961,9 +2472,169 @@ public final class ActionPolicyEngine {
             guard let firstScalar = rest.unicodeScalars.first, delimiters.contains(firstScalar) else {
                 continue
             }
-            let body = String(rest).trimmingCharacters(in: trimSet)
+            let body = String(rest.drop { ($0.unicodeScalars.first.map { delimiters.contains($0) } == true) || $0.isWhitespace })
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty {
                 return body
+            }
+        }
+        return nil
+    }
+
+    private static func containsQuestionMarker(_ raw: String) -> Bool {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "[\\s。.!！~～]+$", with: "", options: .regularExpression)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("?") || trimmed.contains("？") {
+            return true
+        }
+        let noSpace = trimmed
+            .replacingOccurrences(of: "[\\s，,。.!！~～:：、]+", with: "", options: .regularExpression)
+            .lowercased()
+        if noSpace.hasSuffix("吗") || noSpace.hasSuffix("么") || noSpace.hasSuffix("呢") {
+            return true
+        }
+        if noSpace.contains("还是") {
+            return true
+        }
+        if noSpace.range(of: "(?:行不行|好不好|要不要|可不可以|能不能|是不是|对不对|准不准|批不批|同不同意|允不允许|通不通过)", options: .regularExpression) != nil {
+            return true
+        }
+        if noSpace.range(of: "^(?:为什么|为啥|怎么|如何|是不是|能不能|可不可以|要不要|什么|哪里|哪个|几个)", options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func extractExplicitReplyBody(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let colonDelimiters = CharacterSet(charactersIn: ":：")
+        let softDelimiters = CharacterSet(charactersIn: " \t,，、")
+        let allowedStartDelimiters = colonDelimiters.union(softDelimiters)
+        for prefix in ["自定义决策", "其他决策", "其他意见", "告诉它", "决策", "回复"] {
+            guard lower.hasPrefix(prefix) else { continue }
+            let restStart = trimmed.index(trimmed.startIndex, offsetBy: prefix.count)
+            let rest = trimmed[restStart...]
+            guard let firstScalar = rest.unicodeScalars.first, allowedStartDelimiters.contains(firstScalar) else {
+                continue
+            }
+            let isColon = colonDelimiters.contains(firstScalar)
+            let afterLeading = rest.drop { allowedStartDelimiters.contains($0.unicodeScalars.first!) || $0.isWhitespace }
+            let body = String(afterLeading).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            if !isColon && (containsQuestionMarker(trimmed) || containsQuestionMarker(body)) {
+                return nil
+            }
+            return body
+        }
+        return nil
+    }
+
+    public static func parseApprovalVoiceIntent(from raw: String) -> ApprovalVoiceIntent? {
+        if let explicitBody = extractExplicitReplyBody(from: raw) {
+            let cleanedExplicit = TextSanitizer.sanitizeForTerminal(explicitBody)
+            return cleanedExplicit.isEmpty ? nil : .customDecision(cleanedExplicit)
+        }
+        guard !containsQuestionMarker(raw) else { return nil }
+        let cleaned = TextSanitizer.sanitizeForTerminal(raw)
+        guard !cleaned.isEmpty, !containsQuestionMarker(cleaned) else { return nil }
+        let stripped = cleaned
+            .replacingOccurrences(of: "[\\s，,。.!！?？、~～:：]+", with: "", options: .regularExpression)
+            .lowercased()
+        guard !stripped.isEmpty else { return nil }
+
+        let trimmedAction = stripped.replacingOccurrences(
+            of: "^(?:请|帮我|直接|点一下|点|点击)+",
+            with: "",
+            options: .regularExpression
+        )
+        let approveWords: Set<String> = [
+            "批准", "同意", "允许", "通过", "确认", "可以", "好的", "好", "执行", "继续",
+            "ok", "yes", "approve", "allow", "confirm"
+        ]
+        if approveWords.contains(trimmedAction) {
+            return .approve
+        }
+        let denyWords: Set<String> = [
+            "拒绝", "不同意", "取消", "不要", "不行", "算了", "阻止", "禁止",
+            "no", "deny", "reject", "cancel"
+        ]
+        if denyWords.contains(trimmedAction) {
+            return .deny
+        }
+        let switchOptionWords: Set<String> = [
+            "换个选项", "选其他", "其他选项", "看选项", "切到选项", "选择其他选项",
+            "交回终端", "交还终端", "回终端选", "回终端", "交回终端选选项", "交还终端选选项", "转回终端选选项"
+        ]
+        if switchOptionWords.contains(trimmedAction) {
+            return .switchToOptions
+        }
+        if let optionNum = parseOptionDigit(fromNormalized: stripped) {
+            return .selectOption(optionNum)
+        }
+        return nil
+    }
+
+    public static func parseStandaloneApprovalOrOptionCommand(from raw: String) -> StandaloneVoiceControlCommand? {
+        if let explicitBody = extractExplicitReplyBody(from: raw) {
+            return .reply(explicitBody)
+        }
+        guard !containsQuestionMarker(raw) else { return nil }
+        let cleaned = TextSanitizer.sanitizeForTerminal(raw)
+        guard !cleaned.isEmpty, !containsQuestionMarker(cleaned) else { return nil }
+        let stripped = cleaned
+            .replacingOccurrences(of: "[\\s，,。.!！?？、~～:：]+", with: "", options: .regularExpression)
+            .lowercased()
+        guard !stripped.isEmpty else { return nil }
+
+        let confirmWords: Set<String> = [
+            "批准", "同意批准", "确认批准", "允许执行", "点批准", "点允许", "点确认", "点同意"
+        ]
+        if confirmWords.contains(stripped) {
+            return .confirm
+        }
+        let cancelWords: Set<String> = [
+            "拒绝", "点拒绝", "取消操作", "不同意"
+        ]
+        if cancelWords.contains(stripped) {
+            return .cancel
+        }
+        if let optionNum = parseOptionDigit(fromNormalized: stripped) {
+            return .selectOption(optionNum)
+        }
+        if ["上一个", "上一个选项", "往上", "往上选", "向上", "向上选"].contains(stripped) {
+            return .arrow(.up)
+        }
+        if ["下一个", "下一个选项", "往下", "往下选", "向下", "向下选"].contains(stripped) {
+            return .arrow(.down)
+        }
+        return nil
+    }
+
+    private static func parseOptionDigit(fromNormalized stripped: String) -> Int? {
+        let zhDigits: [String: Int] = [
+            "1": 1, "一": 1,
+            "2": 2, "二": 2, "两": 2,
+            "3": 3, "三": 3,
+            "4": 4, "四": 4,
+            "5": 5, "五": 5,
+            "6": 6, "六": 6,
+            "7": 7, "七": 7,
+            "8": 8, "八": 8,
+            "9": 9, "九": 9,
+        ]
+        let patterns = [
+            "^(?:选|选择|点)?第([1-9一二两三四五六七八九])(?:个|项|个选项)?$",
+            "^(?:选项|选)([1-9一二两三四五六七八九])(?:个|项)?$"
+        ]
+        for pat in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat),
+               let match = regex.firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)),
+               match.numberOfRanges >= 2,
+               let range = Range(match.range(at: 1), in: stripped) {
+                return zhDigits[String(stripped[range])]
             }
         }
         return nil
@@ -1993,6 +2664,7 @@ public final class ActionPolicyEngine {
     private func verifiedAllowlistedTarget() -> TargetSnapshot? {
         guard let target = currentTarget,
               target.focusResolved,
+              (target.isEditableTextFocus || target.isTerminalInput),
               !target.isSecureField,
               let profile = catalog[target.bundleID],
               profile.allowInteractiveLayerB else {
@@ -2011,7 +2683,31 @@ public final class ActionPolicyEngine {
         return target
     }
 
+    private func verifiedAnyLocalAppTarget() -> TargetSnapshot? {
+        guard let target = currentTarget,
+              !secureInputActive,
+              !target.isSecureField else {
+            return nil
+        }
+        return target
+    }
+
+    private func verifiedAnyEditableTextTarget() -> TargetSnapshot? {
+        guard let target = currentTarget,
+              !secureInputActive,
+              target.focusResolved,
+              target.isEditableTextFocus,
+              !target.isSecureField else {
+            return nil
+        }
+        return target
+    }
+
     private func displayName(_ target: TargetSnapshot) -> String {
-        catalog[target.bundleID]?.displayName ?? target.bundleID
+        if let known = catalog[target.bundleID]?.displayName {
+            return known
+        }
+        let appName = target.appDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return appName.isEmpty ? target.bundleID : appName
     }
 }

@@ -4,6 +4,9 @@ import Carbon
 import Foundation
 import VibeRemoteCore
 
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 public enum DraftInsertionOutcome: Equatable, Sendable {
     case confirmedAX
     case pastedUnconfirmed
@@ -11,12 +14,101 @@ public enum DraftInsertionOutcome: Equatable, Sendable {
 }
 
 public final class TextInjector {
+    private static let ephemeralPasteType = NSPasteboard.PasteboardType("com.viberemote.ephemeral-paste")
     private let pasteLock = NSLock()
+    private let pinLock = NSLock()
+    private var pinnedElements: [String: (element: AXUIElement, windowID: UInt32?, bundleID: String, pid: pid_t)] = [:]
     private var clipboardTransactionSeq: UInt64 = 0
     private var preservedOriginalClipboard: [[NSPasteboard.PasteboardType: Data]]?
     private var activeTempPasteboardChangeCount: Int?
+    private var activeTempPasteboardToken: String?
+    private var failedRestoreChangeCount: Int?
+    private var manualAXEnabledPIDs: Set<pid_t> = []
+    private var manualAXLastFailTime: [pid_t: TimeInterval] = [:]
 
     public init() {}
+
+    public func resetManualAXCache() {
+        manualAXEnabledPIDs.removeAll()
+        manualAXLastFailTime.removeAll()
+    }
+
+    private func safeRoundedInt(_ value: CGFloat) -> Int? {
+        guard value.isFinite else { return nil }
+        return Int(exactly: value.rounded())
+    }
+
+    private func resolveWindowID(_ element: AXUIElement) -> UInt32? {
+        var wid: CGWindowID = 0
+        let err = _AXUIElementGetWindow(element, &wid)
+        guard err == .success, wid != 0 else { return nil }
+        return UInt32(wid)
+    }
+
+    private func formatRectGeometry(_ pt: CGPoint, _ sz: CGSize) -> String {
+        guard let x = safeRoundedInt(pt.x),
+              let y = safeRoundedInt(pt.y),
+              let w = safeRoundedInt(sz.width),
+              let h = safeRoundedInt(sz.height) else {
+            return "geom=na"
+        }
+        return "\(x),\(y),\(w),\(h)"
+    }
+
+    public func pinFocusedElement(forKey key: String, expectedTarget: TargetSnapshot) {
+        let liveCapture = captureCurrentTargetWithElement()
+        guard let snap = liveCapture.snapshot,
+              let elem = liveCapture.element,
+              snap.focusResolved,
+              !snap.isSecureField,
+              !isElementSecure(elem),
+              snap.bundleID == expectedTarget.bundleID,
+              snap.pid == expectedTarget.pid,
+              snap.windowID == expectedTarget.windowID,
+              snap.matchesSameBoundControl(expectedTarget) else {
+            return
+        }
+        pinLock.lock()
+        if pinnedElements.count >= 32 {
+            pinnedElements.removeAll()
+        }
+        pinnedElements[key] = (elem, snap.windowID, snap.bundleID, snap.pid)
+        pinLock.unlock()
+    }
+
+    public func verifyPinnedElement(forKey key: String, expectedTarget: TargetSnapshot, consume: Bool = false) -> Bool {
+        pinLock.lock()
+        let pinned = consume ? pinnedElements.removeValue(forKey: key) : pinnedElements[key]
+        pinLock.unlock()
+        guard let pinned,
+              !isSecureInputActive(),
+              hasAccessibilityPermission(prompt: false),
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.bundleIdentifier == expectedTarget.bundleID,
+              frontApp.processIdentifier == expectedTarget.pid else {
+            return false
+        }
+        let liveCapture = captureCurrentTargetWithElement()
+        guard let live = liveCapture.snapshot,
+              let liveElem = liveCapture.element,
+              live.focusResolved,
+              !live.isSecureField,
+              !isElementSecure(liveElem),
+              live.matchesSameBoundControl(expectedTarget),
+              pinned.bundleID == live.bundleID,
+              pinned.pid == live.pid,
+              pinned.windowID == live.windowID,
+              CFEqual(pinned.element, liveElem) else {
+            return false
+        }
+        return true
+    }
+
+    public func unpinElement(forKey key: String) {
+        pinLock.lock()
+        pinnedElements.removeValue(forKey: key)
+        pinLock.unlock()
+    }
 
     public func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
@@ -37,8 +129,11 @@ public final class TextInjector {
     }
 
     public func captureCurrentTargetWithElement() -> (snapshot: TargetSnapshot?, element: AXUIElement?, running: [String]) {
-        let running = NSWorkspace.shared.runningApplications
-            .compactMap { $0.bundleIdentifier }
+        let runningApps = NSWorkspace.shared.runningApplications
+        let running = runningApps.compactMap { $0.bundleIdentifier }
+        let runningPIDs = Set(runningApps.map { $0.processIdentifier })
+        manualAXEnabledPIDs = manualAXEnabledPIDs.intersection(runningPIDs)
+        manualAXLastFailTime = manualAXLastFailTime.filter { runningPIDs.contains($0.key) }
 
         guard let app = NSWorkspace.shared.frontmostApplication,
               let bundleID = app.bundleIdentifier else {
@@ -50,33 +145,155 @@ public final class TextInjector {
 
         var windowTitle = ""
         var windowResolved = false
+        var windowBoxKey = ""
+        var resolvedWindowID: UInt32?
         var windowObj: CFTypeRef?
+        func extractWindowMeta(_ win: AXUIElement) -> (title: String, boxKey: String, windowID: UInt32?) {
+            var titleObj: CFTypeRef?
+            var winIDObj: CFTypeRef?
+            var posObj: CFTypeRef?
+            var sizeObj: CFTypeRef?
+            let title = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleObj) == .success ? (titleObj as? String) : nil) ?? ""
+            let winIDAttr = (AXUIElementCopyAttributeValue(win, kAXIdentifierAttribute as CFString, &winIDObj) == .success ? (winIDObj as? String) : nil) ?? ""
+            let cgWid = resolveWindowID(win)
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            var hasPos = false
+            var hasSize = false
+            if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posObj) == .success,
+               let posVal = posObj, CFGetTypeID(posVal) == AXValueGetTypeID() {
+                hasPos = AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
+            }
+            if AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeObj) == .success,
+               let sizeVal = sizeObj, CFGetTypeID(sizeVal) == AXValueGetTypeID() {
+                hasSize = AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
+            }
+            let geom = (hasPos && hasSize) ? formatRectGeometry(pt, sz) : "geom=na"
+            let widTag = cgWid.map(String.init) ?? "nowid"
+            return (title, "\(widTag):\(winIDAttr)@\(geom)", cgWid)
+        }
         if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowObj) == .success,
            let win = windowObj {
             windowResolved = true
-            var titleObj: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win as! AXUIElement, kAXTitleAttribute as CFString, &titleObj) == .success,
-               let title = titleObj as? String {
-                windowTitle = title
+            let meta = extractWindowMeta(win as! AXUIElement)
+            windowTitle = meta.title
+            windowBoxKey = meta.boxKey
+            resolvedWindowID = meta.windowID
+        }
+
+        var elemObj: CFTypeRef?
+        var elemResult = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &elemObj)
+        if elemResult != .success && !manualAXEnabledPIDs.contains(pid) {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - (manualAXLastFailTime[pid] ?? -10.0) >= 2.0 {
+                let r1 = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                let r2 = AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                if r1 == .success || r2 == .success {
+                    elemObj = nil
+                    elemResult = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &elemObj)
+                    if !windowResolved {
+                        var retryWinObj: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &retryWinObj) == .success,
+                           let win = retryWinObj {
+                            windowResolved = true
+                            let meta = extractWindowMeta(win as! AXUIElement)
+                            windowTitle = meta.title
+                            windowBoxKey = meta.boxKey
+                            resolvedWindowID = meta.windowID
+                        }
+                    }
+                    if elemResult == .success && elemObj != nil {
+                        manualAXEnabledPIDs.insert(pid)
+                        manualAXLastFailTime.removeValue(forKey: pid)
+                    } else {
+                        manualAXLastFailTime[pid] = now
+                    }
+                } else {
+                    manualAXLastFailTime[pid] = now
+                }
             }
         }
 
         var elemFingerprint = ""
         var isSecureField = false
+        var isEditableTextFocus = false
+        var isTerminalInput = false
         var focusedElement: AXUIElement?
-        var elemObj: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &elemObj) == .success,
-           let elem = elemObj {
+        if elemResult == .success, let elem = elemObj {
             let axElem = elem as! AXUIElement
             focusedElement = axElem
+            if resolvedWindowID == nil {
+                resolvedWindowID = resolveWindowID(axElem)
+            }
             var roleObj: CFTypeRef?
             var subroleObj: CFTypeRef?
             var descObj: CFTypeRef?
+            var titleObj: CFTypeRef?
+            var idObj: CFTypeRef?
+            var placeholderObj: CFTypeRef?
+            var posObj: CFTypeRef?
+            var sizeObj: CFTypeRef?
+            var editableObj: CFTypeRef?
+            var enabledObj: CFTypeRef?
             let role = (AXUIElementCopyAttributeValue(axElem, kAXRoleAttribute as CFString, &roleObj) == .success ? (roleObj as? String) : nil) ?? ""
             let subrole = (AXUIElementCopyAttributeValue(axElem, kAXSubroleAttribute as CFString, &subroleObj) == .success ? (subroleObj as? String) : nil) ?? ""
             let desc = (AXUIElementCopyAttributeValue(axElem, kAXDescriptionAttribute as CFString, &descObj) == .success ? (descObj as? String) : nil) ?? ""
+            let elemTitle = (AXUIElementCopyAttributeValue(axElem, kAXTitleAttribute as CFString, &titleObj) == .success ? (titleObj as? String) : nil) ?? ""
+            let elemIdentifier = (AXUIElementCopyAttributeValue(axElem, kAXIdentifierAttribute as CFString, &idObj) == .success ? (idObj as? String) : nil) ?? ""
+            let elemPlaceholder = (AXUIElementCopyAttributeValue(axElem, "AXPlaceholderValue" as CFString, &placeholderObj) == .success ? (placeholderObj as? String) : nil) ?? ""
+            var elemPt = CGPoint.zero
+            var elemSz = CGSize.zero
+            var hasElemPos = false
+            var hasElemSize = false
+            if AXUIElementCopyAttributeValue(axElem, kAXPositionAttribute as CFString, &posObj) == .success,
+               let pVal = posObj, CFGetTypeID(pVal) == AXValueGetTypeID() {
+                hasElemPos = AXValueGetValue(pVal as! AXValue, .cgPoint, &elemPt)
+            }
+            if AXUIElementCopyAttributeValue(axElem, kAXSizeAttribute as CFString, &sizeObj) == .success,
+               let sVal = sizeObj, CFGetTypeID(sVal) == AXValueGetTypeID() {
+                hasElemSize = AXValueGetValue(sVal as! AXValue, .cgSize, &elemSz)
+            }
+            let axEditable = (AXUIElementCopyAttributeValue(axElem, "AXEditable" as CFString, &editableObj) == .success ? (editableObj as? Bool) : nil) ?? false
+            let axEnabled = (AXUIElementCopyAttributeValue(axElem, kAXEnabledAttribute as CFString, &enabledObj) == .success ? (enabledObj as? Bool) : nil) ?? true
             isSecureField = (subrole == (kAXSecureTextFieldSubrole as String))
-            elemFingerprint = "\(role)|\(subrole)|\(desc)"
+            let elemGeometry = (hasElemPos && hasElemSize) ? formatRectGeometry(elemPt, elemSz) : "geom=na"
+            elemFingerprint = "\(role)|\(subrole)|\(desc)|\(elemIdentifier)|\(elemPlaceholder)|\(elemTitle)|\(elemGeometry)|\(windowBoxKey)"
+
+            let nonTextControlRoles: Set<String> = [
+                "AXWindow", "AXGroup", "AXScrollArea", "AXButton", "AXOutline",
+                "AXTable", "AXList", "AXMenu", "AXMenuBar", "AXMenuItem", "AXToolbar",
+                "AXSplitGroup", "AXTabGroup", "AXWebArea", "AXStaticText", "AXSlider",
+                "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
+                "AXImage", "AXProgressIndicator", "AXIncrementor", "AXLink",
+                "AXHeading", "AXSplitter", "AXBusyIndicator", "AXDisclosureTriangle",
+                "AXColorWell", "AXSheet"
+            ]
+            let terminalTextContainerRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXGroup", "AXScrollArea"]
+            let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField"]
+            let explicitTerminalLabel = (desc.localizedCaseInsensitiveContains("terminal input") || elemTitle.localizedCaseInsensitiveContains("terminal input"))
+                && terminalTextContainerRoles.contains(role)
+                && axEnabled
+            let catalogTerminalFocused = (AppSurfaceProfile.defaultCatalog[bundleID]?.isTerminal == true) && terminalTextContainerRoles.contains(role)
+            if explicitTerminalLabel || catalogTerminalFocused {
+                isTerminalInput = true
+            }
+            if !isSecureField && !isSecureInputActive() && axEnabled && !isElementSecure(axElem) {
+                if isTerminalInput {
+                    isEditableTextFocus = true
+                } else {
+                    var selectedSettable = DarwinBoolean(false)
+                    let hasSettableSelected = AXUIElementIsAttributeSettable(axElem, kAXSelectedTextAttribute as CFString, &selectedSettable) == .success && selectedSettable.boolValue
+                    var valueSettable = DarwinBoolean(false)
+                    let hasSettableValue = AXUIElementIsAttributeSettable(axElem, kAXValueAttribute as CFString, &valueSettable) == .success && valueSettable.boolValue
+                    if textInputRoles.contains(role) && (axEditable || hasSettableSelected || hasSettableValue) {
+                        isEditableTextFocus = true
+                    } else if role == "AXComboBox" && (axEditable || hasSettableSelected) {
+                        isEditableTextFocus = true
+                    } else if axEditable && hasSettableSelected && !nonTextControlRoles.contains(role) {
+                        isEditableTextFocus = true
+                    }
+                }
+            }
         }
 
         let focusResolved = windowResolved && (focusedElement != nil)
@@ -86,7 +303,11 @@ public final class TextInjector {
             windowTitle: windowTitle,
             focusedElementFingerprint: elemFingerprint,
             focusResolved: focusResolved,
-            isSecureField: isSecureField
+            isSecureField: isSecureField,
+            isEditableTextFocus: isEditableTextFocus,
+            isTerminalInput: isTerminalInput,
+            appDisplayName: app.localizedName ?? bundleID,
+            windowID: resolvedWindowID
         )
         return (snap, focusedElement, running)
     }
@@ -96,31 +317,69 @@ public final class TextInjector {
         return (cap.snapshot, cap.running)
     }
 
-    public func insertDraft(_ text: String, expectedTarget: TargetSnapshot, profile: AppSurfaceProfile) -> DraftInsertionOutcome {
-        return performInsertion(text, expectedTarget: expectedTarget, useAXSelectedText: !profile.isTerminal && !profile.avoidAXSelectedText)
+    public func insertDraft(
+        _ text: String,
+        expectedTarget: TargetSnapshot,
+        profile: AppSurfaceProfile?,
+        pinKey: String? = nil,
+        saveDraftPinKey: String? = nil
+    ) -> DraftInsertionOutcome {
+        let isTerm = expectedTarget.isTerminalInput || (profile?.isTerminal == true)
+        let avoidAX = (profile?.avoidAXSelectedText == true)
+        let role = expectedTarget.focusedElementFingerprint.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        let isWebContainer = (role == "AXWebArea" || role == "AXGroup")
+        return performInsertion(
+            text,
+            expectedTarget: expectedTarget,
+            useAXSelectedText: !isTerm && !avoidAX && !isWebContainer,
+            pinKey: pinKey,
+            saveDraftPinKey: saveDraftPinKey
+        )
     }
 
     public func insertTextIntoCurrentFocus(_ text: String) -> DraftInsertionOutcome {
-        guard !text.isEmpty, hasAccessibilityPermission(prompt: false) else { return .failed }
+        guard !text.isEmpty, hasAccessibilityPermission(prompt: false), !isSecureInputActive() else { return .failed }
         let liveCapture = captureCurrentTargetWithElement()
-        guard let live = liveCapture.snapshot, live.focusResolved, !live.isSecureField else {
+        guard let live = liveCapture.snapshot,
+              live.focusResolved,
+              !live.isSecureField,
+              live.isEditableTextFocus,
+              liveCapture.element != nil else {
             return .failed
         }
         let profile = AppSurfaceProfile.defaultCatalog[live.bundleID]
-        let allowAX = (profile.map { !$0.isTerminal && !$0.avoidAXSelectedText }) ?? true
-        return performInsertion(text, expectedTarget: live, useAXSelectedText: allowAX)
+        return insertDraft(text, expectedTarget: live, profile: profile)
     }
 
-    private func performInsertion(_ text: String, expectedTarget: TargetSnapshot, useAXSelectedText: Bool) -> DraftInsertionOutcome {
+    private func performInsertion(
+        _ text: String,
+        expectedTarget: TargetSnapshot,
+        useAXSelectedText: Bool,
+        pinKey: String? = nil,
+        saveDraftPinKey: String? = nil
+    ) -> DraftInsertionOutcome {
         guard !isSecureInputActive() else { return .failed }
         let liveCapture = captureCurrentTargetWithElement()
         guard let live = liveCapture.snapshot,
               live.focusResolved,
-              live.matchesSurface(expectedTarget),
+              live.matchesInputElement(expectedTarget),
               !live.isSecureField,
+              (live.isEditableTextFocus || live.isTerminalInput),
               let axElem = liveCapture.element,
               !isElementSecure(axElem) else {
             return .failed
+        }
+        if let pinKey {
+            pinLock.lock()
+            let pinned = pinnedElements.removeValue(forKey: pinKey)
+            pinLock.unlock()
+            guard let pinned,
+                  pinned.bundleID == live.bundleID,
+                  pinned.pid == live.pid,
+                  pinned.windowID == live.windowID,
+                  CFEqual(pinned.element, axElem) else {
+                return .failed
+            }
         }
 
         // 1. Try AXSelectedText for verified native non-terminal surfaces using the exact inspected AXUIElement
@@ -134,49 +393,118 @@ public final class TextInjector {
                    CFEqual(axElem, recheckElem),
                    !isElementSecure(recheckElem),
                    recheck.snapshot?.isSecureField != true,
-                   recheck.snapshot?.matchesSurface(expectedTarget) == true,
+                   recheck.snapshot?.matchesInputElement(expectedTarget) == true,
                    AXUIElementSetAttributeValue(recheckElem, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+                    if let saveDraftPinKey {
+                        pinLock.lock()
+                        if pinnedElements.count >= 32 {
+                            pinnedElements.removeAll()
+                        }
+                        pinnedElements["draft:\(saveDraftPinKey)"] = (recheckElem, recheck.snapshot?.windowID, live.bundleID, live.pid)
+                        pinLock.unlock()
+                    }
                     return .confirmedAX
                 }
             }
         }
 
         // 2. Serialized clipboard-safe Cmd+V fallback (unconfirmed consumption -> does NOT arm blind Return)
+        return performClipboardPasteFallback(text, expectedTarget: expectedTarget, pinnedElement: axElem)
+    }
+
+    private func performClipboardPasteFallback(
+        _ text: String,
+        expectedTarget: TargetSnapshot,
+        pinnedElement: AXUIElement? = nil
+    ) -> DraftInsertionOutcome {
         pasteLock.lock()
         let pb = NSPasteboard.general
-        // If an earlier VibeRemote paste still owns the pasteboard, keep that original user snapshot instead of snapshotting our temp draft!
-        if activeTempPasteboardChangeCount != pb.changeCount || preservedOriginalClipboard == nil {
+        let holdingOurEmptyBoard = (
+            preservedOriginalClipboard != nil
+            && failedRestoreChangeCount != nil
+            && pb.changeCount == failedRestoreChangeCount
+            && (pb.pasteboardItems?.isEmpty ?? true)
+        )
+        let holdingOurEphemeralPaste = (
+            preservedOriginalClipboard != nil
+            && activeTempPasteboardToken != nil
+            && activeTempPasteboardChangeCount == pb.changeCount
+            && pb.string(forType: Self.ephemeralPasteType) == activeTempPasteboardToken
+        )
+        if !holdingOurEmptyBoard && !holdingOurEphemeralPaste {
             preservedOriginalClipboard = snapshotPasteboard(pb)
+            failedRestoreChangeCount = nil
         }
         let savedItems = preservedOriginalClipboard ?? []
         clipboardTransactionSeq &+= 1
         let txSeq = clipboardTransactionSeq
-        pb.clearContents()
-        let wrote = pb.setString(text, forType: .string)
+        let markerToken = UUID().uuidString
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setString(markerToken, forType: Self.ephemeralPasteType)
+        let clearedChangeCount = pb.clearContents()
+        let wrote = pb.writeObjects([item])
+        if !wrote {
+            let isEmpty = (pb.pasteboardItems?.isEmpty ?? true)
+            if clipboardTransactionSeq == txSeq && pb.changeCount == clearedChangeCount && isEmpty {
+                if restorePasteboard(pb, items: savedItems) {
+                    preservedOriginalClipboard = nil
+                    activeTempPasteboardChangeCount = nil
+                    activeTempPasteboardToken = nil
+                    failedRestoreChangeCount = nil
+                } else {
+                    preservedOriginalClipboard = savedItems
+                    let failedCount = pb.changeCount
+                    failedRestoreChangeCount = failedCount
+                    activeTempPasteboardChangeCount = nil
+                    activeTempPasteboardToken = nil
+                    scheduleClipboardRestoreRetryLocked(pb: pb, txSeq: txSeq, failedCount: failedCount, savedItems: savedItems)
+                }
+            }
+            pasteLock.unlock()
+            return .failed
+        }
+        failedRestoreChangeCount = nil
         let ownedChangeCount = pb.changeCount
-        activeTempPasteboardChangeCount = wrote ? ownedChangeCount : nil
+        activeTempPasteboardChangeCount = ownedChangeCount
+        activeTempPasteboardToken = markerToken
         pasteLock.unlock()
 
-        guard wrote else {
-            restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, savedItems: savedItems)
-            return .failed
-        }
-
-        // Recheck exact focused element & security right before posting Cmd+V; restore clipboard if unsafe!
+        // Recheck exact focused element/app & security right before posting Cmd+V; restore clipboard if unsafe!
         let recheckBeforePaste = captureCurrentTargetWithElement()
         guard !isSecureInputActive(),
-              let recheckElem = recheckBeforePaste.element,
-              CFEqual(axElem, recheckElem),
-              !isElementSecure(recheckElem),
-              recheckBeforePaste.snapshot?.isSecureField != true,
-              recheckBeforePaste.snapshot?.matchesSurface(expectedTarget) == true else {
-            restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, savedItems: savedItems)
+              let recheckSnap = recheckBeforePaste.snapshot,
+              !recheckSnap.isSecureField,
+              recheckSnap.bundleID == expectedTarget.bundleID,
+              recheckSnap.pid == expectedTarget.pid else {
+            restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
+            return .failed
+        }
+        if let pinnedElement {
+            guard let recheckElem = recheckBeforePaste.element,
+                  CFEqual(pinnedElement, recheckElem),
+                  !isElementSecure(recheckElem),
+                  recheckSnap.matchesInputElement(expectedTarget) else {
+                restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
+                return .failed
+            }
+        }
+
+        pasteLock.lock()
+        let stillOwnedBeforePaste = (
+            clipboardTransactionSeq == txSeq
+            && pb.changeCount == ownedChangeCount
+            && pb.string(forType: Self.ephemeralPasteType) == markerToken
+        )
+        pasteLock.unlock()
+        guard stillOwnedBeforePaste else {
+            restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
             return .failed
         }
 
-        let posted = postKey(virtualKey: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, targetPID: live.pid, useHIDTap: true)
+        let posted = postKey(virtualKey: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, targetPID: recheckSnap.pid, useHIDTap: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, savedItems: savedItems)
+            self?.restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
         }
         return posted ? .pastedUnconfirmed : .failed
     }
@@ -185,19 +513,94 @@ public final class TextInjector {
         pb: NSPasteboard,
         txSeq: UInt64,
         ownedChangeCount: Int,
+        markerToken: String,
         savedItems: [[NSPasteboard.PasteboardType: Data]]
     ) {
         pasteLock.lock()
         defer { pasteLock.unlock() }
-        guard clipboardTransactionSeq == txSeq, pb.changeCount == ownedChangeCount else {
+        guard clipboardTransactionSeq == txSeq,
+              pb.changeCount == ownedChangeCount,
+              pb.string(forType: Self.ephemeralPasteType) == markerToken else {
             return
         }
-        restorePasteboard(pb, items: savedItems)
-        preservedOriginalClipboard = nil
-        activeTempPasteboardChangeCount = nil
+        if restorePasteboard(pb, items: savedItems) {
+            preservedOriginalClipboard = nil
+            activeTempPasteboardChangeCount = nil
+            activeTempPasteboardToken = nil
+            failedRestoreChangeCount = nil
+        } else {
+            preservedOriginalClipboard = savedItems
+            let failedCount = pb.changeCount
+            failedRestoreChangeCount = failedCount
+            activeTempPasteboardChangeCount = nil
+            activeTempPasteboardToken = nil
+            scheduleClipboardRestoreRetryLocked(pb: pb, txSeq: txSeq, failedCount: failedCount, savedItems: savedItems)
+        }
     }
 
-    public func execute(_ effect: PolicyEffect, catalog: [String: AppSurfaceProfile]) -> Bool {
+    private func scheduleClipboardRestoreRetryLocked(
+        pb: NSPasteboard,
+        txSeq: UInt64,
+        failedCount: Int,
+        savedItems: [[NSPasteboard.PasteboardType: Data]]
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self else { return }
+            self.pasteLock.lock()
+            defer { self.pasteLock.unlock() }
+            guard self.clipboardTransactionSeq == txSeq,
+                  self.failedRestoreChangeCount == failedCount,
+                  pb.changeCount == failedCount,
+                  (pb.pasteboardItems?.isEmpty ?? true) else {
+                return
+            }
+            if self.restorePasteboard(pb, items: savedItems) {
+                self.preservedOriginalClipboard = nil
+                self.activeTempPasteboardChangeCount = nil
+                self.activeTempPasteboardToken = nil
+                self.failedRestoreChangeCount = nil
+            }
+        }
+    }
+
+    private enum ButtonConfirmResult {
+        case pressed
+        case notApplicable
+        case aborted
+    }
+
+    private func verifyLiveTargetBeforeKey(_ target: TargetSnapshot, pinnedKey: String? = nil) -> Bool {
+        guard !isSecureInputActive(),
+              hasAccessibilityPermission(prompt: false) else {
+            return false
+        }
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let cap = captureCurrentTargetWithElement()
+        guard target.matchesLiveExecutionTarget(
+            cap.snapshot,
+            frontmostBundleID: frontApp?.bundleIdentifier,
+            frontmostPID: frontApp?.processIdentifier,
+            requireResolvedFocus: true
+        ) else {
+            return false
+        }
+        return pinnedKeyMatches(pinnedKey, liveElement: cap.element)
+    }
+
+    /// The last check before a key: the element focused now must be the pinned AX element itself (CFEqual),
+    /// not one that only looks like it. No key means nothing was pinned for this action.
+    private func pinnedKeyMatches(_ key: String?, liveElement: AXUIElement?) -> Bool {
+        guard let key else { return true }
+        pinLock.lock()
+        let pinned = pinnedElements[key]
+        pinLock.unlock()
+        guard let pinned, let liveElement else { return false }
+        return CFEqual(pinned.element, liveElement)
+    }
+
+    /// `pinnedKey`: when set, every key is sent only while the focused element is that pinned AX element,
+    /// checked on the same capture the key is sent against.
+    public func execute(_ effect: PolicyEffect, catalog: [String: AppSurfaceProfile], pinnedKey: String? = nil) -> Bool {
         if case .switchApp(let bundleID) = effect {
             guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else {
                 return false
@@ -207,38 +610,56 @@ public final class TextInjector {
 
         guard !isSecureInputActive(), hasAccessibilityPermission(prompt: false) else { return false }
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let (live, _) = captureCurrentTarget()
+        let liveCap = captureCurrentTargetWithElement()
+        let live = liveCap.snapshot
 
-        func matchesFrontmostApp(_ target: TargetSnapshot) -> Bool {
-            guard let frontApp,
-                  frontApp.bundleIdentifier == target.bundleID,
-                  frontApp.processIdentifier == target.pid,
-                  live?.isSecureField != true else {
-                return false
-            }
-            return true
+        func matchesFrontmostTarget(_ target: TargetSnapshot, requireSameElement: Bool = true) -> Bool {
+            target.matchesLiveExecutionTarget(
+                live,
+                frontmostBundleID: frontApp?.bundleIdentifier,
+                frontmostPID: frontApp?.processIdentifier,
+                requireResolvedFocus: true,
+                requireSameElement: requireSameElement
+            ) && (!requireSameElement || pinnedKeyMatches(pinnedKey, liveElement: liveCap.element))
         }
 
         switch effect {
-        case .sendConfirmReturn(let target), .sendReturn(let target):
-            guard matchesFrontmostApp(target) else { return false }
+        case .sendConfirmReturn(let target):
+            guard matchesFrontmostTarget(target) else { return false }
+            switch pressFocusedOrDefaultButtonIfApplicable(target: target, pinnedKey: pinnedKey) {
+            case .pressed:
+                return true
+            case .aborted:
+                return false
+            case .notApplicable:
+                guard verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
+                return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
+            }
+
+        case .sendReturn(let target):
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
             return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .sendEscape(let target):
-            guard matchesFrontmostApp(target) else { return false }
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
             return postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: target.pid, useHIDTap: true)
 
         case .sendCtrlC(let target):
-            guard matchesFrontmostApp(target) else { return false }
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target) else { return false }
             return postKey(virtualKey: CGKeyCode(kVK_ANSI_C), flags: .maskControl, targetPID: target.pid, useHIDTap: true)
 
         case .arrowKey(let direction, let target):
-            guard matchesFrontmostApp(target) else { return false }
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
             let code = CGKeyCode(direction == .up ? kVK_UpArrow : kVK_DownArrow)
             return postKey(virtualKey: code, flags: [], targetPID: target.pid, useHIDTap: true)
 
+        case .navKey(let key, let target):
+            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
+            guard let code = virtualKey(for: key) else { return false }
+            return postKey(virtualKey: code, flags: [], targetPID: target.pid, useHIDTap: true)
+
         case .scroll(let direction, let target, let useTerminalBinding):
-            guard matchesFrontmostApp(target) else { return false }
+            guard matchesFrontmostTarget(target, requireSameElement: false) else { return false }
             if useTerminalBinding {
                 let code = CGKeyCode(direction == .up ? kVK_PageUp : kVK_PageDown)
                 return postKey(virtualKey: code, flags: .maskShift, targetPID: target.pid, useHIDTap: true)
@@ -410,6 +831,122 @@ public final class TextInjector {
         return CGPoint(x: rect.midX, y: rect.midY)
     }
 
+    private func virtualKey(for key: NavKey) -> CGKeyCode? {
+        switch key {
+        case .up: return CGKeyCode(kVK_UpArrow)
+        case .down: return CGKeyCode(kVK_DownArrow)
+        case .left: return CGKeyCode(kVK_LeftArrow)
+        case .right: return CGKeyCode(kVK_RightArrow)
+        case .tab: return CGKeyCode(kVK_Tab)
+        case .digit(let n):
+            switch n {
+            case 1: return CGKeyCode(kVK_ANSI_1)
+            case 2: return CGKeyCode(kVK_ANSI_2)
+            case 3: return CGKeyCode(kVK_ANSI_3)
+            case 4: return CGKeyCode(kVK_ANSI_4)
+            case 5: return CGKeyCode(kVK_ANSI_5)
+            case 6: return CGKeyCode(kVK_ANSI_6)
+            case 7: return CGKeyCode(kVK_ANSI_7)
+            case 8: return CGKeyCode(kVK_ANSI_8)
+            case 9: return CGKeyCode(kVK_ANSI_9)
+            default: return nil
+            }
+        }
+    }
+
+    public func executeDraftReturn(target: TargetSnapshot, draftToken: String) -> Bool {
+        pinLock.lock()
+        let pinned = pinnedElements.removeValue(forKey: "draft:\(draftToken)")
+        pinLock.unlock()
+        guard !isSecureInputActive(),
+              hasAccessibilityPermission(prompt: false),
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.bundleIdentifier == target.bundleID,
+              frontApp.processIdentifier == target.pid else {
+            return false
+        }
+        let liveCapture = captureCurrentTargetWithElement()
+        guard let live = liveCapture.snapshot,
+              let liveElem = liveCapture.element,
+              live.focusResolved,
+              !live.isSecureField,
+              !isElementSecure(liveElem),
+              live.matchesInputElement(target),
+              let pinned,
+              pinned.bundleID == live.bundleID,
+              pinned.pid == live.pid,
+              pinned.windowID == live.windowID,
+              CFEqual(pinned.element, liveElem) else {
+            return false
+        }
+        return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
+    }
+
+    private func pressFocusedOrDefaultButtonIfApplicable(target: TargetSnapshot, pinnedKey: String? = nil) -> ButtonConfirmResult {
+        let live = captureCurrentTargetWithElement()
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        guard !isSecureInputActive(),
+              target.matchesLiveExecutionTarget(
+                live.snapshot,
+                frontmostBundleID: frontApp?.bundleIdentifier,
+                frontmostPID: frontApp?.processIdentifier,
+                requireResolvedFocus: true
+              ),
+              pinnedKeyMatches(pinnedKey, liveElement: live.element) else {
+            return .aborted
+        }
+        if let elem = live.element {
+            guard !isElementSecure(elem) else { return .aborted }
+            if let liveSnap = live.snapshot, liveSnap.matchesInputElement(target) {
+                var elemPid: pid_t = 0
+                AXUIElementGetPid(elem, &elemPid)
+                var roleObj: CFTypeRef?
+                let role = (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleObj) == .success ? (roleObj as? String) : nil) ?? ""
+                if role == "AXButton" {
+                    var enabledObj: CFTypeRef?
+                    let isEnabled = (AXUIElementCopyAttributeValue(elem, kAXEnabledAttribute as CFString, &enabledObj) == .success ? (enabledObj as? Bool) : nil) ?? true
+                    guard elemPid == target.pid, isEnabled else {
+                        return .aborted
+                    }
+                    return AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success ? .pressed : .aborted
+                }
+            }
+        }
+        guard !target.isTerminalInput && !target.isEditableTextFocus else {
+            return .notApplicable
+        }
+        guard let expectedWid = target.windowID else {
+            return .aborted
+        }
+        let axApp = AXUIElementCreateApplication(target.pid)
+        var winObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let win = winObj else {
+            return .aborted
+        }
+        let winElem = win as! AXUIElement
+        var winPid: pid_t = 0
+        guard AXUIElementGetPid(winElem, &winPid) == .success,
+              winPid == target.pid,
+              resolveWindowID(winElem) == expectedWid else {
+            return .aborted
+        }
+        var defBtnObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(winElem, kAXDefaultButtonAttribute as CFString, &defBtnObj) == .success,
+              let defBtn = defBtnObj else {
+            return .notApplicable
+        }
+        let btnElem = defBtn as! AXUIElement
+        var btnPid: pid_t = 0
+        guard AXUIElementGetPid(btnElem, &btnPid) == .success, btnPid == target.pid, !isElementSecure(btnElem) else {
+            return .aborted
+        }
+        var enabledObj: CFTypeRef?
+        let isEnabled = (AXUIElementCopyAttributeValue(btnElem, kAXEnabledAttribute as CFString, &enabledObj) == .success ? (enabledObj as? Bool) : nil) ?? true
+        guard isEnabled else { return .aborted }
+        return AXUIElementPerformAction(btnElem, kAXPressAction as CFString) == .success ? .pressed : .aborted
+    }
+
     private func postKey(virtualKey: CGKeyCode, flags: CGEventFlags, targetPID: pid_t, useHIDTap: Bool = false) -> Bool {
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
@@ -420,9 +957,11 @@ public final class TextInjector {
         up.flags = flags
         if useHIDTap {
             down.post(tap: .cghidEventTap)
+            usleep(15_000)
             up.post(tap: .cghidEventTap)
         } else {
             down.postToPid(targetPID)
+            usleep(15_000)
             up.postToPid(targetPID)
         }
         return true
@@ -441,9 +980,10 @@ public final class TextInjector {
         }
     }
 
-    private func restorePasteboard(_ pb: NSPasteboard, items: [[NSPasteboard.PasteboardType: Data]]) {
+    @discardableResult
+    private func restorePasteboard(_ pb: NSPasteboard, items: [[NSPasteboard.PasteboardType: Data]]) -> Bool {
         pb.clearContents()
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty else { return true }
         let restored: [NSPasteboardItem] = items.map { dict in
             let item = NSPasteboardItem()
             for (t, d) in dict {
@@ -451,6 +991,6 @@ public final class TextInjector {
             }
             return item
         }
-        pb.writeObjects(restored)
+        return pb.writeObjects(restored)
     }
 }

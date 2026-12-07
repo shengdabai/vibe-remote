@@ -580,6 +580,119 @@ class ClaudeHookTests(unittest.TestCase):
             self.assertEqual(cursor_data["hooks"]["beforeShellExecution"], [other_cursor])
             self.assertEqual(cursor_data["hooks"]["beforeMCPExecution"], [other_cursor])
 
+    def test_custom_decision_message_and_ask_user_question_passthrough(self):
+        self.assertEqual(
+            claude_hook.format_source_output("deny", "claude", message="先备份再运行"),
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {"behavior": "deny", "message": "先备份再运行"},
+                }
+            },
+        )
+        self.assertEqual(
+            claude_hook.format_source_output("deny", "codex", message="先写测试"),
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {"behavior": "deny", "message": "先写测试"},
+                }
+            },
+        )
+        self.assertEqual(
+            claude_hook.format_source_output("deny", "agy", message="禁止执行"),
+            {"decision": "deny", "reason": "禁止执行"},
+        )
+        self.assertEqual(
+            claude_hook.format_source_output("deny", "cursor", message="先检查 diff"),
+            {"permission": "deny", "user_message": "先检查 diff", "agent_message": "先检查 diff"},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            sock_path = Path(tmp) / "ipc.sock"
+            # AskUserQuestion passes through immediately without touching IPC
+            ask_res = claude_hook.request_remote_decision(
+                {"tool_name": "AskUserQuestion", "tool_input": {"questions": []}},
+                socket_path=sock_path,
+                timeout_seconds=1.0,
+            )
+            self.assertIsNone(ask_res)
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+            srv.listen(1)
+
+            def serve_custom():
+                conn, _ = srv.accept()
+                req = json.loads(conn.recv(4096).decode("utf-8").strip())
+                conn.sendall((json.dumps({
+                    "v": 1,
+                    "request_id": req["request_id"],
+                    "decision": "deny",
+                    "message": "改用只读方式检查",
+                }, ensure_ascii=False) + "\n").encode("utf-8"))
+                conn.close()
+
+            t = threading.Thread(target=serve_custom, daemon=True)
+            t.start()
+            res = claude_hook.request_remote_decision(
+                {"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}},
+                socket_path=sock_path,
+                timeout_seconds=3.0,
+            )
+            t.join(timeout=3.0)
+            srv.close()
+            self.assertEqual(
+                res,
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "deny", "message": "改用只读方式检查"},
+                    }
+                },
+            )
+
+            # Long >700-byte Chinese custom decision message roundtrip preserves full text without truncation
+            long_msg = "请不要直接修改生产配置，" + ("先备份再检查差异并确认回滚路径，" * 15) + "最后汇报验证结果"
+            self.assertGreater(len(long_msg.encode("utf-8")), 700)
+            sock_path.unlink()
+            srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv2.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+            srv2.listen(1)
+
+            def serve_long():
+                conn, _ = srv2.accept()
+                req = json.loads(conn.recv(4096).decode("utf-8").strip())
+                conn.sendall((json.dumps({
+                    "v": 1,
+                    "request_id": req["request_id"],
+                    "decision": "deny",
+                    "message": long_msg,
+                }, ensure_ascii=False) + "\n").encode("utf-8"))
+                conn.close()
+
+            t2 = threading.Thread(target=serve_long, daemon=True)
+            t2.start()
+            res_long = claude_hook.request_remote_decision(
+                {"tool_name": "Bash", "tool_input": {"command": "echo hi"}},
+                socket_path=sock_path,
+                timeout_seconds=3.0,
+            )
+            t2.join(timeout=3.0)
+            srv2.close()
+            self.assertEqual(
+                res_long,
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "deny", "message": long_msg},
+                    }
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

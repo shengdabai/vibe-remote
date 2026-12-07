@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import VibeRemoteCore
@@ -294,6 +295,28 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertNil(policy.authorizeIncomingVoiceStream())
     }
 
+    func testOptionModeExitsWhenTheFocusedControlChangesInTheSameWindow() {
+        now = 350.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        let first = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 4242, windowTitle: "claude-code", focusedElementFingerprint: "AXTextArea|||a", focusResolved: true, isSecureField: false)
+        let other = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 4242, windowTitle: "claude-code", focusedElementFingerprint: "AXTextArea|||b", focusResolved: true, isSecureField: false)
+        _ = policy.updateTarget(first)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        _ = policy.updateTarget(other)
+        XCTAssertFalse(policy.tuiArrowMode)
+        let ok = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertFalse(ok.effects.contains(.sendReturn(target: other)))
+
+        // Entering with an arrow binds the control the same way.
+        _ = policy.updateTarget(first)
+        _ = policy.handleGesture(.shortPress(button: .left, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        _ = policy.updateTarget(other)
+        XCTAssertFalse(policy.tuiArrowMode)
+    }
+
     func testLogCompatibilityGatingAndUnqualifiedFailClosed() {
         now = 400.0
         let policy = ActionPolicyEngine(clock: { self.now })
@@ -362,12 +385,15 @@ final class GestureAndPolicyTests: XCTestCase {
         policy.deviceControlAvailable = true
         _ = policy.updateTarget(ghostty)
 
-        // 2d. Layer A approval modal blocks voice start AND cancels in-flight voice
+        // 2d. Layer A approval modal cancels in-flight voice and authorizes Mic for .approvalDecision; non-approval overlays still block Mic
         let inFlight = policy.authorizeIncomingVoiceStream()!
         let req = ApprovalRequest(requestID: "req-v", sessionID: "s", toolName: "Read", summary: "a.swift", risk: .low, createdAt: now, expiresAt: now + 20)
         let presentRes = policy.presentApprovalRequest(req)
         XCTAssertTrue(presentRes.effects.contains(.stopVoiceCapture(cancel: true)))
-        XCTAssertNil(policy.authorizeIncomingVoiceStream())
+        let approvalVoice = policy.authorizeIncomingVoiceStream()
+        XCTAssertEqual(approvalVoice?.destination, .approvalDecision)
+        XCTAssertEqual(approvalVoice?.approvalRequestID, "req-v")
+        policy.cancelActiveVoiceAuthorization(sessionID: approvalVoice!.sessionID)
         let lateDuringApproval = policy.handleCompletedTranscription(sessionID: inFlight.sessionID, rawText: "hello", targetAtStart: inFlight.target, focusGenerationAtStart: inFlight.focusGeneration)
         XCTAssertFalse(lateDuringApproval.effects.contains(where: { if case .insertDraft = $0 { return true }; return false }))
         _ = policy.expireOrWithdrawApproval(requestID: "req-v")
@@ -709,10 +735,19 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.locked))
         _ = policy.setArmed(true)
 
-        // Overlay active
+        // Overlay active: non-approval overlays reject Mic, while approval overlay authorizes .approvalDecision
+        _ = policy.handleGesture(.shortPress(button: .home, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.overlayActive))
+        _ = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 1, holdDuration: 0.1))
+
         let req = ApprovalRequest(requestID: "req-hv", sessionID: "s", toolName: "Read", summary: "a.swift", risk: .low, createdAt: now, expiresAt: now + 20)
         _ = policy.presentApprovalRequest(req)
-        XCTAssertEqual(policy.authorizeIncomingVoiceStreamResult(), .failure(.overlayActive))
+        if case .success(let appSession) = policy.authorizeIncomingVoiceStreamResult() {
+            XCTAssertEqual(appSession.destination, .approvalDecision)
+            policy.cancelActiveVoiceAuthorization(sessionID: appSession.sessionID)
+        } else {
+            XCTFail("Expected approvalDecision voice authorization during approval overlay")
+        }
         _ = policy.expireOrWithdrawApproval(requestID: "req-hv")
 
         // Home Voice & Device Control unavailable
@@ -846,23 +881,21 @@ final class GestureAndPolicyTests: XCTestCase {
             XCTAssertFalse(res.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
         }
 
-        // 4. Non-allowlisted app shows toast instead of silent no-op and never emits sendConfirmReturn
+        // 4. Non-catalog non-secure app (Finder) also supports long-press OK direct confirm!
         _ = policy.updateTarget(finder)
         now += 0.10
         for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
         now += 0.85
-        var warnedNonAllowlisted = false
-        for ev in fsm.tick() {
-            let res = policy.handleGesture(ev)
-            if res.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("白名单") }; return false }) {
-                warnedNonAllowlisted = true
-            }
-            XCTAssertFalse(res.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
-        }
-        XCTAssertTrue(warnedNonAllowlisted)
+        for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+        XCTAssertTrue(policy.isApprovalHoldReady)
+        var sentFinder = false
         for ev in fsm.applySnapshot([], source: .iohid) {
-            XCTAssertFalse(policy.handleGesture(ev).effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+            if policy.handleGesture(ev).effects.contains(.sendConfirmReturn(target: finder)) {
+                sentFinder = true
+            }
         }
+        XCTAssertTrue(sentFinder)
+        XCTAssertFalse(policy.isApprovalHoldReady)
 
         // 5. Terminal window-title spinner updates mid-hold within the same app MUST NOT cancel direct confirm OK
         _ = policy.updateTarget(ghosttyTarget(title: "⠋ claude"))
@@ -1077,5 +1110,681 @@ final class GestureAndPolicyTests: XCTestCase {
             ActionPolicyEngine.resolveUnmatchedVoiceAIFallback(text: "今天天气怎么样", activeTarget: .localMac),
             "今天天气怎么样"
         )
+    }
+
+    func testApprovalOptionHandoffVoiceDecisionsAndUniversalCursorDictation() {
+        now = 1900.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.accessibilityTrusted = true
+        policy.workMode = .auto
+
+        let orcaEditable = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "⠋ orca",
+            focusedElementFingerprint: "AXTextField||Terminal input",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: true,
+            appDisplayName: "Orca"
+        )
+        let notesEditable = TargetSnapshot(
+            bundleID: "com.apple.Notes",
+            pid: 4444,
+            windowTitle: "备忘录",
+            focusedElementFingerprint: "AXTextArea||",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: false,
+            appDisplayName: "Notes"
+        )
+
+        // 1. In Layer A approval overlay, directional keys hand off cleanly via passthroughApproval without auto-arming tuiArrowMode
+        _ = policy.updateTarget(orcaEditable)
+        let reqOpt = ApprovalRequest(requestID: "req-opt", sessionID: "s1", toolName: "Bash", summary: "npm test", risk: .elevated, createdAt: now, expiresAt: now + 30, workspace: "/work/orca")
+        _ = policy.presentApprovalRequest(reqOpt)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 1))
+        let handoffRes = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(handoffRes.effects.contains(.passthroughApproval(requestID: "req-opt")))
+        XCTAssertEqual(policy.overlay, .none)
+        XCTAssertFalse(policy.tuiArrowMode)
+
+        // Manual entry into tuiArrowMode via Netflix survives window-title spinner updates in Orca
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let spinnerRes = policy.updateTarget(TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "⠙ orca",
+            focusedElementFingerprint: "AXTextField||Terminal input",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: true,
+            appDisplayName: "Orca"
+        ))
+        XCTAssertFalse(spinnerRes.effects.contains(.invalidateActiveGestures))
+        XCTAssertTrue(policy.tuiArrowMode)
+
+        // Left/Right send navKey and OK confirms Return
+        let rightRes = policy.handleGesture(.shortPress(button: .right, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(rightRes.effects.contains(where: { if case .navKey(key: .right, target: _) = $0 { return true }; return false }))
+        let okRes = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(okRes.effects.contains(where: { if case .sendReturn = $0 { return true }; return false }))
+        XCTAssertFalse(policy.tuiArrowMode)
+
+        // 2. Approval voice decisions: approve, deny, selectOption passthrough, and explicit-prefix customDecision
+        let reqVoice1 = ApprovalRequest(requestID: "req-v1", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .elevated, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqVoice1)
+        let v1 = policy.authorizeIncomingVoiceStream()!
+        XCTAssertEqual(v1.destination, .approvalDecision)
+        policy.beginVoiceTranscription(sessionID: v1.sessionID)
+        let r1 = policy.handleCompletedTranscription(sessionID: v1.sessionID, rawText: "批准", targetAtStart: v1.target, focusGenerationAtStart: v1.focusGeneration)
+        XCTAssertTrue(r1.effects.contains(.resolveApproval(requestID: "req-v1", decision: .allow)))
+
+        let reqVoice2 = ApprovalRequest(requestID: "req-v2", sessionID: "s1", toolName: "Bash", summary: "rm -rf /tmp/a", risk: .destructive, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqVoice2)
+        let v2 = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: v2.sessionID)
+        let r2 = policy.handleCompletedTranscription(sessionID: v2.sessionID, rawText: "回复：不要直接删，先做个备份再执行", targetAtStart: v2.target, focusGenerationAtStart: v2.focusGeneration)
+        XCTAssertTrue(r2.effects.contains(.resolveApprovalWithMessage(requestID: "req-v2", decision: .deny, message: "不要直接删，先做个备份再执行")))
+
+        let reqVoice3 = ApprovalRequest(requestID: "req-v3", sessionID: "s1", toolName: "Bash", summary: "git push", risk: .destructive, createdAt: now, expiresAt: now + 30, workspace: "/work/orca")
+        _ = policy.presentApprovalRequest(reqVoice3)
+        let v3 = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: v3.sessionID)
+        let r3 = policy.handleCompletedTranscription(sessionID: v3.sessionID, rawText: "选第二个", targetAtStart: v3.target, focusGenerationAtStart: v3.focusGeneration)
+        XCTAssertTrue(r3.effects.contains(.passthroughApproval(requestID: "req-v3")))
+        XCTAssertFalse(policy.tuiArrowMode)
+
+        // 3. Universal cursor dictation in non-catalog editable app (Notes) even across window-title updates, while blocking ABA switches
+        _ = policy.updateTarget(notesEditable)
+        let notesAuth = policy.authorizeIncomingVoiceStream()!
+        XCTAssertEqual(notesAuth.destination, .codingDraft)
+        policy.beginVoiceTranscription(sessionID: notesAuth.sessionID)
+        let notesRenamed = TargetSnapshot(
+            bundleID: "com.apple.Notes",
+            pid: 4444,
+            windowTitle: "新标题",
+            focusedElementFingerprint: "AXTextArea||",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: false,
+            appDisplayName: "Notes"
+        )
+        _ = policy.updateTarget(notesRenamed)
+        let notesInsert = policy.handleCompletedTranscription(sessionID: notesAuth.sessionID, rawText: "明天上午十点开会", targetAtStart: notesAuth.target, focusGenerationAtStart: notesAuth.focusGeneration)
+        XCTAssertTrue(notesInsert.effects.contains(where: { if case .insertDraft(_, let text, _) = $0 { return text == "明天上午十点开会" }; return false }))
+
+        // Standalone option command ONLY triggers when tuiArrowMode was ALREADY active at mic start (never steals normal prose/dictation)
+        _ = policy.updateTarget(orcaEditable)
+        let normalProseAuth = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: normalProseAuth.sessionID)
+        let normalProseRes = policy.handleCompletedTranscription(sessionID: normalProseAuth.sessionID, rawText: "批准", targetAtStart: normalProseAuth.target, focusGenerationAtStart: normalProseAuth.focusGeneration)
+        XCTAssertTrue(normalProseRes.effects.contains(where: { if case .insertDraft(_, let text, _) = $0 { return text == "批准" }; return false }))
+
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 3, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let cmdAuth = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: cmdAuth.sessionID)
+        let cmdRes = policy.handleCompletedTranscription(sessionID: cmdAuth.sessionID, rawText: "选第三个", targetAtStart: cmdAuth.target, focusGenerationAtStart: cmdAuth.focusGeneration)
+        XCTAssertTrue(cmdRes.effects.contains(.navKey(key: .digit(3), target: orcaEditable)))
+        _ = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 4, holdDuration: 0.1))
+
+        XCTAssertNil(ActionPolicyEngine.parseStandaloneApprovalOrOptionCommand(from: "帮我写一个确认按钮和选项列表"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "批准？"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "批准？。"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "为什么要删除这个目录？"))
+        XCTAssertEqual(ActionPolicyEngine.parseStandaloneApprovalOrOptionCommand(from: "回复：为什么要删除？"), .reply("为什么要删除？"))
+    }
+
+    func testCodexReviewHardeningInvariants() {
+        now = 2100.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.accessibilityTrusted = true
+        policy.workMode = .auto
+
+        let orcaBoxA = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "orca",
+            focusedElementFingerprint: "AXTextField||Terminal input|box-a|||10,10,400,40|",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: true,
+            appDisplayName: "Orca",
+            windowID: 101
+        )
+        let notesBox1 = TargetSnapshot(
+            bundleID: "com.apple.Notes",
+            pid: 4444,
+            windowTitle: "备忘录",
+            focusedElementFingerprint: "AXTextArea|||||300,100,400,300|@0,0,900,700",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: false,
+            appDisplayName: "Notes",
+            windowID: 201
+        )
+        let notesBox2SameGeomDiffWin = TargetSnapshot(
+            bundleID: "com.apple.Notes",
+            pid: 4444,
+            windowTitle: "备忘录 2",
+            focusedElementFingerprint: "AXTextArea|||||300,100,400,300|@0,0,900,700",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: false,
+            appDisplayName: "Notes",
+            windowID: 202
+        )
+
+        // 1. Stale tuiArrowMode MUST be cleared by a restricted approval and remain false after passthrough
+        _ = policy.updateTarget(orcaBoxA)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        policy.strictSafetyMode = true
+        let reqElev = ApprovalRequest(requestID: "req-strict", sessionID: "s1", toolName: "Bash", summary: "npm test", risk: .elevated, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqElev)
+        XCTAssertFalse(policy.tuiArrowMode)
+        let vStrict = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vStrict.sessionID)
+        let rVoiceDenyApprove = policy.handleCompletedTranscription(sessionID: vStrict.sessionID, rawText: "批准", targetAtStart: vStrict.target, focusGenerationAtStart: vStrict.focusGeneration)
+        XCTAssertFalse(rVoiceDenyApprove.effects.contains(.resolveApproval(requestID: "req-strict", decision: .allow)))
+        XCTAssertEqual(policy.overlay, .approval(reqElev))
+
+        // Option handoff under strictSafetyMode is REFUSED so restricted approval limits cannot be bypassed
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 2))
+        let rStrictHandoff = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 2, holdDuration: 0.1))
+        XCTAssertFalse(rStrictHandoff.effects.contains(.passthroughApproval(requestID: "req-strict")))
+        XCTAssertEqual(policy.overlay, .approval(reqElev))
+        XCTAssertFalse(policy.tuiArrowMode)
+        let vStrictHandoff = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vStrictHandoff.sessionID)
+        let rVoiceHandoff = policy.handleCompletedTranscription(sessionID: vStrictHandoff.sessionID, rawText: "交回终端选选项", targetAtStart: vStrictHandoff.target, focusGenerationAtStart: vStrictHandoff.focusGeneration)
+        XCTAssertFalse(rVoiceHandoff.effects.contains(.passthroughApproval(requestID: "req-strict")))
+        XCTAssertEqual(policy.overlay, .approval(reqElev))
+        _ = policy.expireOrWithdrawApproval(requestID: "req-strict")
+
+        // Question inside approval overlay (even with trailing period) does NOT approve or custom-deny
+        let reqQ = ApprovalRequest(requestID: "req-q", sessionID: "s1", toolName: "Bash", summary: "git status", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqQ)
+        let vQ = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vQ.sessionID)
+        let rQ = policy.handleCompletedTranscription(sessionID: vQ.sessionID, rawText: "批准？。", targetAtStart: vQ.target, focusGenerationAtStart: vQ.focusGeneration)
+        XCTAssertFalse(rQ.effects.contains(where: { if case .resolveApproval = $0 { return true }; return false }))
+        XCTAssertEqual(policy.overlay, .approval(reqQ))
+        _ = policy.expireOrWithdrawApproval(requestID: "req-q")
+
+        // 2. Toggling tuiArrowMode while in-flight transcription does NOT convert dictation "批准" into sendConfirmReturn
+        policy.strictSafetyMode = false
+        let inFlightDict = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: inFlightDict.sessionID)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 3, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let afterToggleRes = policy.handleCompletedTranscription(sessionID: inFlightDict.sessionID, rawText: "批准", targetAtStart: inFlightDict.target, focusGenerationAtStart: inFlightDict.focusGeneration)
+        XCTAssertFalse(afterToggleRes.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+        XCTAssertTrue(afterToggleRes.effects.contains(where: { if case .insertDraft(_, let t, _) = $0 { return t == "批准" }; return false }))
+        _ = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 4, holdDuration: 0.1))
+
+        // 3. Queued approvals: handoff promotes next queued request and keeps tuiArrowMode false so next overlay stays intact
+        let q1 = ApprovalRequest(requestID: "q-1", sessionID: "s1", toolName: "Bash", summary: "cmd 1", risk: .low, createdAt: now, expiresAt: now + 30)
+        let q2 = ApprovalRequest(requestID: "q-2", sessionID: "s1", toolName: "Bash", summary: "cmd 2", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(q1)
+        _ = policy.presentApprovalRequest(q2)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 5))
+        let h1 = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 5, holdDuration: 0.1))
+        XCTAssertTrue(h1.effects.contains(.passthroughApproval(requestID: "q-1")))
+        XCTAssertEqual(policy.overlay, .approval(q2))
+        XCTAssertFalse(policy.tuiArrowMode)
+        _ = policy.expireOrWithdrawApproval(requestID: "q-2")
+
+        // 4. Button inside allowlisted Orca (isEditableTextFocus: false) does NOT get codingDraft dictation
+        let orcaButton = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "orca",
+            focusedElementFingerprint: "AXButton||Run||||",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: false,
+            isTerminalInput: false,
+            appDisplayName: "Orca",
+            windowID: 101
+        )
+        _ = policy.updateTarget(orcaButton)
+        let btnVoice = policy.authorizeIncomingVoiceStream()!
+        XCTAssertEqual(btnVoice.destination, .homeVoice)
+        policy.cancelActiveVoiceAuthorization(sessionID: btnVoice.sessionID)
+
+        // 5. Switching to another window with identical box geometry (windowID 201 -> 202) invalidates stagedDraft Return & delayed dictation
+        _ = policy.updateTarget(notesBox1)
+        let nAuth = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: nAuth.sessionID)
+        let nInsert = policy.handleCompletedTranscription(sessionID: nAuth.sessionID, rawText: "第一条备忘录", targetAtStart: nAuth.target, focusGenerationAtStart: nAuth.focusGeneration)
+        guard case .insertDraft(let tok, _, _)? = nInsert.effects.first(where: { if case .insertDraft = $0 { return true }; return false }) else {
+            return XCTFail("Expected insertDraft")
+        }
+        _ = policy.confirmDraftInserted(token: tok, verifiedAXInsertion: true, pastedUnconfirmed: false)
+        XCTAssertNotNil(policy.stagedDraft)
+        _ = policy.updateTarget(notesBox2SameGeomDiffWin)
+        XCTAssertNil(policy.stagedDraft)
+        let okAfterSwitch = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 6, holdDuration: 0.1))
+        XCTAssertFalse(okAfterSwitch.effects.contains(where: { if case .sendReturn = $0 { return true }; return false }))
+        XCTAssertFalse(notesBox1.matchesInputElement(notesBox2SameGeomDiffWin))
+
+        // Unresolved snapshots never match each other
+        let unres1 = TargetSnapshot(bundleID: "com.apple.Notes", pid: 4444, focusedElementFingerprint: "", focusResolved: false)
+        let unres2 = TargetSnapshot(bundleID: "com.apple.Notes", pid: 4444, focusedElementFingerprint: "", focusResolved: false)
+        XCTAssertFalse(unres1.matchesInputElement(unres2))
+
+        // 6. Round-3 regressions:
+        // 6a. TargetSnapshot.matchesLiveExecutionTarget requires resolved live focus, matching PID/bundleID, windowID, and same element when resolved
+        XCTAssertFalse(notesBox1.matchesLiveExecutionTarget(nil, frontmostBundleID: "com.apple.Notes", frontmostPID: 4444))
+        XCTAssertFalse(notesBox1.matchesLiveExecutionTarget(unres1, frontmostBundleID: "com.apple.Notes", frontmostPID: 4444))
+        XCTAssertFalse(notesBox1.matchesLiveExecutionTarget(notesBox1, frontmostBundleID: "com.apple.Notes", frontmostPID: 9999))
+        let notesNoWid = TargetSnapshot(bundleID: "com.apple.Notes", pid: 4444, windowTitle: "Notes", focusedElementFingerprint: notesBox1.focusedElementFingerprint, focusResolved: true, windowID: nil)
+        XCTAssertFalse(notesBox1.matchesLiveExecutionTarget(notesNoWid, frontmostBundleID: "com.apple.Notes", frontmostPID: 4444))
+        XCTAssertFalse(notesBox1.matchesLiveExecutionTarget(notesBox2SameGeomDiffWin, frontmostBundleID: "com.apple.Notes", frontmostPID: 4444))
+        let notesOtherBoxSameWin = TargetSnapshot(bundleID: "com.apple.Notes", pid: 4444, windowTitle: "备忘录", focusedElementFingerprint: "AXTextField||Search|||10,10,200,30|@0,0,900,700", focusResolved: true, isSecureField: false, isEditableTextFocus: true, isTerminalInput: false, appDisplayName: "Notes", windowID: 201)
+        XCTAssertFalse(notesBox1.matchesLiveExecutionTarget(notesOtherBoxSameWin, frontmostBundleID: "com.apple.Notes", frontmostPID: 4444))
+        XCTAssertTrue(notesBox1.matchesLiveExecutionTarget(notesOtherBoxSameWin, frontmostBundleID: "com.apple.Notes", frontmostPID: 4444, requireSameElement: false))
+        XCTAssertTrue(notesBox1.matchesLiveExecutionTarget(notesBox1, frontmostBundleID: "com.apple.Notes", frontmostPID: 4444))
+
+        // 6b. Question mark after reply prefix ("回复？要不要先等等？" / "回复 要不要先等等？") must NOT trigger custom denial, while explicit colon preserves body
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "回复？要不要先等等？"))
+        XCTAssertNil(ActionPolicyEngine.parseStandaloneApprovalOrOptionCommand(from: "回复？要不要先等等？"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "回复 要不要先等等？"))
+        XCTAssertNil(ActionPolicyEngine.parseStandaloneApprovalOrOptionCommand(from: "回复 要不要先等等？"))
+        XCTAssertEqual(ActionPolicyEngine.parseApprovalVoiceIntent(from: "回复：要不要先跑测试？"), .customDecision("要不要先跑测试？"))
+        XCTAssertEqual(ActionPolicyEngine.parseApprovalVoiceIntent(from: "回复 改成只读模式"), .customDecision("改成只读模式"))
+
+        // 6c. TUI option mode authorizes allowlisted non-editable button under .tuiOptionDecision, supports option commands, blocks draft writes
+        _ = policy.updateTarget(orcaButton)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 7, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let tuiBtnVoice = policy.authorizeIncomingVoiceStream()!
+        XCTAssertEqual(tuiBtnVoice.destination, .tuiOptionDecision)
+        XCTAssertTrue(tuiBtnVoice.tuiArrowModeAtStart)
+        policy.beginVoiceTranscription(sessionID: tuiBtnVoice.sessionID)
+        let optRes = policy.handleCompletedTranscription(sessionID: tuiBtnVoice.sessionID, rawText: "选第2个", targetAtStart: tuiBtnVoice.target, focusGenerationAtStart: tuiBtnVoice.focusGeneration)
+        XCTAssertTrue(optRes.effects.contains(.navKey(key: .digit(2), target: orcaButton)))
+
+        let tuiReplyVoice = policy.authorizeIncomingVoiceStream()!
+        XCTAssertEqual(tuiReplyVoice.destination, .tuiOptionDecision)
+        policy.beginVoiceTranscription(sessionID: tuiReplyVoice.sessionID)
+        let replyBlocked = policy.handleCompletedTranscription(sessionID: tuiReplyVoice.sessionID, rawText: "回复 测试写入按钮", targetAtStart: tuiReplyVoice.target, focusGenerationAtStart: tuiReplyVoice.focusGeneration)
+        XCTAssertFalse(replyBlocked.effects.contains(where: { if case .insertDraft = $0 { return true }; return false }))
+
+        let tuiConfirmVoice = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: tuiConfirmVoice.sessionID)
+        let voiceConfirmRes = policy.handleCompletedTranscription(sessionID: tuiConfirmVoice.sessionID, rawText: "批准", targetAtStart: tuiConfirmVoice.target, focusGenerationAtStart: tuiConfirmVoice.focusGeneration)
+        XCTAssertTrue(voiceConfirmRes.effects.contains(.sendConfirmReturn(target: orcaButton)))
+        XCTAssertFalse(voiceConfirmRes.effects.contains(where: { if case .showToast = $0 { return true }; return false }))
+
+        // 6d. Draft OK short press emits .sendReturn without optimistic "已发送" toast
+        _ = policy.updateTarget(notesBox1)
+        let draftAuth2 = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: draftAuth2.sessionID)
+        let ins2 = policy.handleCompletedTranscription(sessionID: draftAuth2.sessionID, rawText: "草稿正文", targetAtStart: draftAuth2.target, focusGenerationAtStart: draftAuth2.focusGeneration)
+        guard case .insertDraft(let tok2, _, _)? = ins2.effects.first(where: { if case .insertDraft = $0 { return true }; return false }) else {
+            return XCTFail("Expected insertDraft for notesBox1")
+        }
+        _ = policy.confirmDraftInserted(token: tok2, verifiedAXInsertion: true, pastedUnconfirmed: false)
+        let okDraftRes = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 8, holdDuration: 0.1))
+        XCTAssertTrue(okDraftRes.effects.contains(.sendReturn(target: notesBox1)))
+        XCTAssertFalse(okDraftRes.effects.contains(where: { if case .showToast = $0 { return true }; return false }))
+
+        // 7. Round-1 consolidated review regressions:
+        // 7a. Long-press OK direct confirmation binds windowID (title change in same windowID survives; switching windowID cancels)
+        _ = policy.updateTarget(notesBox1)
+        _ = policy.handleGesture(.down(button: .ok, source: .iohid, generation: 20))
+        let notesBox1TitleChanged = TargetSnapshot(
+            bundleID: notesBox1.bundleID,
+            pid: notesBox1.pid,
+            windowTitle: "Notes - Updated",
+            focusedElementFingerprint: notesBox1.focusedElementFingerprint,
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: false,
+            appDisplayName: "Notes",
+            windowID: 201
+        )
+        _ = policy.updateTarget(notesBox1TitleChanged)
+        let lpSameWinTick = policy.handleGesture(.longPressTriggered(button: .ok, threshold: 0.85, source: .iohid, generation: 20))
+        XCTAssertFalse(lpSameWinTick.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("请重新长按") }; return false }))
+        _ = policy.updateTarget(notesBox2SameGeomDiffWin)
+        XCTAssertTrue(policy.tuiArrowMode == false)
+        let lpDiffWinRel = policy.handleGesture(.longPressReleased(button: .ok, holdDuration: 0.9, source: .iohid, generation: 20))
+        XCTAssertFalse(lpDiffWinRel.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+
+        // 7b. Approval passthrough binds origin app/terminal and clears stagedDraft when TUI OK confirms
+        let reqClaude = ApprovalRequest(requestID: "req-cl-1", sessionID: "s1", toolName: "Bash", summary: "pwd", risk: .low, createdAt: now, expiresAt: now + 30, source: "claude")
+        _ = policy.updateTarget(notesBox1)
+        _ = policy.presentApprovalRequest(reqClaude)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 21))
+        _ = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 21, holdDuration: 0.1))
+        XCTAssertFalse(policy.tuiArrowMode, "Non-terminal Notes must not receive Claude TUI arrow handoff")
+
+        // Staged draft cleared on TUI option-mode OK confirmation
+        _ = policy.updateTarget(notesBox1)
+        let dAuth3 = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: dAuth3.sessionID)
+        let dIns3 = policy.handleCompletedTranscription(sessionID: dAuth3.sessionID, rawText: "待清除草稿", targetAtStart: dAuth3.target, focusGenerationAtStart: dAuth3.focusGeneration)
+        if case .insertDraft(let dTok3, _, _)? = dIns3.effects.first(where: { if case .insertDraft = $0 { return true }; return false }) {
+            _ = policy.confirmDraftInserted(token: dTok3, verifiedAXInsertion: true, pastedUnconfirmed: false)
+        }
+        XCTAssertNotNil(policy.stagedDraft)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 22, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let okTui = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 23, holdDuration: 0.1))
+        XCTAssertTrue(okTui.effects.contains(.sendReturn(target: notesBox1)))
+        XCTAssertNil(policy.stagedDraft)
+        let secondOk = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 24, holdDuration: 0.1))
+        XCTAssertFalse(secondOk.effects.contains(where: { if case .sendReturn = $0 { return true }; return false }))
+
+        // 7c. Alternative/disjunctive questions & hesitation phrases without '?' must NOT deny/close approval
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "批准还是拒绝"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "同意还是取消"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "行不行"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "先等等"))
+        let reqAlt = ApprovalRequest(requestID: "req-alt", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqAlt)
+        let vAlt = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vAlt.sessionID)
+        let rAlt = policy.handleCompletedTranscription(sessionID: vAlt.sessionID, rawText: "批准还是拒绝", targetAtStart: vAlt.target, focusGenerationAtStart: vAlt.focusGeneration)
+        XCTAssertFalse(rAlt.effects.contains(where: { if case .resolveApprovalWithMessage = $0 { return true }; return false }))
+        XCTAssertEqual(policy.overlay, .approval(reqAlt))
+        _ = policy.expireOrWithdrawApproval(requestID: "req-alt")
+
+        // 7d. Explicit dictation prefix ("输入：...") in local codingDraft strips prefix into focused editable field
+        _ = policy.updateTarget(notesBox1)
+        let localPrefixAuth = policy.authorizeIncomingVoiceStream()!
+        XCTAssertEqual(localPrefixAuth.destination, .codingDraft)
+        policy.beginVoiceTranscription(sessionID: localPrefixAuth.sessionID)
+        let localPrefixRes = policy.handleCompletedTranscription(sessionID: localPrefixAuth.sessionID, rawText: "输入：明天三点开会", targetAtStart: localPrefixAuth.target, focusGenerationAtStart: localPrefixAuth.focusGeneration)
+        XCTAssertTrue(localPrefixRes.effects.contains(where: { if case .insertDraft(_, let txt, _) = $0 { return txt == "明天三点开会" }; return false }))
+        _ = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 25, holdDuration: 0.1))
+
+        // 7e. Long-press Back Ctrl+C requires resolved focus
+        let ghosttyUnresolved = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 7777, windowTitle: "ghostty", focusedElementFingerprint: "", focusResolved: false)
+        _ = policy.updateTarget(ghosttyUnresolved)
+        let unresolvedBack = policy.handleGesture(.longPressTriggered(button: .back, threshold: 0.85, source: .iohid, generation: 26))
+        XCTAssertFalse(unresolvedBack.effects.contains(where: { if case .sendCtrlC = $0 { return true }; return false }))
+        let ghosttyResolved = TargetSnapshot(bundleID: "com.mitchellh.ghostty", pid: 7777, windowTitle: "ghostty", focusedElementFingerprint: "AXTextArea||", focusResolved: true, isEditableTextFocus: true, isTerminalInput: true, windowID: 501)
+        _ = policy.updateTarget(ghosttyResolved)
+        let resolvedBack = policy.handleGesture(.longPressTriggered(button: .back, threshold: 0.85, source: .iohid, generation: 27))
+        XCTAssertTrue(resolvedBack.effects.contains(.sendCtrlC(target: ghosttyResolved)))
+        XCTAssertTrue(resolvedBack.effects.contains(.showToast(message: "⌃C 中断 → Ghostty")))
+
+        // 8. Round-2 consolidated review regressions:
+        // 8a. Approval handoff rejects mismatched workspace, missing workspace, AND same-window split pane change
+        let orcaTerm = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "⠋ orca",
+            focusedElementFingerprint: "AXTextField||Terminal input",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: true,
+            appDisplayName: "Orca",
+            windowID: 807
+        )
+        let reqWrongWs = ApprovalRequest(requestID: "req-ws-bad", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30, source: "claude", workspace: "/work/other-repo")
+        _ = policy.updateTarget(orcaTerm)
+        _ = policy.presentApprovalRequest(reqWrongWs)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 28))
+        _ = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 28, holdDuration: 0.1))
+        XCTAssertFalse(policy.tuiArrowMode, "Mismatched workspace must NOT auto-arm TUI arrow mode")
+
+        let reqNoWs = ApprovalRequest(requestID: "req-nows", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30, source: "claude", workspace: nil)
+        _ = policy.presentApprovalRequest(reqNoWs)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 29))
+        _ = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 29, holdDuration: 0.1))
+        XCTAssertFalse(policy.tuiArrowMode, "Unknown workspace must NOT auto-arm TUI arrow mode")
+
+        // Approval handoff emits passthroughApproval and keeps tuiArrowMode false (even when workspace name matches) so unverified panes never receive blind keys
+        let orcaPane1 = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "⠋ orca",
+            focusedElementFingerprint: "AXTextField||Terminal input||pane-1",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: true,
+            appDisplayName: "Orca",
+            windowID: 808
+        )
+        let reqPane1 = ApprovalRequest(requestID: "req-pane1", sessionID: "s1", toolName: "Bash", summary: "pwd", risk: .low, createdAt: now, expiresAt: now + 30, source: "claude", workspace: "/work/orca")
+        _ = policy.updateTarget(orcaPane1)
+        _ = policy.presentApprovalRequest(reqPane1)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 30))
+        let hPane1 = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 30, holdDuration: 0.1))
+        XCTAssertTrue(hPane1.effects.contains(.passthroughApproval(requestID: "req-pane1")))
+        XCTAssertFalse(policy.tuiArrowMode, "Approval handoff must keep tuiArrowMode false until manual selection")
+
+        // 8b. README examples, hesitation normalization ("请等一下"), and free-form non-directive phrases
+        XCTAssertEqual(ActionPolicyEngine.parseApprovalVoiceIntent(from: "交回终端选选项"), .switchToOptions)
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "请等一下"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "我再想想"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "今天天气不错"))
+        XCTAssertEqual(ActionPolicyEngine.parseApprovalVoiceIntent(from: "回复：先做个备份再执行"), .customDecision("先做个备份再执行"))
+        XCTAssertEqual(ActionPolicyEngine.parseStandaloneApprovalOrOptionCommand(from: "上一个"), .arrow(.up))
+        XCTAssertEqual(ActionPolicyEngine.parseStandaloneApprovalOrOptionCommand(from: "下一个"), .arrow(.down))
+
+        // 8c. Explicit dictation prefix preserves trailing punctuation ("输入：明天去不去？")
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "输入：明天去不去？"), "明天去不去？")
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "打字：太好了！"), "太好了！")
+        _ = policy.updateTarget(notesBox1)
+        let punctAuth = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: punctAuth.sessionID)
+        let punctRes = policy.handleCompletedTranscription(sessionID: punctAuth.sessionID, rawText: "输入：明天去不去？", targetAtStart: punctAuth.target, focusGenerationAtStart: punctAuth.focusGeneration)
+        XCTAssertTrue(punctRes.effects.contains(where: { if case .insertDraft(_, let t, _) = $0 { return t == "明天去不去？" }; return false }))
+        _ = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 31, holdDuration: 0.1))
+
+        // 9. Round-3 consolidated review regressions:
+        // 9a. Voice follow-up ("选第2个", "上一个") in TUI option mode MUST preserve bound windowID (same-PID window switch still fails closed)
+        let orcaPaneOtherWin = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "orca-other",
+            focusedElementFingerprint: "AXTextField||Terminal input||pane-1",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: true,
+            appDisplayName: "Orca",
+            windowID: 809
+        )
+        _ = policy.updateTarget(orcaPane1)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 32, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let tuiOpt1 = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: tuiOpt1.sessionID)
+        let optSelRes = policy.handleCompletedTranscription(sessionID: tuiOpt1.sessionID, rawText: "选第2个", targetAtStart: tuiOpt1.target, focusGenerationAtStart: tuiOpt1.focusGeneration)
+        XCTAssertTrue(optSelRes.effects.contains(.navKey(key: .digit(2), target: orcaPane1)))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let tuiOpt2 = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: tuiOpt2.sessionID)
+        let optArrowRes = policy.handleCompletedTranscription(sessionID: tuiOpt2.sessionID, rawText: "上一个", targetAtStart: tuiOpt2.target, focusGenerationAtStart: tuiOpt2.focusGeneration)
+        XCTAssertTrue(optArrowRes.effects.contains(.arrowKey(direction: .up, target: orcaPane1)))
+        XCTAssertTrue(policy.tuiArrowMode)
+        // Start "批准" voice session while still in win 808, then focus changes to same-PID win 809 before transcription finishes -> must exit & block!
+        let tuiDelayedConfirm = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: tuiDelayedConfirm.sessionID)
+        _ = policy.updateTarget(orcaPaneOtherWin)
+        XCTAssertFalse(policy.tuiArrowMode, "Preserved bound windowID must still exit tuiArrowMode on window change")
+        let blockedConfirm = policy.handleCompletedTranscription(sessionID: tuiDelayedConfirm.sessionID, rawText: "批准", targetAtStart: tuiDelayedConfirm.target, focusGenerationAtStart: tuiDelayedConfirm.focusGeneration)
+        XCTAssertFalse(blockedConfirm.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+
+        // 9b. Unprefixed hesitation & directive utterances must NOT deny/close approval; explicit "回复：" allows even 3-char instructions
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "我还没想好，等会再改成只读"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "先等等吧"))
+        XCTAssertNil(ActionPolicyEngine.parseApprovalVoiceIntent(from: "先备份"))
+        XCTAssertEqual(ActionPolicyEngine.parseApprovalVoiceIntent(from: "回复：先备份"), .customDecision("先备份"))
+        let reqHesitate = ApprovalRequest(requestID: "req-hes", sessionID: "s1", toolName: "Bash", summary: "rm /tmp/x", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqHesitate)
+        let vHes = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vHes.sessionID)
+        let rHes = policy.handleCompletedTranscription(sessionID: vHes.sessionID, rawText: "我还没想好，等会再改成只读", targetAtStart: vHes.target, focusGenerationAtStart: vHes.focusGeneration)
+        XCTAssertFalse(rHes.effects.contains(where: { if case .resolveApprovalWithMessage = $0 { return true }; return false }))
+        XCTAssertEqual(policy.overlay, .approval(reqHesitate))
+        _ = policy.expireOrWithdrawApproval(requestID: "req-hes")
+
+        // 9c. Real Unix socketpair non-blocking test verifying ApprovalIPCFraming sends >1200B Chinese message cleanly without truncation
+        var sv: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
+        defer {
+            if sv[0] >= 0 { close(sv[0]) }
+            if sv[1] >= 0 { close(sv[1]) }
+        }
+        _ = fcntl(sv[0], F_SETFL, O_NONBLOCK)
+        var smallBuf: Int32 = 512
+        _ = setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
+        let longTail = "——最终确认步骤：先备份再继续执行！END"
+        let longChineseMsg = String(repeating: "请不要直接修改生产配置，先检查差异并输出预览；", count: 30) + longTail
+        XCTAssertGreaterThan(longChineseMsg.utf8.count, 1200)
+        let encoded = try! ApprovalIPCFraming.encodeResponse(requestID: "req-ipc-long", decision: "deny", message: longChineseMsg)
+
+        let readFD = sv[1]
+        var receivedData = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buf = [UInt8](repeating: 0, count: 256)
+            while true {
+                let n = Darwin.read(readFD, &buf, buf.count)
+                if n > 0 {
+                    receivedData.append(contentsOf: buf[0..<n])
+                    usleep(1000)
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            readGroup.leave()
+        }
+
+        let sentAll = ApprovalIPCFraming.sendAll(fd: sv[0], data: encoded, timeoutMs: 3000)
+        close(sv[0])
+        sv[0] = -1
+        XCTAssertEqual(readGroup.wait(timeout: .now() + 3.0), .success)
+        XCTAssertTrue(sentAll)
+        XCTAssertEqual(receivedData.last, 0x0A)
+        let decodedObj = try! JSONSerialization.jsonObject(with: receivedData.dropLast()) as? [String: Any]
+        XCTAssertEqual(decodedObj?["request_id"] as? String, "req-ipc-long")
+        XCTAssertEqual(decodedObj?["decision"] as? String, "deny")
+        let decodedMsg = decodedObj?["message"] as? String
+        XCTAssertEqual(decodedMsg, longChineseMsg)
+        XCTAssertTrue(decodedMsg?.hasSuffix(longTail) == true)
+
+        // 10. Round-4 regressions (from clean-branch review):
+        // 10a. Non-strict allowAllRemoteApprovals=false destructive request ALSO refuses passthrough (via button OR voice)
+        policy.strictSafetyMode = false
+        policy.allowAllRemoteApprovals = false
+        let reqBlocked = ApprovalRequest(requestID: "req-blk-h", sessionID: "s1", toolName: "Bash", summary: "rm -rf /", risk: .destructive, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqBlocked)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 40))
+        let blkBtnHandoff = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 40, holdDuration: 0.1))
+        XCTAssertFalse(blkBtnHandoff.effects.contains(.passthroughApproval(requestID: "req-blk-h")))
+        XCTAssertEqual(policy.overlay, .approval(reqBlocked))
+        let blkVoiceHandoff = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: blkVoiceHandoff.sessionID)
+        let blkVoiceRes = policy.handleCompletedTranscription(sessionID: blkVoiceHandoff.sessionID, rawText: "选第1个", targetAtStart: blkVoiceHandoff.target, focusGenerationAtStart: blkVoiceHandoff.focusGeneration)
+        XCTAssertFalse(blkVoiceRes.effects.contains(.passthroughApproval(requestID: "req-blk-h")))
+        XCTAssertEqual(policy.overlay, .approval(reqBlocked))
+        _ = policy.expireOrWithdrawApproval(requestID: "req-blk-h")
+        policy.allowAllRemoteApprovals = true
+
+        // 10b. Same-window control switch (notesBox1 -> notesOtherBoxSameWin) cancels direct long-press OK AND cancels TUI option voice session
+        _ = policy.updateTarget(notesBox1)
+        _ = policy.handleGesture(.down(button: .ok, source: .iohid, generation: 41))
+        _ = policy.updateTarget(notesOtherBoxSameWin)
+        let lpSwitchTick = policy.handleGesture(.longPressTriggered(button: .ok, threshold: 0.85, source: .iohid, generation: 41))
+        XCTAssertFalse(policy.isApprovalHoldReady)
+        XCTAssertFalse(lpSwitchTick.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已达长按阈值") }; return false }))
+        let lpSwitchRel = policy.handleGesture(.longPressReleased(button: .ok, holdDuration: 0.9, source: .iohid, generation: 41))
+        XCTAssertFalse(lpSwitchRel.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+
+        let orcaPane2SameWin = TargetSnapshot(
+            bundleID: "com.stablyai.orca",
+            pid: 3333,
+            windowTitle: "⠋ orca",
+            focusedElementFingerprint: "AXTextField||Terminal input||pane-2",
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: true,
+            isTerminalInput: true,
+            appDisplayName: "Orca",
+            windowID: 808
+        )
+        _ = policy.updateTarget(orcaPane1)
+        _ = policy.handleGesture(.shortPress(button: .netflix, source: .iohid, generation: 42, holdDuration: 0.1))
+        XCTAssertTrue(policy.tuiArrowMode)
+        let paneVoice = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: paneVoice.sessionID)
+        let switchPaneRes = policy.updateTarget(orcaPane2SameWin)
+        XCTAssertTrue(switchPaneRes.effects.contains(.stopVoiceCapture(cancel: true)) || policy.pendingTranscriptionSessions[paneVoice.sessionID] == nil)
+        let blockedPaneVoiceRes = policy.handleCompletedTranscription(sessionID: paneVoice.sessionID, rawText: "批准", targetAtStart: paneVoice.target, focusGenerationAtStart: paneVoice.focusGeneration)
+        XCTAssertFalse(blockedPaneVoiceRes.effects.contains(where: { if case .sendConfirmReturn = $0 { return true }; return false }))
+
+        // 10c. Custom voice decision does NOT emit premature "已发送语音决策" toast from policy, and ApprovalIPCFraming.sendAll returns false on closed peer socket
+        let reqVoiceToast = ApprovalRequest(requestID: "req-v-toast", sessionID: "s1", toolName: "Bash", summary: "echo hi", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqVoiceToast)
+        let vToast = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vToast.sessionID)
+        let rVoiceToast = policy.handleCompletedTranscription(sessionID: vToast.sessionID, rawText: "回复：只检查不写入", targetAtStart: vToast.target, focusGenerationAtStart: vToast.focusGeneration)
+        XCTAssertTrue(rVoiceToast.effects.contains(.resolveApprovalWithMessage(requestID: "req-v-toast", decision: .deny, message: "只检查不写入")))
+        XCTAssertFalse(rVoiceToast.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已发送") }; return false }))
+
+        var closedPair: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &closedPair), 0)
+        close(closedPair[1])
+        let closedSendOk = ApprovalIPCFraming.sendAll(fd: closedPair[0], data: encoded, timeoutMs: 200)
+        close(closedPair[0])
+        XCTAssertFalse(closedSendOk)
+
+        // 11. Round-5 regressions: approve/deny/passthrough NEVER emit premature optimistic success toasts from policy
+        let reqToastCheck = ApprovalRequest(requestID: "req-tc", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastCheck)
+        _ = policy.handleGesture(.down(button: .ok, source: .iohid, generation: 50))
+        let resApproveBtn = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 50, holdDuration: 0.1))
+        XCTAssertTrue(resApproveBtn.effects.contains(.resolveApproval(requestID: "req-tc", decision: .allow)))
+        XCTAssertFalse(resApproveBtn.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已批准") }; return false }))
+
+        let reqToastDeny = ApprovalRequest(requestID: "req-td", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastDeny)
+        _ = policy.handleGesture(.down(button: .back, source: .iohid, generation: 51))
+        let resDenyBtn = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 51, holdDuration: 0.1))
+        XCTAssertTrue(resDenyBtn.effects.contains(.resolveApproval(requestID: "req-td", decision: .deny)))
+        XCTAssertFalse(resDenyBtn.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已拒绝") }; return false }))
+
+        let reqToastPass = ApprovalRequest(requestID: "req-tp", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastPass)
+        _ = policy.handleGesture(.down(button: .down, source: .iohid, generation: 52))
+        let resPassBtn = policy.handleGesture(.shortPress(button: .down, source: .iohid, generation: 52, holdDuration: 0.1))
+        XCTAssertTrue(resPassBtn.effects.contains(.passthroughApproval(requestID: "req-tp")))
+        XCTAssertFalse(resPassBtn.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已交还终端") }; return false }))
+
+        let reqToastVoice = ApprovalRequest(requestID: "req-tv", sessionID: "s1", toolName: "Bash", summary: "ls", risk: .low, createdAt: now, expiresAt: now + 30)
+        _ = policy.presentApprovalRequest(reqToastVoice)
+        let vApprove = policy.authorizeIncomingVoiceStream()!
+        policy.beginVoiceTranscription(sessionID: vApprove.sessionID)
+        let rVoiceApp = policy.handleCompletedTranscription(sessionID: vApprove.sessionID, rawText: "批准", targetAtStart: vApprove.target, focusGenerationAtStart: vApprove.focusGeneration)
+        XCTAssertTrue(rVoiceApp.effects.contains(.resolveApproval(requestID: "req-tv", decision: .allow)))
+        XCTAssertFalse(rVoiceApp.effects.contains(where: { if case .showToast(let m) = $0 { return m.contains("已批准") }; return false }))
     }
 }

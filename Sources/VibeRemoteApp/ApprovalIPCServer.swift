@@ -57,12 +57,6 @@ public final class ApprovalIPCServer {
         let workspace: String?
     }
 
-    private struct WireResponse: Encodable {
-        let v: Int = 1
-        let request_id: String
-        let decision: String
-    }
-
     public init(socketPath: String = ApprovalIPCServer.defaultSocketPath()) {
         self.socketPath = socketPath
         self.ioQueue.setSpecific(key: queueKey, value: 1)
@@ -239,21 +233,32 @@ public final class ApprovalIPCServer {
         }
     }
 
-    public func resolve(requestID: String, decision: ApprovalDecision) {
-        resolveRaw(requestID: requestID, decision: decision.rawValue)
+    public func resolve(
+        requestID: String,
+        decision: ApprovalDecision,
+        message: String? = nil,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        resolveRaw(requestID: requestID, decision: decision.rawValue, message: message, completion: completion)
     }
 
-    public func resolveRaw(requestID: String, decision: String) {
+    public func resolveRaw(
+        requestID: String,
+        decision: String,
+        message: String? = nil,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         ioQueue.async { [weak self] in
-            guard let self, let conn = self.activeClients.removeValue(forKey: requestID) else { return }
-            let resp = WireResponse(request_id: requestID, decision: decision)
-            if var data = try? JSONEncoder().encode(resp) {
-                data.append(0x0A)
-                _ = data.withUnsafeBytes { raw in
-                    Darwin.send(conn.fd, raw.baseAddress, data.count, 0)
-                }
+            guard let self, let conn = self.activeClients.removeValue(forKey: requestID) else {
+                completion?(false)
+                return
+            }
+            var sentOK = false
+            if let data = try? ApprovalIPCFraming.encodeResponse(requestID: requestID, decision: decision, message: message) {
+                sentOK = ApprovalIPCFraming.sendAll(fd: conn.fd, data: data)
             }
             self.closeClientLocked(conn, notifyDisconnect: false)
+            completion?(sentOK)
         }
     }
 

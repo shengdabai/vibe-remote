@@ -92,16 +92,22 @@ MAC_APP_ALIASES: dict[str, str] = {
     "微信": "WeChat",
     "wechat": "WeChat",
     "飞书": "Feishu",
+    "feishu": "Feishu",
     "lark": "Lark",
     "访达": "Finder",
     "finder": "Finder",
     "终端": "Terminal",
     "terminal": "Terminal",
+    "iterm": "iTerm",
+    "iterm2": "iTerm",
     "chrome": "Google Chrome",
     "谷歌浏览器": "Google Chrome",
+    "谷歌": "Google Chrome",
+    "google chrome": "Google Chrome",
     "浏览器": "Safari",
     "safari": "Safari",
     "备忘录": "Notes",
+    "苹果备忘录": "Notes",
     "notes": "Notes",
     "音乐": "Music",
     "music": "Music",
@@ -114,13 +120,116 @@ MAC_APP_ALIASES: dict[str, str] = {
     "ghostty": "Ghostty",
     "cursor": "Cursor",
     "antigravity": "Antigravity",
+    "agy": "Antigravity",
     "orca": "Orca",
+    "虎鲸": "Orca",
     "vscode": "Visual Studio Code",
     "vs code": "Visual Studio Code",
     "xcode": "Xcode",
     "chatgpt": "ChatGPT",
     "claude": "Claude",
+    "codex": "Codex",
+    "gemini": "Gemini",
+    "信息": "Messages",
+    "短信": "Messages",
+    "messages": "Messages",
+    "邮件": "Mail",
+    "mail": "Mail",
+    "提醒事项": "Reminders",
+    "reminders": "Reminders",
+    "日历": "Calendar",
+    "calendar": "Calendar",
+    "obsidian": "Obsidian",
+    "黑曜石": "Obsidian",
+    "notion": "Notion",
+    "文本编辑": "TextEdit",
+    "textedit": "TextEdit",
+    "pages": "Pages",
+    "slack": "Slack",
+    "telegram": "Telegram",
+    "电报": "Telegram",
+    "聚焦搜索": "Spotlight",
+    "spotlight": "Spotlight",
 }
+
+MAC_APP_FALLBACK_NAMES: dict[str, list[str]] = {
+    "Notes": ["Notes", "备忘录"],
+    "WeChat": ["WeChat", "微信"],
+    "Feishu": ["Feishu", "Lark", "飞书"],
+    "Lark": ["Lark", "Feishu", "飞书"],
+    "Safari": ["Safari", "Safari浏览器"],
+    "Calendar": ["Calendar", "日历"],
+    "Reminders": ["Reminders", "提醒事项"],
+    "Messages": ["Messages", "信息"],
+    "TextEdit": ["TextEdit", "文本编辑"],
+    "Finder": ["Finder", "访达"],
+    "iTerm": ["iTerm", "iTerm2"],
+    "Visual Studio Code": ["Visual Studio Code", "Code"],
+}
+
+MAC_BROWSER_APPS: set[str] = {
+    "Safari",
+    "Google Chrome",
+    "Arc",
+    "Brave Browser",
+    "Firefox",
+    "Microsoft Edge",
+}
+
+MAC_PURE_TERMINAL_APPS: set[str] = {
+    "Terminal",
+    "iTerm",
+    "iTerm2",
+    "Ghostty",
+    "Warp",
+    "WezTerm",
+    "Kitty",
+    "Orca",
+}
+
+MAC_NEW_DOC_APPS: set[str] = {
+    "Notes",
+    "TextEdit",
+    "Pages",
+    "Obsidian",
+    "Bear",
+    "Notion",
+    "Craft",
+    "Typora",
+    "Sublime Text",
+    "Visual Studio Code",
+    "Cursor",
+}
+
+
+def _sanitize_for_terminal(text: str) -> str:
+    """Equivalent of Swift TextSanitizer.sanitizeForTerminal: strip controls and flatten tabs/newlines."""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif (code < 0x20) or (0x7F <= code <= 0x9F):
+            continue
+        else:
+            out.append(ch)
+    collapsed = re.sub(r"[ ]{2,}", " ", "".join(out))
+    return collapsed.strip()
+
+
+def _sanitize_for_desktop_composer(text: str) -> str:
+    """Equivalent of Swift TextSanitizer.sanitizeForDesktopComposer: preserve legitimate newlines/tabs, strip unsafe C0/C1 controls."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    for ch in normalized:
+        code = ord(ch)
+        if ch in ("\n", "\t"):
+            out.append(ch)
+        elif (code < 0x20) or (0x7F <= code <= 0x9F):
+            continue
+        else:
+            out.append(ch)
+    return "".join(out).strip(" \t\n")
 
 ADB_KEYCODES: dict[str, tuple[int, str]] = {
     "home": (3, "已返回主页"),
@@ -411,6 +520,8 @@ _JXA_PB_SET = (
     'if (!jsonStr || jsonStr.isNil()) throw new Error("invalid_set_json"); '
     'const payload = JSON.parse(ObjC.unwrap(jsonStr)); '
     'const d = $.NSData.alloc.initWithBase64EncodedStringOptions(payload.textB64, 0); '
+    'const decStrObj = (d && !d.isNil()) ? $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding) : null; '
+    'const expectedText = (decStrObj && !decStrObj.isNil()) ? ObjC.unwrap(decStrObj) : ""; '
     'const m = $.NSString.stringWithString(String(payload.markerToken || "")).dataUsingEncoding($.NSUTF8StringEncoding); '
     'if (!d || d.isNil() || !m || !m.length) throw new Error("invalid_payload_data"); '
     'const item = $.NSPasteboardItem.alloc.init; '
@@ -478,6 +589,239 @@ _JXA_PB_RESTORE = (
     '}'
 )
 
+_AS_MAC_PROBE_FRONTMOST = (
+    'tell application "System Events"\n'
+    'set p to first application process whose frontmost is true\n'
+    'set pName to ""\n'
+    'set pBid to ""\n'
+    'set pPid to ""\n'
+    'try\nset pName to (name of p) as text\nend try\n'
+    'try\nset pBid to (bundle identifier of p) as text\nend try\n'
+    'try\nset pPid to (unix id of p) as text\nend try\n'
+    'return pName & tab & pBid & tab & pPid\n'
+    'end tell'
+)
+
+_JXA_FOCUS_CHECK_FN = (
+    'const _attrVal = (el, name) => { '
+    'try { const a = el && el.attributes && el.attributes.byName ? el.attributes.byName(name) : null; '
+    'if (!a) return undefined; const v = a.value(); return (v === undefined) ? null : v; } catch (_e) { return undefined; } '
+    '}; '
+    'const _attrStr = (el, name, fn) => { '
+    'const v = _attrVal(el, name); '
+    'if (v !== undefined && v !== null) { return Array.isArray(v) ? v.map(x => String(x)).join(",") : String(v); } '
+    'if (fn) { try { const fv = fn(el); if (fv !== undefined && fv !== null) { return Array.isArray(fv) ? fv.map(x => String(x)).join(",") : String(fv); } } catch (_e2) {} } '
+    'return ""; '
+    '}; '
+    'const _attrSettable = (el, name) => { '
+    'try { const a = el && el.attributes && el.attributes.byName ? el.attributes.byName(name) : null; return !!(a && a.settable() === true); } catch (_e) { return false; } '
+    '}; '
+    'const _parsePair = (s) => { '
+    'if (!s) return null; '
+    'const parts = String(s).split(",").map(x => Number(String(x).trim())); '
+    'return (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) ? parts : null; '
+    '}; '
+    'const inspectFocusedElement = (proc, allowGroup, isSpotlight) => { '
+    'let elem = null; '
+    'try { elem = proc.attributes.byName("AXFocusedUIElement").value(); } catch (_e) { elem = null; } '
+    'if (!elem) return null; '
+    'const subrole = _attrStr(elem, "AXSubrole", el => el.subrole()); '
+    'if (subrole === "AXSecureTextField") return null; '
+    'if (_attrVal(elem, "AXEnabled") === false) return null; '
+    'const role = _attrStr(elem, "AXRole", el => el.role()); '
+    'const desc = _attrStr(elem, "AXDescription", el => el.description()); '
+    'const title = _attrStr(elem, "AXTitle", el => el.title()); '
+    'const id = _attrStr(elem, "AXIdentifier", null); '
+    'const placeholder = _attrStr(elem, "AXPlaceholderValue", null); '
+    'const pos = _attrStr(elem, "AXPosition", el => el.position()); '
+    'const size = _attrStr(elem, "AXSize", el => el.size()); '
+    'let valReadable = false; let valStr = ""; '
+    'try { '
+    'const rvAttr = elem.attributes.byName("AXValue"); '
+    'if (rvAttr) { '
+    'const rv = rvAttr.value(); '
+    'if (rv !== undefined && rv !== null && (!rv.isNil || !rv.isNil())) { '
+    'const unwrapped = (typeof ObjC !== "undefined" && ObjC.unwrap) ? ObjC.unwrap(rv) : rv; '
+    'if (typeof unwrapped === "string") { valReadable = true; valStr = unwrapped; } '
+    'else if (typeof unwrapped === "number" || typeof unwrapped === "boolean") { valReadable = true; valStr = String(unwrapped); } '
+    '} '
+    '} '
+    '} catch (_rv) { valReadable = false; valStr = ""; } '
+    'const valLen = valStr.trim().length; '
+    'let selText = ""; '
+    'try { const st = _attrStr(elem, "AXSelectedText", null); if (st) selText = st; } catch (_st) {} '
+    'let selLoc = -1; let selLen = -1; '
+    'try { '
+    'const srAttr = elem.attributes.byName("AXSelectedTextRange"); '
+    'if (srAttr) { '
+    'const sr = srAttr.value(); '
+    'if (sr !== undefined && sr !== null && (!sr.isNil || !sr.isNil())) { '
+    'const u = (typeof ObjC !== "undefined" && ObjC.unwrap) ? ObjC.unwrap(sr) : sr; '
+    'if (u && typeof u.location === "number" && typeof u.length === "number") { selLoc = u.location; selLen = u.length; } '
+    'else { const rp = _parsePair(String(u)); if (rp && rp.length >= 2) { selLoc = rp[0]; selLen = rp[1]; } } '
+    '} '
+    '} '
+    '} catch (_sr) { selLoc = -1; selLen = -1; } '
+    'const descLow = desc.toLowerCase(); const titleLow = title.toLowerCase(); '
+    'const hasTermLabel = descLow.includes("terminal input") || titleLow.includes("terminal input"); '
+    'const termRoles = ["AXTextField", "AXTextArea", "AXSearchField", "AXGroup", "AXScrollArea"]; '
+    'const textRoles = ["AXTextField", "AXTextArea", "AXSearchField"]; '
+    'const isTerminal = (!isSpotlight) && ((hasTermLabel && termRoles.includes(role)) || (allowGroup && (role === "AXTextArea" || role === "AXGroup" || role === "AXScrollArea"))); '
+    'const axEdit = (_attrVal(elem, "AXEditable") === true); '
+    'const valSet = _attrSettable(elem, "AXValue"); '
+    'const selSet = _attrSettable(elem, "AXSelectedText"); '
+    'const isEditable = isTerminal || (textRoles.includes(role) && (axEdit || valSet || selSet)) || (role === "AXComboBox" && (axEdit || selSet)) || (axEdit && selSet); '
+    'if (!isEditable) return null; '
+    'let win = null; '
+    'try { win = elem.attributes.byName("AXWindow").value(); } catch (_ew) { win = null; } '
+    'if (!win) { try { win = proc.attributes.byName("AXFocusedWindow").value(); } catch (_fw) { win = null; } } '
+    'const hasWin = !!win; '
+    'const winTitle = win ? _attrStr(win, "AXTitle", el => el.title()) : ""; '
+    'const winSubrole = win ? _attrStr(win, "AXSubrole", el => el.subrole()) : ""; '
+    'const winId = win ? _attrStr(win, "AXIdentifier", null) : ""; '
+    'const winPos = win ? _attrStr(win, "AXPosition", el => el.position()) : ""; '
+    'const winSize = win ? _attrStr(win, "AXSize", el => el.size()) : ""; '
+    'if (isSpotlight) { '
+    'let hasWinCount = false; try { hasWinCount = !!(proc.windows && proc.windows().length > 0); } catch (_wc) { hasWinCount = false; } '
+    'if (!hasWin && !hasWinCount) return null; '
+    '} else { '
+    'if (!hasWin || (!winPos && !winSize && !winId && !winTitle)) return null; '
+    '} '
+    'if ((!pos || !size) && !id && !desc && !title && !placeholder) return null; '
+    'const szPair = _parsePair(size); '
+    'const isSmallCaret = !!(szPair && szPair[0] < 80 && szPair[1] < 40); '
+    'let inWebArea = false; let inToolbar = false; '
+    'let paneParent = null; let paneChildCount = -1; '
+    'let curAnc = elem; '
+    'for (let hop = 0; hop < 10 && curAnc; hop++) { '
+    'let par = null; try { par = curAnc.attributes.byName("AXParent").value(); } catch (_ep) { par = null; } '
+    'if (!par) break; '
+    'const pRole = _attrStr(par, "AXRole", el => el.role()); '
+    'if (pRole === "AXWebArea") inWebArea = true; '
+    'if (pRole === "AXToolbar") inToolbar = true; '
+    'if (pRole === "AXWindow" || pRole === "AXApplication") break; '
+    'if (!paneParent && pRole !== "AXSplitGroup") { '
+    'const pSz = _parsePair(_attrStr(par, "AXSize", el => el.size())); '
+    'if (pSz && pSz[0] >= 80 && pSz[1] >= 40) { '
+    'paneParent = par; '
+    'try { const ch = par.uiElements ? par.uiElements() : null; if (ch && typeof ch.length === "number") paneChildCount = ch.length; } catch (_uc) { paneChildCount = -1; } '
+    '} '
+    '} '
+    'curAnc = par; '
+    '} '
+    'const hasParent = !!paneParent; '
+    'const parentRole = paneParent ? _attrStr(paneParent, "AXRole", el => el.role()) : ""; '
+    'const parentId = paneParent ? _attrStr(paneParent, "AXIdentifier", null) : ""; '
+    'const parentPos = paneParent ? _attrStr(paneParent, "AXPosition", el => el.position()) : ""; '
+    'const parentSize = paneParent ? _attrStr(paneParent, "AXSize", el => el.size()) : ""; '
+    'const paneIdentifiable = !!(hasParent && parentId && parentRole !== "AXSplitGroup" && paneChildCount >= 0 && paneChildCount <= 1); '
+    'return {role, subrole, id, desc, title, placeholder, pos, size, valReadable, valStr, valLen, selText, selLoc, selLen, isTerminal, isSmallCaret, inWebArea, inToolbar, paneIdentifiable, hasWin, winTitle, winSubrole, winId, winPos, winSize, hasParent, parentRole, parentId, parentPos, parentSize}; '
+    '}; '
+    'const verifyPasteApplied = (beforeF, afterF, expectedTxt, isFullReplace) => { '
+    'const exp = String(expectedTxt || ""); '
+    'const expTrim = exp.trim(); '
+    'if (!expTrim || !beforeF || !afterF) return false; '
+    'if (!beforeF.valReadable || !afterF.valReadable) return false; '
+    'const bStr = String(beforeF.valStr || ""); '
+    'const aStr = String(afterF.valStr || ""); '
+    'if (aStr === bStr) return false; '
+    'if (isFullReplace === true) { '
+    'return aStr.trim() === expTrim; '
+    '} '
+    'if (beforeF.selLoc >= 0 && beforeF.selLen >= 0 && beforeF.selLoc + beforeF.selLen <= bStr.length) { '
+    'const expectedFull = bStr.slice(0, beforeF.selLoc) + exp + bStr.slice(beforeF.selLoc + beforeF.selLen); '
+    'return aStr === expectedFull || aStr.trim() === expectedFull.trim(); '
+    '} '
+    'if (beforeF.selText && bStr.includes(beforeF.selText) && bStr.indexOf(beforeF.selText) === bStr.lastIndexOf(beforeF.selText)) { '
+    'return aStr === bStr.replace(beforeF.selText, exp); '
+    '} '
+    'return aStr === exp || aStr === (bStr + exp) || aStr === (exp + bStr) || (bStr === "" && aStr.trim() === expTrim); '
+    '}; '
+    'const focusMatches = (cur, exp, postPaste) => { '
+    'if (!cur || !exp) return false; '
+    'if (cur.role !== exp.role || cur.subrole !== exp.subrole || cur.id !== exp.id || cur.desc !== exp.desc || cur.title !== exp.title || cur.placeholder !== exp.placeholder || cur.isTerminal !== exp.isTerminal || !!cur.inWebArea !== !!exp.inWebArea || !!cur.inToolbar !== !!exp.inToolbar) return false; '
+    'if (exp.hasWin) { '
+    'if (!cur.hasWin || cur.winSubrole !== exp.winSubrole || cur.winId !== exp.winId || cur.winPos !== exp.winPos || cur.winSize !== exp.winSize) return false; '
+    'if (!postPaste || (!exp.winId && (!exp.winPos || !exp.winSize))) { if (cur.winTitle !== exp.winTitle) return false; } '
+    '} '
+    'if (exp.hasParent) { '
+    'if (!cur.hasParent || cur.parentRole !== exp.parentRole || cur.parentId !== exp.parentId || cur.parentPos !== exp.parentPos || cur.parentSize !== exp.parentSize) return false; '
+    '} '
+    'if (!postPaste) { return cur.pos === exp.pos && cur.size === exp.size; } '
+    'if (!cur.isTerminal) { '
+    'if (cur.pos !== exp.pos) return false; '
+    'if (cur.role === "AXTextArea") { return String(cur.size).split(",")[0] === String(exp.size).split(",")[0]; } '
+    'return cur.size === exp.size; '
+    '} '
+    'const hasElemId = !!(cur.id && cur.id === exp.id); '
+    'const hasVerifiedPane = !!(cur.paneIdentifiable && exp.paneIdentifiable && cur.hasParent && exp.hasParent && cur.parentId === exp.parentId && cur.parentPos === exp.parentPos && cur.parentSize === exp.parentSize); '
+    'if (!hasElemId && !hasVerifiedPane) return false; '
+    'if (cur.pos === exp.pos && cur.size === exp.size) { return true; } '
+    'if (!hasVerifiedPane || !cur.isSmallCaret || !exp.isSmallCaret || cur.size !== exp.size) return false; '
+    'const cPos = _parsePair(cur.pos); const pPos = _parsePair(cur.parentPos); const pSz = _parsePair(cur.parentSize); '
+    'if (!cPos || !pPos || !pSz) return false; '
+    'return cPos[0] >= pPos[0] - 4 && cPos[0] <= pPos[0] + pSz[0] + 4 && cPos[1] >= pPos[1] - 4 && cPos[1] <= pPos[1] + pSz[1] + 4; '
+    '}; '
+    'const findMatchingFrontProc = (se) => { '
+    'const needPid = (payload.expectedPid !== undefined && payload.expectedPid !== null); '
+    'const needBundle = (typeof payload.expectedBundleID === "string" && payload.expectedBundleID.length > 0); '
+    'const needApps = (Array.isArray(payload.expectedAppNames) && payload.expectedAppNames.length > 0); '
+    'const fp = se.processes.whose({frontmost: true})(); '
+    'if (!fp || !fp.length) return null; '
+    'const proc = fp[0]; '
+    'if (needApps) { '
+    'const fName = String(proc.name() || "").toLowerCase(); '
+    'const allowed = payload.expectedAppNames.map(x => String(x || "").toLowerCase()).filter(Boolean); '
+    'if (!fName || !allowed.some(a => fName === a)) return null; '
+    '} '
+    'if (needPid) { '
+    'let uPid = 0; try { uPid = Number(proc.unixId()); } catch (_p) { uPid = 0; } '
+    'if (!uPid || uPid !== Number(payload.expectedPid)) return null; '
+    '} '
+    'if (needBundle) { '
+    'let bid = ""; try { bid = String(proc.bundleIdentifier() || "").toLowerCase(); } catch (_b) { bid = ""; } '
+    'if (!bid || bid !== String(payload.expectedBundleID).toLowerCase()) return null; '
+    '} '
+    'return proc; '
+    '}; '
+    'const checkTargetFocus = (beforeFocus) => { '
+    'const needSpotlight = (payload.requireSpotlightFocus === true); '
+    'const needPid = (payload.expectedPid !== undefined && payload.expectedPid !== null); '
+    'const needBundle = (typeof payload.expectedBundleID === "string" && payload.expectedBundleID.length > 0); '
+    'const needApps = (Array.isArray(payload.expectedAppNames) && payload.expectedAppNames.length > 0); '
+    'const needEdit = (payload.requireEditableFocus === true); '
+    'const needExp = (!!payload.expectedFocus && typeof payload.expectedFocus === "object"); '
+    'if (!needSpotlight && !needPid && !needBundle && !needApps && !needEdit && !needExp && !beforeFocus) { return {bypass: true}; } '
+    'const se = Application("System Events"); '
+    'if (needSpotlight) { '
+    'try { '
+    'const fp = se.processes.whose({frontmost: true})(); '
+    'if (!fp || !fp.length) return null; '
+    'const fProc = fp[0]; '
+    'const fName = String(fProc.name() || ""); '
+    'let fBid = ""; try { fBid = String(fProc.bundleIdentifier() || "").toLowerCase(); } catch (_sb) { fBid = ""; } '
+    'if (fName !== "Spotlight" && fBid !== "com.apple.spotlight") return null; '
+    'const spInfo = inspectFocusedElement(fProc, false, true); '
+    'if (!spInfo) return null; '
+    'if (needExp && !focusMatches(spInfo, payload.expectedFocus, !!beforeFocus)) return null; '
+    'if (beforeFocus && !focusMatches(spInfo, beforeFocus, true)) return null; '
+    'return spInfo; '
+    '} catch (_spErr) {} '
+    'return null; '
+    '} '
+    'const proc = findMatchingFrontProc(se); '
+    'if (!proc) return null; '
+    'if (needEdit || needExp || beforeFocus) { '
+    'const info = inspectFocusedElement(proc, payload.allowTerminalGroup === true, false); '
+    'if (!info) return null; '
+    'if (needExp && !focusMatches(info, payload.expectedFocus, !!beforeFocus)) return null; '
+    'if (beforeFocus && !focusMatches(info, beforeFocus, true)) return null; '
+    'return info; '
+    '} '
+    'return {ok: true}; '
+    '}; '
+)
+
 _JXA_MAC_OWNED_PASTE = (
     'ObjC.import("AppKit"); ObjC.import("Foundation"); '
     'const pb = $.NSPasteboard.generalPasteboard; '
@@ -485,15 +829,166 @@ _JXA_MAC_OWNED_PASTE = (
     'const jsonStr = $.NSString.alloc.initWithDataEncoding(rawIn, $.NSUTF8StringEncoding); '
     'if (!jsonStr || jsonStr.isNil()) throw new Error("invalid_paste_json"); '
     'const payload = JSON.parse(ObjC.unwrap(jsonStr)); '
+    'const isStillOwned = () => { '
     'const curCount = Number(pb.changeCount); '
     'const mObj = pb.stringForType("com.viberemote.ephemeral-paste"); '
     'const curMarker = (mObj && !mObj.isNil()) ? ObjC.unwrap(mObj) : ""; '
-    'if (curCount !== Number(payload.expectedChangeCount) || !payload.markerToken || curMarker !== payload.markerToken) { '
+    'return curCount === Number(payload.expectedChangeCount) && !!payload.markerToken && curMarker === payload.markerToken; '
+    '}; '
+    'if (!isStillOwned()) { '
     'JSON.stringify({pasted: false, reason: "ownership_changed"}); '
     '} else { '
-    'Application("System Events").keystroke("v", {using: ["command down"]}); '
+    + _JXA_FOCUS_CHECK_FN +
+    'const beforeFocus = checkTargetFocus(null); '
+    'if (!beforeFocus) { '
+    'JSON.stringify({pasted: false, reason: "focus_changed"}); '
+    '} else if (!isStillOwned()) { '
+    'JSON.stringify({pasted: false, reason: "ownership_changed"}); '
+    '} else { '
+    'const seKey = Application("System Events"); '
+    'seKey.keystroke("v", {using: ["command down"]}); '
+    'if (payload.submitReturn === true) { '
+    '$.NSThread.sleepForTimeInterval(0.05); '
+    'const afterFocus = checkTargetFocus(beforeFocus); '
+    'if (!afterFocus) { '
+    'JSON.stringify({pasted: true, submitted: false, reason: "focus_changed"}); '
+    '} else if (!verifyPasteApplied(beforeFocus, afterFocus, payload.expectedText, payload.isFullReplace === true)) { '
+    'JSON.stringify({pasted: true, submitted: false, reason: "paste_unverified"}); '
+    '} else { '
+    'seKey.keyCode(36); '
+    'JSON.stringify({pasted: true, submitted: true}); '
+    '} '
+    '} else { '
     'JSON.stringify({pasted: true}); '
+    '} '
+    '} '
     '}'
+)
+
+_JXA_MAC_PREPARE_INPUT = (
+    '(() => { '
+    'ObjC.import("Foundation"); '
+    'const rawIn = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile; '
+    'const jsonStr = $.NSString.alloc.initWithDataEncoding(rawIn, $.NSUTF8StringEncoding); '
+    'if (!jsonStr || jsonStr.isNil()) throw new Error("invalid_prepare_json"); '
+    'const payload = JSON.parse(ObjC.unwrap(jsonStr)); '
+    + _JXA_FOCUS_CHECK_FN +
+    'if (payload.isSpotlight === true) { '
+    'payload.requireSpotlightFocus = true; payload.requireEditableFocus = true; '
+    'const spInfo = checkTargetFocus(null); '
+    'if (!spInfo || spInfo.bypass) return JSON.stringify({ok: false, reason: "no_editable_focus"}); '
+    'return JSON.stringify({ok: true, surface: "text", focus: spInfo}); '
+    '} '
+    'const sePrep = Application("System Events"); '
+    'const proc0 = findMatchingFrontProc(sePrep); '
+    'if (!proc0) return JSON.stringify({ok: false, reason: "pid_changed"}); '
+    'const fieldHint = String(payload.fieldHint || ""); '
+    'if (fieldHint === "address" && payload.isBrowser !== true) { '
+    'return JSON.stringify({ok: false, reason: "unsupported_field"}); '
+    '} '
+    'let beforeNewFocus = null; let beforeWinCount = -1; '
+    'if (fieldHint === "new") { '
+    'try { const w0 = proc0.windows ? proc0.windows() : null; if (w0 && typeof w0.length === "number") beforeWinCount = w0.length; } catch (_bw) { beforeWinCount = -1; } '
+    'beforeNewFocus = inspectFocusedElement(proc0, false, false); '
+    'sePrep.keystroke("n", {using: ["command down"]}); '
+    '$.NSThread.sleepForTimeInterval(0.35); '
+    '} else if (payload.isBrowser === true && (fieldHint === "address" || fieldHint === "search" || payload.isSubmit === true)) { '
+    'sePrep.keystroke("l", {using: ["command down"]}); '
+    '$.NSThread.sleepForTimeInterval(0.20); '
+    '} else if (fieldHint === "search") { '
+    'sePrep.keystroke("f", {using: ["command down"]}); '
+    '$.NSThread.sleepForTimeInterval(0.20); '
+    '} else if (payload.isNotes === true) { '
+    'const curNotes = inspectFocusedElement(proc0, false, false); '
+    'let notesReady = !!(curNotes && curNotes.role === "AXTextArea"); '
+    'if (!notesReady) { '
+    'try { '
+    'const wins = proc0.windows(); '
+    'const w = (wins && wins.length) ? wins[0] : null; '
+    'const tryFocusTA = (el) => { try { if (!el) return false; el.focused = true; return true; } catch (_ft) { return false; } }; '
+    'let focusedTA = false; '
+    'if (w) { '
+    'try { focusedTA = tryFocusTA(w.splitterGroups()[0].splitterGroups()[0].scrollAreas()[0].textAreas()[0]); } catch (_n1) {} '
+    'if (!focusedTA) { try { focusedTA = tryFocusTA(w.splitterGroups()[0].scrollAreas()[0].textAreas()[0]); } catch (_n2) {} } '
+    'if (!focusedTA) { try { focusedTA = tryFocusTA(w.textAreas()[0]); } catch (_n3) {} } '
+    '} '
+    'if (focusedTA) { '
+    '$.NSThread.sleepForTimeInterval(0.15); '
+    'const afterNotes = inspectFocusedElement(proc0, false, false); '
+    'notesReady = !!(afterNotes && afterNotes.role === "AXTextArea"); '
+    '} '
+    '} catch (_ne) {} '
+    '} '
+    'if (!notesReady) { '
+    'sePrep.keystroke("n", {using: ["command down"]}); '
+    '$.NSThread.sleepForTimeInterval(0.35); '
+    'const afterNew = inspectFocusedElement(proc0, false, false); '
+    'if (!(afterNew && afterNew.role === "AXTextArea")) return JSON.stringify({ok: false, reason: "notes_body_not_focused"}); '
+    '} '
+    '} '
+    'payload.requireEditableFocus = true; '
+    'const info = checkTargetFocus(null); '
+    'if (!info || info.bypass) return JSON.stringify({ok: false, reason: "no_editable_focus"}); '
+    'if (payload.isNotes === true && fieldHint !== "search" && info.role !== "AXTextArea") { '
+    'return JSON.stringify({ok: false, reason: "notes_body_not_focused"}); '
+    '} '
+    'const metaText = (info.desc + " " + info.title + " " + info.id + " " + info.placeholder).toLowerCase(); '
+    'if (fieldHint === "new") { '
+    'if (info.role === "AXSearchField" || /(search|find|filter|address|url|omnibox|搜索|查找|筛选|地址)/.test(metaText)) { '
+    'return JSON.stringify({ok: false, reason: "new_document_not_created"}); '
+    '} '
+    'let afterWinCount = -1; '
+    'try { const w1 = proc0.windows ? proc0.windows() : null; if (w1 && typeof w1.length === "number") afterWinCount = w1.length; } catch (_aw) { afterWinCount = -1; } '
+    'const winAdded = (beforeWinCount >= 0 && afterWinCount > beforeWinCount); '
+    'const ctxChanged = !!beforeNewFocus && (info.winTitle !== beforeNewFocus.winTitle || info.winId !== beforeNewFocus.winId); '
+    'const transitionedFromNonEmpty = !!(beforeNewFocus && beforeNewFocus.valReadable && beforeNewFocus.valLen > 0 && info.valReadable && info.valLen === 0); '
+    'const newDocProved = winAdded || ctxChanged || transitionedFromNonEmpty; '
+    'if (!newDocProved || !info.valReadable || info.valLen > 0) { '
+    'return JSON.stringify({ok: false, reason: "new_document_not_created"}); '
+    '} '
+    '} else if (payload.isBrowser !== true && fieldHint === "search") { '
+    'if (info.role !== "AXSearchField" && info.subrole !== "AXSearchField") { '
+    'const hasSearchCue = /(?:^|[^a-z])(search|find|filter|query)(?:[^a-z]|$)|(?:搜索|查找|检索|筛选)/.test(metaText); '
+    'const hasNonSearchCue = /(?:title|subject|body|content|note|editor|document|memo|comment|bio|profile|rename|标题|主题|正文|内容|笔记|备忘录|文档|评论|简介|重命名)/.test(metaText); '
+    'if (info.role !== "AXTextField" || !hasSearchCue || hasNonSearchCue) { '
+    'return JSON.stringify({ok: false, reason: "search_field_not_focused"}); '
+    '} '
+    '} '
+    '} else if (payload.isBrowser === true && (fieldHint === "address" || fieldHint === "search" || payload.isSubmit === true)) { '
+    'if (info.inWebArea === true) { '
+    'return JSON.stringify({ok: false, reason: "address_bar_not_focused"}); '
+    '} '
+    'if (info.role !== "AXTextField" && info.role !== "AXSearchField" && info.role !== "AXComboBox") { '
+    'return JSON.stringify({ok: false, reason: "address_bar_not_focused"}); '
+    '} '
+    'if (/(comment|reply|post|message|tab\\s*search|search\\s*tabs|find\\s*in\\s*page|评论|留言|正文|标签搜索|搜索标签|页内查找)/.test(metaText)) { '
+    'return JSON.stringify({ok: false, reason: "address_bar_not_focused"}); '
+    '} '
+    'const ePos = _parsePair(info.pos); const wPos = _parsePair(info.winPos); '
+    'const inTopChrome = !!(ePos && wPos && (ePos[1] - wPos[1]) >= 0 && (ePos[1] - wPos[1]) <= 140); '
+    'const hasNativeAddrHint = /(web_browser_address_and_search_field|address and search|address bar|smart search|omnibox|urlbar|location bar|地址栏|地址和搜索|网址栏|网址)/.test(metaText); '
+    'if (!hasNativeAddrHint || (ePos && wPos && !inTopChrome)) { '
+    'return JSON.stringify({ok: false, reason: "address_bar_not_focused"}); '
+    '} '
+    '} else if (fieldHint === "chat") { '
+    'if (info.role === "AXSearchField" || /(search|find|filter|address|url|omnibox|title|subject|rename|group.?name|bio|profile|comment|reply.?to.?post|搜索|查找|筛选|地址|标题|群名|群名称|备注|重命名|简介|签名|评论)/.test(metaText)) { '
+    'return JSON.stringify({ok: false, reason: "wrong_field_focused"}); '
+    '} '
+    'const hasChatCue = /(message|chat|compose|im.?input|send.?message|发送|消息|聊天|对话)/.test(metaText); '
+    'if (!hasChatCue) { '
+    'return JSON.stringify({ok: false, reason: "wrong_field_focused"}); '
+    '} '
+    '} else if (fieldHint === "body") { '
+    'if (info.role === "AXSearchField" || /(search|find|filter|address|url|omnibox|title|subject|rename|bio|profile|comment|搜索|查找|筛选|地址|标题|主题|重命名|简介|签名|评论)/.test(metaText)) { '
+    'return JSON.stringify({ok: false, reason: "wrong_field_focused"}); '
+    '} '
+    'const hasBodyCue = /(body|content|note|editor|document|memo|正文|内容|笔记|备忘录|文档)/.test(metaText); '
+    'if (!hasBodyCue) { '
+    'return JSON.stringify({ok: false, reason: "wrong_field_focused"}); '
+    '} '
+    '} '
+    'return JSON.stringify({ok: true, surface: info.isTerminal ? "terminal" : "text", focus: info}); '
+    '})()'
 )
 
 _JXA_MAC_REMOTE_PASTE = (
@@ -505,6 +1000,8 @@ _JXA_MAC_REMOTE_PASTE = (
     'if (!jsonStr || jsonStr.isNil()) throw new Error("invalid_remote_paste_json"); '
     'const payload = JSON.parse(ObjC.unwrap(jsonStr)); '
     'const d = $.NSData.alloc.initWithBase64EncodedStringOptions(payload.textB64, 0); '
+    'const decStrObj = (d && !d.isNil()) ? $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding) : null; '
+    'const expectedText = (decStrObj && !decStrObj.isNil()) ? ObjC.unwrap(decStrObj) : ""; '
     'const tok = String(payload.markerToken || ""); '
     'const m = $.NSString.stringWithString(tok).dataUsingEncoding($.NSUTF8StringEncoding); '
     'if (!d || d.isNil() || !tok || !m || !m.length) throw new Error("invalid_payload_data"); '
@@ -557,17 +1054,30 @@ _JXA_MAC_REMOTE_PASTE = (
     'return JSON.stringify({pasted: false, restored: false, reason: "write_failed_after_clear", restoreReason: "write_failed_unrecoverable"}); '
     '} '
     'const expectedCount = Number(pb.changeCount); '
-    'let pasted = false; let pasteReason = null; let restored = false; let restoreReason = null; '
+    'let pasted = false; let submitted = false; let pasteReason = null; let restored = false; let restoreReason = null; '
     'const isStillOwned = () => { '
     'const mObj = pb.stringForType("com.viberemote.ephemeral-paste"); '
     'const curMarker = (mObj && !mObj.isNil()) ? ObjC.unwrap(mObj) : ""; '
     'return Number(pb.changeCount) === expectedCount && curMarker === tok; '
     '}; '
+    + _JXA_FOCUS_CHECK_FN +
     'try { '
+    'let beforeFocus = null; '
     'if (!isStillOwned()) { pasteReason = "ownership_changed"; } '
+    'else if (!(beforeFocus = checkTargetFocus(null))) { pasteReason = "focus_changed"; } '
+    'else if (!isStillOwned()) { pasteReason = "ownership_changed"; } '
     'else { '
-    'try { Application("System Events").keystroke("v", {using: ["command down"]}); pasted = true; } '
-    'catch (pasteErr) { pasteReason = String(pasteErr && pasteErr.message ? pasteErr.message : pasteErr) || "paste_failed"; } '
+    'const seKey = Application("System Events"); '
+    'try { '
+    'seKey.keystroke("v", {using: ["command down"]}); pasted = true; '
+    'if (payload.submitReturn === true) { '
+    '$.NSThread.sleepForTimeInterval(0.05); '
+    'const afterFocus = checkTargetFocus(beforeFocus); '
+    'if (!afterFocus) { pasteReason = "focus_changed"; } '
+    'else if (!verifyPasteApplied(beforeFocus, afterFocus, expectedText, payload.isFullReplace === true)) { pasteReason = "paste_unverified"; } '
+    'else { seKey.keyCode(36); submitted = true; } '
+    '} '
+    '} catch (pasteErr) { pasteReason = String(pasteErr && pasteErr.message ? pasteErr.message : pasteErr) || "paste_failed"; } '
     '} '
     '} finally { '
     'const delayMs = Number(payload.delayMs || 150); '
@@ -577,7 +1087,9 @@ _JXA_MAC_REMOTE_PASTE = (
     'else if (tryRestore(savedObjs)) { restored = true; } '
     'else { restored = false; restoreReason = "pb_restore_failed"; } '
     '} '
-    'return JSON.stringify({pasted: pasted, restored: restored, reason: pasteReason, restoreReason: restoreReason}); '
+    'const resObj = {pasted: pasted, restored: restored, reason: pasteReason, restoreReason: restoreReason}; '
+    'if (payload.submitReturn === true) { resObj.submitted = submitted; } '
+    'return JSON.stringify(resObj); '
     '})()'
 )
 
@@ -1220,9 +1732,11 @@ class MacComputerBackend:
         self,
         *,
         run: Callable[..., subprocess.CompletedProcess[Any]] = _default_run,
+        sleep: Callable[[float], None] = time.sleep,
         captures_dir: Path = DEFAULT_CAPTURES_DIR,
     ) -> None:
         self.run = run
+        self.sleep = sleep
         self.captures_dir = captures_dir
 
     def _cmd(
@@ -1419,6 +1933,8 @@ class MacComputerBackend:
         app: str | None = None,
         text: str | None = None,
         value: int | None = None,
+        field: str | None = None,
+        submit: bool = False,
     ) -> dict[str, Any]:
         name = str(cfg.get("name") or dev_id)
         backend = self._require_backend(cfg)
@@ -1635,6 +2151,251 @@ class MacComputerBackend:
                 if p_obj.get("pasted") is not True:
                     raise FleetError(f"{name} 粘贴输入失败")
             return {"ok": True, "speech": f"⌨️ 已输入到 {name}"}
+
+        if op == "app_input_text":
+            raw_t = text or ""
+            target_app = self._resolve_app_name(app or "", cfg)
+            if not raw_t.strip():
+                raise FleetError("要输入的文本为空")
+            candidates = MAC_APP_FALLBACK_NAMES.get(target_app, [target_app])
+            field_hint = (field or "").strip().lower()
+            is_browser = target_app in MAC_BROWSER_APPS
+            if field_hint == "address" and not is_browser:
+                raise FleetError(f"{target_app} 不支持地址栏输入")
+            if field_hint == "new" and target_app not in MAC_NEW_DOC_APPS:
+                raise FleetError(f"{target_app} 不支持新建文档输入")
+            # Browser submit targets the address/search bar. With any other named field it would ignore that
+            # field and send Return from the address bar, so refuse before a key is pressed.
+            if is_browser and submit and field_hint not in ("", "address", "search"):
+                raise FleetError(f"{target_app} 的「{field_hint}」字段不支持直接提交，已取消，未输入任何内容")
+
+            def _paste_with_guard(
+                paste_text: str,
+                expected_names: list[str] | None = None,
+                *,
+                expected_pid: int | None = None,
+                expected_bundle_id: str | None = None,
+                expected_focus: dict[str, Any] | None = None,
+                require_editable: bool = True,
+                allow_terminal_group: bool = False,
+                require_spotlight_focus: bool = False,
+                submit_return: bool = False,
+            ) -> None:
+                if backend == "ssh":
+                    marker_token = uuid.uuid4().hex
+                    r_payload: dict[str, Any] = {
+                        "textB64": base64.b64encode(paste_text.encode("utf-8")).decode("ascii"),
+                        "markerToken": marker_token,
+                        "delayMs": 150,
+                    }
+                    if expected_names:
+                        r_payload["expectedAppNames"] = expected_names
+                    if expected_pid is not None:
+                        r_payload["expectedPid"] = expected_pid
+                    if expected_bundle_id:
+                        r_payload["expectedBundleID"] = expected_bundle_id
+                    if expected_focus:
+                        r_payload["expectedFocus"] = expected_focus
+                    if require_editable:
+                        r_payload["requireEditableFocus"] = True
+                    if allow_terminal_group:
+                        r_payload["allowTerminalGroup"] = True
+                    if require_spotlight_focus:
+                        r_payload["requireSpotlightFocus"] = True
+                    if submit_return:
+                        r_payload["submitReturn"] = True
+                    if is_browser or target_app == "Spotlight":
+                        r_payload["isFullReplace"] = True
+                    c_p, out_p = self._exec_target(
+                        cfg,
+                        [OSASCRIPT_BIN, "-l", "JavaScript", "-e", _JXA_MAC_REMOTE_PASTE],
+                        timeout=8.0,
+                        input_data=json.dumps(r_payload).encode("utf-8"),
+                    )
+                    if c_p != 0:
+                        raise FleetError(f"{name} 粘贴输入失败")
+                    try:
+                        r_obj = json.loads(out_p.splitlines()[-1] if out_p.strip() else "{}")
+                    except json.JSONDecodeError as exc:
+                        raise FleetError(f"{name} 粘贴输入失败") from exc
+                    if not isinstance(r_obj, dict):
+                        raise FleetError(f"{name} 粘贴输入失败")
+                    if r_obj.get("pasted") is False and r_obj.get("reason") == "focus_changed":
+                        raise FleetError(f"未能聚焦 {target_app} 输入框，已安全取消输入")
+                    if r_obj.get("pasted") is False and r_obj.get("reason") == "ownership_changed":
+                        raise FleetError(f"{name} 剪贴板已变更，已安全取消粘贴")
+                    if r_obj.get("pasted") is not True:
+                        raise FleetError(f"{name} 粘贴输入失败")
+                    if r_obj.get("restored") is not True and r_obj.get("restoreReason") not in ("ownership_changed", "not_owned"):
+                        raise FleetError(f"{name} 已粘贴但剪贴板恢复失败")
+                    if submit_return and r_obj.get("submitted") is not True:
+                        if r_obj.get("reason") == "paste_unverified":
+                            raise FleetError(f"已粘贴到 {target_app}，但未确认内容写入，已取消发送回车")
+                        raise FleetError(f"未能聚焦 {target_app}，已取消发送回车")
+                    return
+
+                with _temporary_clipboard(
+                    lambda argv, timeout=8.0, input_data=None: self._run_target(cfg, argv, timeout=timeout, input_data=input_data),
+                    paste_text.encode("utf-8"),
+                    self.sleep,
+                    0.15,
+                ) as (exp_cc, marker_token):
+                    paste_req: dict[str, Any] = {
+                        "expectedChangeCount": exp_cc,
+                        "markerToken": marker_token,
+                        "expectedText": paste_text,
+                    }
+                    if expected_names:
+                        paste_req["expectedAppNames"] = expected_names
+                    if expected_pid is not None:
+                        paste_req["expectedPid"] = expected_pid
+                    if expected_bundle_id:
+                        paste_req["expectedBundleID"] = expected_bundle_id
+                    if expected_focus:
+                        paste_req["expectedFocus"] = expected_focus
+                    if require_editable:
+                        paste_req["requireEditableFocus"] = True
+                    if allow_terminal_group:
+                        paste_req["allowTerminalGroup"] = True
+                    if require_spotlight_focus:
+                        paste_req["requireSpotlightFocus"] = True
+                    if submit_return:
+                        paste_req["submitReturn"] = True
+                    if is_browser or target_app == "Spotlight":
+                        paste_req["isFullReplace"] = True
+                    c_p, out_p = self._exec_target(
+                        cfg,
+                        [OSASCRIPT_BIN, "-l", "JavaScript", "-e", _JXA_MAC_OWNED_PASTE],
+                        timeout=5.0,
+                        input_data=json.dumps(paste_req).encode("utf-8"),
+                    )
+                    if c_p != 0:
+                        raise FleetError(f"{name} 粘贴输入失败")
+                    try:
+                        p_obj = json.loads(out_p.splitlines()[-1] if out_p.strip() else "{}")
+                    except json.JSONDecodeError as exc:
+                        raise FleetError(f"{name} 粘贴输入失败") from exc
+                    if not isinstance(p_obj, dict):
+                        raise FleetError(f"{name} 粘贴输入失败")
+                    if p_obj.get("pasted") is False and p_obj.get("reason") == "focus_changed":
+                        raise FleetError(f"未能聚焦 {target_app} 输入框，已安全取消输入")
+                    if p_obj.get("pasted") is False and p_obj.get("reason") == "ownership_changed":
+                        raise FleetError(f"{name} 剪贴板已变更，已安全取消粘贴")
+                    if p_obj.get("pasted") is not True:
+                        raise FleetError(f"{name} 粘贴输入失败")
+                    if submit_return and p_obj.get("submitted") is not True:
+                        if p_obj.get("reason") == "paste_unverified":
+                            raise FleetError(f"已粘贴到 {target_app}，但未确认内容写入，已取消发送回车")
+                        raise FleetError(f"未能聚焦 {target_app}，已取消发送回车")
+
+            def _run_prepare(prep_payload: dict[str, Any]) -> dict[str, Any]:
+                c_prep, out_prep = self._exec_target(
+                    cfg,
+                    [OSASCRIPT_BIN, "-l", "JavaScript", "-e", _JXA_MAC_PREPARE_INPUT],
+                    timeout=5.0,
+                    input_data=json.dumps(prep_payload).encode("utf-8"),
+                )
+                if c_prep != 0:
+                    return {"ok": False}
+                try:
+                    parsed = json.loads(out_prep.splitlines()[-1] if out_prep.strip() else "{}")
+                except json.JSONDecodeError:
+                    return {"ok": False}
+                return parsed if isinstance(parsed, dict) else {"ok": False}
+
+            if target_app == "Spotlight":
+                clean_sp = _sanitize_for_terminal(raw_t)
+                if not clean_sp:
+                    raise FleetError("要输入的文本为空")
+                c_sp, _ = self._exec_target(
+                    cfg,
+                    [OSASCRIPT_BIN, "-e", 'tell application "System Events" to key code 49 using {command down}'],
+                    timeout=5.0,
+                )
+                if c_sp != 0:
+                    raise FleetError(f"{name} 打开聚焦搜索失败")
+                self.sleep(0.25)
+                prep_sp = _run_prepare({"isSpotlight": True})
+                if prep_sp.get("ok") is not True or not isinstance(prep_sp.get("focus"), dict):
+                    raise FleetError("未能聚焦 Spotlight 输入框，已安全取消输入")
+                _paste_with_guard(
+                    clean_sp,
+                    expected_names=["Spotlight"],
+                    expected_focus=prep_sp["focus"],
+                    require_editable=True,
+                    require_spotlight_focus=True,
+                    submit_return=bool(submit),
+                )
+                preview = clean_sp[:40]
+                return {"ok": True, "speech": f"⌨️ 已在 Spotlight 输入：{preview}"}
+
+            opened_app = None
+            for cand in candidates:
+                c_open, _ = self._exec_target(cfg, [OPEN_BIN, "-a", cand], timeout=6.0)
+                if c_open == 0:
+                    opened_app = cand
+                    break
+            if not opened_app:
+                raise FleetError(f"{name} 找不到或无法打开 {target_app}")
+
+            expected_front = list(dict.fromkeys(candidates + [opened_app]))
+            expected_front_low = {a.lower() for a in expected_front if a}
+            front_ok = False
+            front_pid: int | None = None
+            front_bundle_id: str | None = None
+            for _ in range(15):
+                c_fm, out_fm = self._exec_target(
+                    cfg,
+                    [OSASCRIPT_BIN, "-e", _AS_MAC_PROBE_FRONTMOST],
+                    timeout=3.0,
+                )
+                if c_fm == 0:
+                    parts = out_fm.strip().split("\t")
+                    fm_low = parts[0].strip().lower() if parts else ""
+                    if fm_low and fm_low in expected_front_low:
+                        front_ok = True
+                        if len(parts) >= 2 and parts[1].strip():
+                            front_bundle_id = parts[1].strip()
+                        if len(parts) >= 3 and parts[2].strip().isdigit():
+                            front_pid = int(parts[2].strip())
+                        break
+                self.sleep(0.15)
+            if not front_ok:
+                raise FleetError(f"等待 {opened_app} 切到前台超时，已安全取消输入")
+
+            prep_req: dict[str, Any] = {
+                "appName": opened_app,
+                "fieldHint": field_hint,
+                "isBrowser": bool(is_browser),
+                "isSubmit": bool(submit),
+                "expectedAppNames": expected_front,
+                "allowTerminalGroup": (target_app in MAC_PURE_TERMINAL_APPS),
+                # By canonical name or bundle id: the opened name can be the localized "备忘录".
+                "isNotes": target_app == "Notes" or (front_bundle_id or "").lower() == "com.apple.notes",
+            }
+            if front_pid is not None:
+                prep_req["expectedPid"] = front_pid
+            if front_bundle_id:
+                prep_req["expectedBundleID"] = front_bundle_id
+            prep_res = _run_prepare(prep_req)
+            if prep_res.get("ok") is not True or not isinstance(prep_res.get("focus"), dict):
+                raise FleetError(f"{opened_app} 准备输入框失败，已安全取消输入")
+            is_terminal_surface = (target_app in MAC_PURE_TERMINAL_APPS) or (prep_res.get("surface") == "terminal")
+            sanitized_t = _sanitize_for_terminal(raw_t) if is_terminal_surface else _sanitize_for_desktop_composer(raw_t)
+            if not sanitized_t:
+                raise FleetError("要输入的文本为空")
+            _paste_with_guard(
+                sanitized_t,
+                expected_names=expected_front,
+                expected_pid=front_pid,
+                expected_bundle_id=front_bundle_id,
+                expected_focus=prep_res["focus"],
+                require_editable=True,
+                allow_terminal_group=(target_app in MAC_PURE_TERMINAL_APPS),
+                submit_return=bool(submit),
+            )
+            preview = sanitized_t.replace("\n", " ")[:40]
+            return {"ok": True, "speech": f"⌨️ 已在 {opened_app} 输入：{preview}"}
 
         if op == "screenshot":
             if backend != "local":

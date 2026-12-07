@@ -450,6 +450,137 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertTrue(res_followup["matched"] and res_followup["ok"])
             self.assertEqual(ctrl.state.get("last_display_op", {}).get("op"), "off")
 
+    def test_cross_app_voice_input_parsing_and_negatives(self):
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok("OK"))
+
+            self.assertEqual(
+                ctrl.parse_voice_commands("去备忘录输入明天上午十点开会"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "明天上午十点开会"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录新建一条输入买牛奶"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "买牛奶", "field": "new"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("在备忘录里写下今天的工作总结"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "今天的工作总结"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("去微信输入我在路上了"),
+                [("local_mac", "app_input_text", {"app": "WeChat", "text": "我在路上了"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("去 Chrome 地址栏输入 github.com"),
+                [("local_mac", "app_input_text", {"app": "Google Chrome", "text": "github.com", "field": "address"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("去 Safari 搜索 Claude Code"),
+                [("local_mac", "app_input_text", {"app": "Safari", "text": "Claude Code", "submit": True})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后输入今天开会"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "今天开会"})],
+            )
+            # Questions and negations inside the dictated body must be preserved verbatim
+            self.assertEqual(
+                ctrl.parse_voice_commands("去备忘录输入：今天几点开会？"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "今天几点开会？"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("去备忘录输入：开空调，不要忘记"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "开空调，不要忘记"})],
+            )
+
+            self.assertEqual(
+                ctrl.parse_voice_commands("去备忘录输入：明天去不去？"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "明天去不去？"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("去微信聊天框输入到了"),
+                [("local_mac", "app_input_text", {"app": "WeChat", "text": "到了", "field": "chat"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("去备忘录正文输入总结"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "总结", "field": "body"})],
+            )
+
+            # Negatives: questions (including permission questions without explicit colon), negations, appliances, SSH-only fleet, and remote phone literal input
+            for neg in ("怎么在备忘录输入文字", "不要去备忘录输入", "去 Safari 搜索 Claude Code 可以吗？", "去 Safari 搜索 Claude Code 可以？。", "打开电视"):
+                cmds = ctrl.parse_voice_commands(neg)
+                self.assertFalse(any(op == "app_input_text" for _, op, _ in cmds), msg=neg)
+            self.assertEqual(ctrl.parse_voice_commands("去 Safari 搜索 Claude Code 可以吗？"), [])
+            self.assertEqual(ctrl.parse_voice_commands("去 Safari 搜索 Claude Code 可以？。"), [])
+            self.assertEqual(
+                ctrl.parse_voice_commands("在主力手机输入：hello", active_target="local"),
+                [("android_primary", "input_text", {"text": "hello"})],
+            )
+
+            ctrl_ssh_only = self._make_controller(Path(td), lambda _a, **_k: _ok("OK"))
+            ctrl_ssh_only.config["computers"] = {"remote_mac": {"name": "Remote Mac", "backend": "ssh", "ssh_host": "192.0.2.30"}}
+            self.assertIsNone(ctrl_ssh_only._local_computer_id())
+            self.assertEqual(ctrl_ssh_only.parse_voice_commands("去备忘录输入 hello"), [])
+
+            # Round-4 regressions: compound cross-app dictation body preserved verbatim, empty input rejected, A-not-A questions rejected
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开 Safari，然后去备忘录输入：买牛奶，关空调"),
+                [
+                    ("local_mac", "open_app", {"app": "Safari"}),
+                    ("local_mac", "app_input_text", {"app": "Notes", "text": "买牛奶，关空调"}),
+                ],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后输入：买牛奶，关空调"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "买牛奶，关空调"})],
+            )
+            self.assertEqual(ctrl.parse_voice_commands("去备忘录输入："), [])
+            self.assertEqual(ctrl.handle_voice("去备忘录输入："), {"matched": True, "ok": False, "speech": "要输入的文本为空"})
+            self.assertEqual(ctrl.parse_voice_commands("打开 Safari，然后去备忘录输入："), [])
+            self.assertEqual(ctrl.handle_voice("打开 Safari，然后去备忘录输入："), {"matched": True, "ok": False, "speech": "要输入的文本为空"})
+            for q in (
+                "去 Safari 搜索 Claude Code 可以不可以",
+                "去 Safari 搜索 Claude Code 好不好",
+                "去 Safari 搜索 Claude Code 行不行",
+                "去 Safari 搜索 Claude Code，行不行？",
+                "去 Safari 搜索 Claude Code，可以吗？",
+                "打开电视可以不可以",
+                "打开电视，可以吗？",
+            ):
+                self.assertEqual(ctrl.parse_voice_commands(q), [], q)
+                self.assertEqual(ctrl.handle_voice(q), {"matched": False}, q)
+
+            # Round-5 regressions: "再去" preserves "去" for compound cross-app dictation & phone literal prefix wins before app-tail split
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开 Safari，再去备忘录输入：买牛奶，关空调"),
+                [
+                    ("local_mac", "open_app", {"app": "Safari"}),
+                    ("local_mac", "app_input_text", {"app": "Notes", "text": "买牛奶，关空调"}),
+                ],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("在主力手机输入：待办，然后去备忘录输入：内容"),
+                [("android_primary", "input_text", {"text": "待办，然后去备忘录输入：内容"})],
+            )
+            # A later clause that names its own device keeps it; only an unnamed one inherits the app.
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后在主力手机输入：hello"),
+                [("local_mac", "open_app", {"app": "Notes"}), ("android_primary", "input_text", {"text": "hello"})],
+            )
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后输入：hello"),
+                [("local_mac", "app_input_text", {"app": "Notes", "text": "hello"})],
+            )
+            # A device whose configured id happens to equal an internal marker is still an explicit target.
+            ctrl.config["phones"]["__probe__"] = ctrl.config["phones"].pop("android_primary")
+            self.assertEqual(
+                ctrl.parse_voice_commands("打开备忘录，然后在主力手机输入：hello"),
+                [("local_mac", "open_app", {"app": "Notes"}), ("__probe__", "input_text", {"text": "hello"})],
+            )
+            # With that phone already the active target, the app opens and the text goes to the phone.
+            on_phone = ctrl.parse_voice_commands("打开备忘录，然后输入：hello", active_target="__probe__")
+            self.assertNotIn(("local_mac", "app_input_text", {"app": "Notes", "text": "hello"}), on_phone)
+            self.assertIn(("__probe__", "input_text", {"text": "hello"}), on_phone)
+
 
 if __name__ == "__main__":
     unittest.main()

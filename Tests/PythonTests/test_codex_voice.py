@@ -3,7 +3,9 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import os
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,7 +25,7 @@ class CodexVoiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             fake_bin = tmp / "codex"
-            fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            fake_bin.write_text("#!/bin/sh\necho codex-cli 0.174.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
             history_path = tmp / "history.json"
             seen_cmds: list[list[str]] = []
@@ -65,11 +67,210 @@ class CodexVoiceTests(unittest.TestCase):
             self.assertEqual(len(seen_cmds), count_before_reset)
             self.assertEqual(ctrl.status()["history_turns"], 0)
 
+    def test_model_tiers(self):
+        self.assertEqual(codex_voice.choose_tier("打开屏幕"), "fast")
+        self.assertEqual(codex_voice.choose_tier("播放音乐"), "fast")
+        self.assertEqual(codex_voice.choose_tier("把亮度调到50"), "fast")
+        self.assertEqual(codex_voice.choose_tier("为什么天空是蓝的"), "medium")
+        self.assertEqual(codex_voice.choose_tier("帮我排查一下网络报错"), "complex")
+        self.assertEqual(codex_voice.choose_tier("请" * 122), "complex")
+        # A device action (action + device or app) stays on Terra even when phrased as a question.
+        for text in ("打开微信怎么弄", "调一下亮度怎么弄", "打开代码编辑器", "音量调小一点", "切到微信", "打开计算器"):
+            self.assertEqual(codex_voice.choose_tier(text), "fast", text)
+        for text in ("暂停", "下一首", "播放周杰伦的晴天", "放首歌", "打开任务计划程序"):
+            self.assertEqual(codex_voice.choose_tier(text), "fast", text)
+        # Real work that only starts like a device sentence goes through the normal rules.
+        for text in ("调试一下网络报错", "屏幕共享报错怎么修复", "放弃这个方案，重新写代码", "打开代码编辑器帮我写代码",
+                     "打开终端并重构这个模块", "打开终端并重构", "打开这份报错"):
+            self.assertEqual(codex_voice.choose_tier(text), "complex", text)
+        for text in ("打开这个链接，帮我总结正文", "打开终端并翻译", "打开终端并总结", "播放音乐并翻译这句话",
+                     "播放音乐顺便搜索歌手", "播放音乐之后比较音质", "播放音乐外加搜索歌手", "播放音乐还得搜索歌手"):
+            self.assertEqual(codex_voice.choose_tier(text), "medium", text)
+        # Explicit choice: only at the start, as a whole word, followed by a separator or the end.
+        self.assertEqual(codex_voice.choose_tier("用 sol 打开微信"), "medium")
+        self.assertEqual(codex_voice.choose_tier("用 sol！打开微信"), "medium")
+        self.assertEqual(codex_voice.choose_tier("用 astra、关闭电视"), "complex")
+        self.assertEqual(codex_voice.choose_tier("用 sol"), "medium")
+        self.assertEqual(codex_voice.strip_tier("用 astra，为什么天空是蓝的"), "为什么天空是蓝的")
+        self.assertEqual(codex_voice.strip_tier("用 sol！打开微信"), "打开微信")
+        for text in ("用 Solana 查余额", "不要用 astra，打开微信", "他说用 sol 更好", "用 astra和 sol 对比两者",
+                     "用 sol_adapter 连接设备", "打开微信"):
+            self.assertEqual(codex_voice.strip_tier(text), text, text)
+        self.assertEqual(codex_voice.choose_tier("用 Solana 查余额"), "fast")
+        self.assertEqual(codex_voice.choose_tier("不要用 astra，打开微信"), "fast")
+
+    def _env(self, **extra):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("VIBE_REMOTE_CODEX_")}
+        clean.update(extra)
+        return mock.patch.dict(os.environ, clean, clear=True)
+
+    def test_tier_model_only_with_a_confirmed_builtin_provider(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.toml"
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
+
+            def model_of(tier="complex"):
+                cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), tier)
+                return cmd[cmd.index("-m") + 1] if "-m" in cmd else None
+            with self._env():
+                for text in ('model_provider = "my-gateway"\n', '"model_provider" = "my-gateway"\n',
+                             '"model\\u005fprovider" = "my-gateway"\n', 'model_provider = "a#b"\n', "not toml = = \n"):
+                    cfg.write_text(text, encoding="utf-8")
+                    self.assertIsNone(model_of(), text)
+                for text in ('model = "x"\nweb_search = "live"\n[profiles.p]\nmodel_provider = "my-gateway"\n',
+                             'model_provider = "openai"\n'):
+                    cfg.write_text(text, encoding="utf-8")
+                    self.assertEqual(model_of(), "gpt-6.2-astra", text)
+                cfg.unlink()
+                self.assertEqual(model_of("fast"), "gpt-6.1-terra")
+            cfg.write_text('model_provider = "my-gateway"\n', encoding="utf-8")
+            with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
+                self.assertEqual(model_of(), "gpt-6.2-astra")
+            with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-x"):
+                self.assertEqual(model_of(), "gpt-x")
+
+    def test_the_same_check_works_without_tomllib(self):
+        real_import = __import__
+
+        def no_tomllib(name, *args, **kwargs):
+            if name == "tomllib":
+                raise ImportError(name)
+            return real_import(name, *args, **kwargs)
+        with mock.patch("builtins.__import__", no_tomllib):
+            self.test_tier_model_only_with_a_confirmed_builtin_provider()
+            # Without a parser, anything the line scan cannot read for sure keeps the configured model.
+            with tempfile.TemporaryDirectory() as td:
+                cfg = Path(td) / "config.toml"
+                cfg.write_text('x = """\nmodel_provider = "g"\n"""\n', encoding="utf-8")
+                ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
+                with self._env():
+                    self.assertNotIn("-m", ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "fast"))
+
+    def test_codex_home_selects_the_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "config.toml").write_text('model_provider = "my-gateway"\n', encoding="utf-8")
+            with self._env(CODEX_HOME=td):
+                ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo")
+                self.assertEqual(ctrl.config_path, Path(td) / "config.toml")
+                self.assertNotIn("-m", ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex"))
+
+    def test_ask_without_a_model_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.toml"
+            cfg.write_text('model_provider = "my-gateway"\n', encoding="utf-8")
+            seen = []
+
+            def runner(cmd, timeout):
+                seen.append(cmd)
+                Path(cmd[cmd.index("-o") + 1]).write_text("好的", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg,
+                                                    history_path=Path(td) / "h.json", runner=runner)
+            with self._env():
+                res = ctrl.ask("打开微信")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["model"], "config")
+            self.assertNotIn("-m", seen[0])
+
+    def test_lean_flags_rejected_by_an_old_cli(self):
+        def ask_with(stderr):
+            with tempfile.TemporaryDirectory() as td:
+                def runner(cmd, timeout):
+                    return subprocess.CompletedProcess(cmd, 2, stdout="", stderr=stderr)
+                ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", history_path=Path(td) / "h.json", runner=runner)
+                with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
+                    return ctrl.ask("打开微信")
+        res = ask_with("error: unexpected argument '--ignore-user-config' found")
+        self.assertFalse(res["ok"])
+        self.assertIn("精简", res["speech"])
+        # Errors not about a lean-only flag keep their own text.
+        for stderr in ("error: unrecognized file format", "error: unexpected argument '--ephemeral' found"):
+            res = ask_with(stderr)
+            self.assertFalse(res["ok"])
+            self.assertNotIn("精简", res["speech"], stderr)
+
+    def test_default_command_keeps_user_config(self):
+        ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=Path("/nonexistent/config.toml"))
+        # No config.toml at all: nothing can select another provider, so the tier models apply.
+        expect_tiers = True
+        with self._env():
+            for tier, model in (("fast", "gpt-6.1-terra"), ("medium", "gpt-6.2-sol"), ("complex", "gpt-6.2-astra")):
+                cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), tier)
+                self.assertEqual(cmd[cmd.index("-m") + 1] if "-m" in cmd else None, model if expect_tiers else None)
+                self.assertEqual(cmd[-1], "p")
+                # Provider, login, MCP and the user's web_search setting come from config.toml as before.
+                self.assertNotIn("--ignore-user-config", cmd)
+                self.assertNotIn("--ignore-rules", cmd)
+                self.assertFalse(any(part.startswith("web_search=") for part in cmd))
+        with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-x"):
+            cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
+            self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-x")
+            self.assertIn('model_reasoning_effort="low"', cmd)
+        with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-6.1-terra"):
+            cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
+            self.assertIn('model_reasoning_effort="low"', cmd)  # Terra's default, not Astra's.
+        with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-6.1-terra", VIBE_REMOTE_CODEX_EFFORT="high"):
+            cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
+            self.assertIn('model_reasoning_effort="high"', cmd)
+
+    def test_lean_mode_is_opt_in(self):
+        ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo")
+        with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
+            cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "fast")
+            for flag in ("--ignore-user-config", "project_doc_max_bytes=0", "skills.include_instructions=false",
+                         'web_search="disabled"'):  # Search off unless asked for: the skipped config may have had it off.
+                self.assertIn(flag, cmd)
+            self.assertNotIn("--ignore-rules", cmd)  # Command rules still apply.
+            self.assertEqual(cmd[-1], "p")
+
+    def test_web_search_setting(self):
+        ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo")
+        cases = (("", "disabled"), ("  ", "disabled"), ("cached", "cached"), ("DISABLED", "disabled"), ("Live", "live"),
+                 ("off", "disabled"), ("nonsense", "disabled"))
+        for lean in ("", "1"):
+            for value, expected in cases:
+                with self._env(VIBE_REMOTE_CODEX_WEB_SEARCH=value, VIBE_REMOTE_CODEX_LEAN=lean):
+                    # "那明天呢" is a fast-tier follow-up; search must not depend on the tier.
+                    cmd = ctrl.build_exec_command("/bin/echo", "那明天呢", Path("/tmp/o"), "fast")
+                    found = [part for part in cmd if part.startswith("web_search=")]
+                    self.assertEqual(found, [f'web_search="{expected}"'], (lean, value))
+
+    def test_reset_after_a_tier_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            ran = []
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", history_path=Path(td) / "h.json",
+                                                    runner=lambda cmd, timeout: ran.append(cmd))
+            ctrl._save_history([{"ts": 1.0, "user": "a", "assistant": "b"}])
+            res = ctrl.ask("用 sol，新对话")
+            self.assertTrue(res.get("cleared"))
+            self.assertEqual(ran, [])
+
+    def test_deadline_is_shared_and_never_extended(self):
+        with tempfile.TemporaryDirectory() as td:
+            b = "/bin/echo"
+            seen = []
+
+            def runner(cmd, timeout):
+                seen.append(timeout)
+                Path(cmd[cmd.index("-o") + 1]).write_text("好的", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            ctrl = codex_voice.CodexVoiceController(codex_bin=b, history_path=Path(td) / "h.json", runner=runner)
+            with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
+                self.assertTrue(ctrl.ask("打开微信", timeout=1.5)["ok"])
+            self.assertLessEqual(seen[0], 1.5)
+            # Budget spent before the run (history, prompt): the runner is not started.
+            late = codex_voice.CodexVoiceController(codex_bin=b, history_path=Path(td) / "h2.json", runner=runner)
+            with self._env(), mock.patch.object(codex_voice.time, "monotonic", side_effect=[0.0, 2.0, 2.0, 2.0]):
+                res = late.ask("打开微信", timeout=1.5)
+            self.assertFalse(res["ok"])
+            self.assertIn("超时", res["speech"])
+            self.assertEqual(len(seen), 1)
+
     def test_timeout_and_missing_binary_return_clean_error(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             fake_bin = tmp / "codex"
-            fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            fake_bin.write_text("#!/bin/sh\necho codex-cli 0.174.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
 
             def timeout_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
