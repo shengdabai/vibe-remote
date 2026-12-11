@@ -187,17 +187,14 @@ public final class BTLEServerLogMonitor {
         }
     }
 
-    /// Disabling the Layer B log opt-in immediately revokes the active generation without clearing `<private>` / EOF latches.
+    /// Disabling the Layer B log opt-in immediately revokes the active generation without clearing `<private>` / EOF latches
+    /// or suppressing already-queued failure notifications when the monitor has already stopped.
     @discardableResult
     func stopForOptOut() -> UInt64 {
         queue.sync {
             if _isRunning {
                 let unexpectedEnd = hasProcessEndedLocked()
                 teardownLocked(notifyStop: unexpectedEnd)
-            } else {
-                let prev = generation
-                generation &+= 1
-                _lastStoppedGeneration = max(_lastStoppedGeneration, prev)
             }
             return _lastStoppedGeneration
         }

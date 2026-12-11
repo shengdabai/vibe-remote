@@ -513,7 +513,7 @@ class CodexVoiceController:
                 return {
                     "ok": False,
                     "speech": msg,
-                    "full_text": err_src,
+                    "full_text": err_src[:8192],
                     "codex_bin": codex_bin,
                 }
 
@@ -527,7 +527,7 @@ class CodexVoiceController:
         return {
             "ok": True,
             "speech": strip_markdown_for_speech(reply),
-            "full_text": reply,
+            "full_text": reply[:8192],
             "codex_bin": codex_bin,
             "tier": tier,
             "model": model,

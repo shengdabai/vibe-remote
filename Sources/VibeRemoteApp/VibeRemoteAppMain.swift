@@ -84,7 +84,12 @@ public final class VibeRemoteAppDelegate: NSObject,
 
         bleManager.delegate = self
         bleManager.onBLELinkDownOnQueue = { [weak self] in
-            self?.logMonitor.stopForDisconnect()
+            guard let self else { return }
+            if let stoppedGen = self.logMonitor.stopForDisconnect() {
+                DispatchQueue.main.async { [weak self] in
+                    self?.cancelLogOriginatedWork(through: stoppedGen)
+                }
+            }
         }
         hidMonitor.delegate = self
         logMonitor.delegate = self
@@ -141,22 +146,55 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     private var logQualification: QualificationReport?
-    private var logProfileInstalled: Bool?
     private var logProfileCheckGeneration: UInt64 = 0
+    private var logOptInEpoch: UInt64 = 0
+    private var inFlightProfileCheckKey: (bleGen: UInt64, optInEpoch: UInt64)?
+    private var deniedProfileCheckKey: (bleGen: UInt64, optInEpoch: UInt64)?
     private var pendingNativeHIDRetry = false
     private var bleHasSessionLock = false
     private var pendingBLEStartRetry = false
 
-    private func scheduleAsyncLogProfileCheck() {
-        logProfileInstalled = nil
+    private func scheduleAsyncLogMonitorStart(bleGen: UInt64, uuid: String) {
+        let key = (bleGen: bleGen, optInEpoch: logOptInEpoch)
+        if let inflight = inFlightProfileCheckKey, inflight == key { return }
+        if let denied = deniedProfileCheckKey, denied == key { return }
+        inFlightProfileCheckKey = key
         logProfileCheckGeneration &+= 1
         let checkGen = logProfileCheckGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let installed = BTLEServerLogMonitor.isLoggingProfileInstalled()
             DispatchQueue.main.async {
                 guard let self, self.logProfileCheckGeneration == checkGen else { return }
-                self.logProfileInstalled = installed
-                self.refreshLogMonitor()
+                self.inFlightProfileCheckKey = nil
+                guard self.policy.logRecoveryLayerBOptIn,
+                      let report = self.logQualification else {
+                    self.policy.qualificationTier = .voiceOnly
+                    self.rebuildMenu()
+                    return
+                }
+                guard installed else {
+                    self.deniedProfileCheckKey = key
+                    self.policy.qualificationTier = .voiceOnly
+                    self.rebuildMenu()
+                    return
+                }
+                let os = ProcessInfo.processInfo.operatingSystemVersionString
+                let started = self.bleManager.performIfConnected(expectedGeneration: bleGen) { live in
+                    guard report.matchesLogReplayEnvironment(osVersion: os, live: live),
+                          live.peripheralUUID == uuid else {
+                        return false
+                    }
+                    if !self.logMonitor.isRunning {
+                        return self.logMonitor.start(enrolledPeripheralUUID: uuid, preverifiedProfileInstalled: true)
+                    }
+                    return true
+                }
+                if started {
+                    self.clearLogSourceHoldState()
+                    self.policy.qualificationTier = self.logMonitor.isRunning ? .logCompatibility : .voiceOnly
+                } else {
+                    self.policy.qualificationTier = .voiceOnly
+                }
                 self.rebuildMenu()
             }
         }
@@ -199,19 +237,18 @@ public final class VibeRemoteAppDelegate: NSObject,
         guard let report = logQualification else { return }
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         if policy.logRecoveryLayerBOptIn,
-           let live = bleManager.connectedFingerprint(),
+           let (live, bleGen) = bleManager.connectedFingerprintWithGeneration(),
            report.matchesLogReplayEnvironment(osVersion: os, live: live),
            let uuid = live.peripheralUUID {
-            guard logProfileInstalled == true else {
-                policy.qualificationTier = .voiceOnly
+            if logMonitor.isRunning {
+                policy.qualificationTier = .logCompatibility
                 return
             }
-            if !logMonitor.isRunning {
-                clearLogSourceHoldState()
-                _ = logMonitor.start(enrolledPeripheralUUID: uuid, preverifiedProfileInstalled: true)
-            }
-            policy.qualificationTier = logMonitor.isRunning ? .logCompatibility : .voiceOnly
+            policy.qualificationTier = .voiceOnly
+            scheduleAsyncLogMonitorStart(bleGen: bleGen, uuid: uuid)
         } else {
+            logProfileCheckGeneration &+= 1
+            inFlightProfileCheckKey = nil
             _ = logMonitor.stopForDisconnect()
             cancelLogOriginatedWork(through: logMonitor.lastStoppedGeneration)
             policy.qualificationTier = .voiceOnly
@@ -220,8 +257,9 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     private func loadQualificationIfPresent() {
         logQualification = nil
-        logProfileInstalled = nil
         logProfileCheckGeneration &+= 1
+        inFlightProfileCheckKey = nil
+        deniedProfileCheckKey = nil
         pendingNativeHIDRetry = false
         if logMonitor.isRunning {
             let stoppedGen = logMonitor.stop()
@@ -240,7 +278,6 @@ public final class VibeRemoteAppDelegate: NSObject,
         if validation.tier == .logCompatibility {
             logQualification = report
             policy.qualificationTier = .voiceOnly
-            scheduleAsyncLogProfileCheck()
         } else {
             policy.qualificationTier = validation.tier
         }
@@ -482,7 +519,11 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     @objc private func toggleLogRecoveryOptIn() {
         policy.logRecoveryLayerBOptIn.toggle()
+        logOptInEpoch &+= 1
+        inFlightProfileCheckKey = nil
+        deniedProfileCheckKey = nil
         if !policy.logRecoveryLayerBOptIn {
+            logProfileCheckGeneration &+= 1
             let revokedGen = logMonitor.stopForOptOut()
             cancelLogOriginatedWork(through: revokedGen)
             if logQualification != nil {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -362,6 +363,31 @@ class CodexVoiceTests(unittest.TestCase):
             if missing.resolve_bin() is None:
                 res_missing = missing.ask("你好")
                 self.assertFalse(res_missing["ok"])
+
+    def test_oversized_reply_bounds_json_payload_under_swift_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_bin = tmp / "codex"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            huge_reply = "已整理完成。" + ("很长的正文内容" * 100_000)
+
+            def big_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_text(huge_reply, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            ctrl = codex_voice.CodexVoiceController(
+                codex_bin=str(fake_bin),
+                history_path=tmp / "h.json",
+                runner=big_runner,
+            )
+            res = ctrl.ask("请输出一份超长分析")
+            encoded = json.dumps(res, ensure_ascii=False).encode("utf-8")
+            self.assertTrue(res["ok"])
+            self.assertIn("已整理完成", res["speech"])
+            self.assertLessEqual(len(res["full_text"]), 8192)
+            self.assertLess(len(encoded), 64 * 1024)
 
 
 if __name__ == "__main__":

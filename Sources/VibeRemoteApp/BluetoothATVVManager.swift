@@ -91,6 +91,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
                 self.peripheral = nil
                 self.resetConnectionStateLocked(status: "等待蓝牙连接")
                 self.central?.stopScan()
+                self.onBLELinkDownOnQueue?()
                 if self.started && self.central?.state == .poweredOn {
                     self.connectOrScanLocked()
                 }
@@ -187,8 +188,25 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
 
     func connectedFingerprint() -> DeviceFingerprint? {
         bleQueue.sync {
-            guard peripheral?.state == .connected else { return nil }
+            guard started, peripheral?.state == .connected else { return nil }
             return fingerprint
+        }
+    }
+
+    func connectedFingerprintWithGeneration() -> (fingerprint: DeviceFingerprint, generation: UInt64)? {
+        bleQueue.sync {
+            guard started, peripheral?.state == .connected else { return nil }
+            return (fingerprint, lifecycleGeneration)
+        }
+    }
+
+    /// Runs `body` atomically on `bleQueue` only if the BLE link is still connected at `expectedGeneration`.
+    func performIfConnected(expectedGeneration: UInt64, _ body: (DeviceFingerprint) -> Bool) -> Bool {
+        bleQueue.sync {
+            guard started, peripheral?.state == .connected, lifecycleGeneration == expectedGeneration else {
+                return false
+            }
+            return body(fingerprint)
         }
     }
 
@@ -238,11 +256,17 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
             notifyStateLocked("蓝牙已就绪，检索已配对遥控器…")
             connectOrScanLocked()
         case .unauthorized:
+            lifecycleGeneration &+= 1
             onBLELinkDownOnQueue?()
             notifyStateLocked("缺少蓝牙权限，请在系统设置授权")
         case .poweredOff:
+            lifecycleGeneration &+= 1
             onBLELinkDownOnQueue?()
             notifyStateLocked("蓝牙已关闭")
+        case .resetting:
+            lifecycleGeneration &+= 1
+            onBLELinkDownOnQueue?()
+            notifyStateLocked("蓝牙服务正在重置…")
         default:
             notifyStateLocked("蓝牙初始化中…")
         }

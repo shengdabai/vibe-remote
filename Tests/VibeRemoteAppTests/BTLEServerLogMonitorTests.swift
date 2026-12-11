@@ -687,20 +687,41 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         XCTAssertFalse(monitor.isActive(generation: gen))
         XCTAssertNil(monitor.performIfActive(expectedGeneration: gen) { true })
 
-        // Verify CodexVoiceClient drains large stdout (>128 KiB) + large stderr (>128 KiB) concurrently without pipe deadlock.
+        // Verify stopForOptOut() after an unexpected EOF (before main thread drains) preserves the queued failure notification.
+        let eofNotified = expectation(description: "stopForOptOut preserves queued unexpected EOF notification")
+        let eofDelegate = LogDelegate(onStop: { eofNotified.fulfill() })
+        let eofMonitor = BTLEServerLogMonitor(
+            profileInstalled: { true },
+            makeLogProcess: {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+                return process
+            }
+        )
+        eofMonitor.delegate = eofDelegate
+        XCTAssertTrue(eofMonitor.start(enrolledPeripheralUUID: UUID().uuidString))
+        let deadline = Date().addingTimeInterval(2.0)
+        while eofMonitor.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        _ = eofMonitor.stopForOptOut()
+        wait(for: [eofNotified], timeout: 3)
+        XCTAssertFalse(eofMonitor.start(enrolledPeripheralUUID: UUID().uuidString))
+
+        // Verify CodexVoiceClient drains large stderr (>600 KiB) + bounded valid JSON stdout concurrently without pipe deadlock.
         let bigStubURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("vibe-big-codex-\(UUID().uuidString).py")
         try """
         import json, sys
-        sys.stderr.write("E" * 160000)
+        sys.stderr.write("E" * 620000)
         sys.stderr.flush()
-        print(json.dumps({"ok": True, "speech": "ok", "full_text": "X" * 180000}))
+        print(json.dumps({"ok": True, "speech": "ok", "full_text": "X" * 8192}))
         """
             .write(to: bigStubURL, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: bigStubURL) }
 
         let codex = CodexVoiceClient(scriptPathOverride: bigStubURL.path)
-        let done = expectation(description: "Large stdout+stderr Codex reply finishes without pipe deadlock")
+        let done = expectation(description: "Large stderr + bounded JSON Codex reply finishes without pipe deadlock")
         var gotOK = false
         codex.ask(text: "big reply", audible: false, logGeneration: nil) { ok, _ in
             gotOK = ok
@@ -711,7 +732,8 @@ final class BTLEServerLogMonitorTests: XCTestCase {
 
         try? stdinPipe.fileHandleForWriting.close()
         monitor.stop()
-        withExtendedLifetime(delegate) {}
+        eofMonitor.stop()
+        withExtendedLifetime((delegate, eofDelegate)) {}
     }
 
     func testLogGateReturnsEffectsOutsideMonitorQueueSoReenteringActiveCheckCannotDeadlock() {
