@@ -1829,9 +1829,11 @@ public final class ActionPolicyEngine {
         case .power:
             if deviceControlAvailable && powerButtonControlsDevice {
                 return PolicyResult(effects: [.deviceControl(command: "power:toggle", title: "电源开关")])
+            }
             guard homeVoiceAvailable else { return PolicyResult() }
             return PolicyResult(effects: [.homeVoiceToggleFarFieldPause])
         default: break
+        }
 
         if workMode == .homeVoice && overlay == .none {
             switch button {
