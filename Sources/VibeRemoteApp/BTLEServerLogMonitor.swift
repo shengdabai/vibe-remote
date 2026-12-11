@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VibeRemoteCore
 
@@ -22,19 +23,25 @@ public final class BTLEServerLogMonitor {
     private var _redactedPaused = false
     private var needsExplicitRestart = false
 
-    public var isRunning: Bool { queue.sync { _isRunning } }
-    var activeGeneration: UInt64? { queue.sync { _isRunning ? generation : nil } }
+    public var isRunning: Bool { queue.sync { _isRunning && !hasProcessEndedLocked() } }
+    var activeGeneration: UInt64? { queue.sync { (_isRunning && !hasProcessEndedLocked()) ? generation : nil } }
 
     private let profileInstalled: () -> Bool
     private let makeLogProcess: () -> Process
+    private let beforeReadabilityQueue: (() -> Void)?
 
     public convenience init() {
         self.init(profileInstalled: Self.isLoggingProfileInstalled, makeLogProcess: Self.makeSystemLogProcess)
     }
 
-    init(profileInstalled: @escaping () -> Bool, makeLogProcess: @escaping () -> Process) {
+    init(
+        profileInstalled: @escaping () -> Bool,
+        makeLogProcess: @escaping () -> Process,
+        beforeReadabilityQueue: (() -> Void)? = nil
+    ) {
         self.profileInstalled = profileInstalled
         self.makeLogProcess = makeLogProcess
+        self.beforeReadabilityQueue = beforeReadabilityQueue
     }
 
     deinit {
@@ -98,6 +105,9 @@ public final class BTLEServerLogMonitor {
         guard profileInstalled() else { return false }
         var started = false
         queue.sync {
+            if _isRunning && hasProcessEndedLocked() {
+                teardownLocked(notifyStop: true)
+            }
             guard !_isRunning, !_redactedPaused, !needsExplicitRestart else { return }
             generation &+= 1
             let activeGen = generation
@@ -111,6 +121,7 @@ public final class BTLEServerLogMonitor {
 
             pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let chunk = handle.availableData
+                self?.beforeReadabilityQueue?()
                 self?.queue.async {
                     guard let self, self.generation == activeGen, self._isRunning else { return }
                     if chunk.isEmpty {
@@ -148,8 +159,36 @@ public final class BTLEServerLogMonitor {
     func stopForDisconnect() {
         queue.sync {
             guard _isRunning else { return }
-            teardownLocked(notifyStop: false)
+            let unexpectedEnd = hasProcessEndedLocked()
+            teardownLocked(notifyStop: unexpectedEnd)
         }
+    }
+
+    /// Serializes a log-compatibility action commit against EOF / `<private>` teardown on the same queue.
+    @discardableResult
+    func performIfActive<T>(expectedGeneration: UInt64, _ body: () -> T) -> T? {
+        queue.sync {
+            guard _isRunning, generation == expectedGeneration else { return nil }
+            if hasProcessEndedLocked() {
+                teardownLocked(notifyStop: true)
+                return nil
+            }
+            return body()
+        }
+    }
+
+    private func hasProcessEndedLocked() -> Bool {
+        guard let proc = process else { return true }
+        if !proc.isRunning {
+            return true
+        }
+        if let pipe = proc.standardOutput as? Pipe {
+            var pfd = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: 0, revents: 0)
+            if poll(&pfd, 1, 0) > 0, (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return true
+            }
+        }
+        return false
     }
 
     private func teardownLocked(notifyStop: Bool) {
@@ -196,7 +235,9 @@ public final class BTLEServerLogMonitor {
             case .buttons(let uuid, _, let pressed, _):
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    let stillValid = self.queue.sync { self.generation == expectedGen && self._isRunning }
+                    let stillValid = self.queue.sync {
+                        self.generation == expectedGen && self._isRunning && !self.hasProcessEndedLocked()
+                    }
                     guard stillValid else { return }
                     self.delegate?.logMonitorDidDecodeButtons(pressed, peripheralUUID: uuid)
                 }
@@ -209,5 +250,38 @@ public final class BTLEServerLogMonitor {
                 break
             }
         }
+    }
+}
+
+/// Serializes log-compatibility gesture commits against `BTLEServerLogMonitor` invalidation
+/// and clears log-originated hold state whenever the monitor stops.
+struct LogGestureGate {
+    let monitor: BTLEServerLogMonitor
+    let clearLogHoldState: () -> Void
+
+    @discardableResult
+    func dispatch(
+        _ event: GestureEvent,
+        isLogTier: Bool,
+        expectedGeneration: UInt64?,
+        commit: (GestureEvent) -> Void
+    ) -> Bool {
+        guard event.source == .btleServerLog else {
+            commit(event)
+            return true
+        }
+        guard isLogTier, let expectedGeneration else {
+            clearLogHoldState()
+            return false
+        }
+        let ran: Bool? = monitor.performIfActive(expectedGeneration: expectedGeneration) {
+            commit(event)
+            return true
+        }
+        if ran == nil {
+            clearLogHoldState()
+            return false
+        }
+        return true
     }
 }

@@ -752,6 +752,19 @@ public final class ActionPolicyEngine {
         boundDirectConfirmDown != nil
     }
 
+    /// Clears button-hold confirmation bindings originating from a stopped input source.
+    public func clearHeldBindings(for source: InputSourceKind) {
+        if boundDirectConfirmDown?.source == source {
+            boundDirectConfirmDown = nil
+        }
+        if boundApprovalDown?.source == source {
+            boundApprovalDown = nil
+        }
+        if boundApprovalBackDown?.source == source {
+            boundApprovalBackDown = nil
+        }
+    }
+
     public var isApprovalHoldReady: Bool {
         (boundApprovalDown?.elevatedThresholdMet == true) || (boundDirectConfirmDown?.thresholdMet == true)
     }

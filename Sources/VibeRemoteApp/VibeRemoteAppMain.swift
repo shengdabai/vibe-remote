@@ -142,13 +142,13 @@ public final class VibeRemoteAppDelegate: NSObject,
            report.matchesLogReplayEnvironment(osVersion: os, live: live),
            let uuid = live.peripheralUUID {
             if !logMonitor.isRunning {
-                gestureFSM.invalidateActiveGestures()
+                clearLogSourceHoldState()
                 _ = logMonitor.start(enrolledPeripheralUUID: uuid)
             }
             policy.qualificationTier = logMonitor.isRunning ? .logCompatibility : .voiceOnly
         } else {
             logMonitor.stopForDisconnect()
-            gestureFSM.invalidateActiveGestures()
+            clearLogSourceHoldState()
             policy.qualificationTier = .voiceOnly
         }
     }
@@ -157,7 +157,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         logQualification = nil
         if logMonitor.isRunning {
             logMonitor.stop()
-            gestureFSM.invalidateActiveGestures()
+            clearLogSourceHoldState()
         }
         let url = URL(fileURLWithPath: lastQualificationPath)
         guard let data = try? Data(contentsOf: url),
@@ -531,15 +531,19 @@ public final class VibeRemoteAppDelegate: NSObject,
         syncGestureRepeatEnabled()
         let logTier = policy.qualificationTier == .logCompatibility
         let logGeneration = logTier ? logMonitor.activeGeneration : nil
-        if logTier && logGeneration == nil { gestureFSM.invalidateActiveGestures() }
+        if logTier && logGeneration == nil { clearLogSourceHoldState() }
         let gestureEvents = gestureFSM.tick()
+        let gate = makeLogGestureGate()
+        var logInvalidated = false
         for ev in gestureEvents {
-            if logTier && (logGeneration == nil || logMonitor.activeGeneration != logGeneration) {
-                gestureFSM.invalidateActiveGestures()
-                break
+            if ev.source == .btleServerLog {
+                if logInvalidated { continue }
+                if !gate.dispatch(ev, isLogTier: logTier, expectedGeneration: logGeneration, commit: handleGestureWithPin) {
+                    logInvalidated = true
+                }
+                continue
             }
-            let res = policy.handleGesture(ev)
-            applyEffects(res.effects)
+            handleGestureWithPin(ev)
         }
         if case .approval(let req) = policy.overlay {
             let rem = max(0, Int(ceil(req.expiresAt - ProcessInfo.processInfo.systemUptime)))
@@ -1314,20 +1318,40 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
     }
 
+    private func clearLogSourceHoldState() {
+        let hadHold = policy.hasActiveDirectConfirmHold
+        gestureFSM.clearActivePresses(source: .btleServerLog)
+        policy.clearHeldBindings(for: .btleServerLog)
+        if !policy.hasActiveDirectConfirmHold {
+            injector.unpinElement(forKey: "direct-ok")
+            if hadHold {
+                hud.refresh(policy: policy)
+            }
+        }
+    }
+
+    private func makeLogGestureGate() -> LogGestureGate {
+        LogGestureGate(monitor: logMonitor) { [weak self] in
+            self?.clearLogSourceHoldState()
+        }
+    }
+
     public func logMonitorDidDecodeButtons(_ buttons: Set<RemoteButton>, peripheralUUID: String) {
         guard policy.qualificationTier == .logCompatibility,
-              let generation = logMonitor.activeGeneration else { return }
+              let generation = logMonitor.activeGeneration else {
+            clearLogSourceHoldState()
+            return
+        }
         syncForegroundTarget()
         let tickRes = policy.tick()
         applyEffects(tickRes.effects)
         syncGestureRepeatEnabled()
         let events = gestureFSM.applySnapshot(buttons, source: .btleServerLog, eventTimestamp: ProcessInfo.processInfo.systemUptime)
+        let gate = makeLogGestureGate()
         for ev in events {
-            guard logMonitor.activeGeneration == generation else {
-                gestureFSM.invalidateActiveGestures()
+            if !gate.dispatch(ev, isLogTier: policy.qualificationTier == .logCompatibility, expectedGeneration: generation, commit: handleGestureWithPin) {
                 break
             }
-            handleGestureWithPin(ev)
         }
     }
 
@@ -1335,7 +1359,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         guard logQualification != nil else { return }
         logQualification = nil
         policy.qualificationTier = .voiceOnly
-        gestureFSM.invalidateActiveGestures()
+        clearLogSourceHoldState()
         hud.refresh(policy: policy, toast: "蓝牙日志仍含 <private>，已安全暂停日志按键恢复")
         rebuildMenu()
     }
@@ -1344,7 +1368,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         guard logQualification != nil else { return }
         logQualification = nil
         policy.qualificationTier = .voiceOnly
-        gestureFSM.invalidateActiveGestures()
+        clearLogSourceHoldState()
         hud.refresh(policy: policy, toast: "蓝牙日志监听意外中断，已退回语音模式")
         rebuildMenu()
     }

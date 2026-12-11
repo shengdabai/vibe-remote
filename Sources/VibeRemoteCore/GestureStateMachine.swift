@@ -9,6 +9,20 @@ public enum GestureEvent: Equatable, Sendable {
     case upAfterCancel(button: RemoteButton, source: InputSourceKind, generation: UInt64)
 }
 
+public extension GestureEvent {
+    var source: InputSourceKind {
+        switch self {
+        case .down(_, let source, _),
+             .shortPress(_, let source, _, _),
+             .longPressTriggered(_, _, let source, _),
+             .longPressReleased(_, _, let source, _),
+             .repeatTick(_, let source, _),
+             .upAfterCancel(_, let source, _):
+            return source
+        }
+    }
+}
+
 public struct GestureConfig: Equatable, Sendable {
     public var debounceSeconds: TimeInterval = 0.03
     public var longPressStandardSeconds: TimeInterval = 0.55
@@ -93,6 +107,14 @@ public final class GestureStateMachine {
         generation &+= 1
         for key in activePresses.keys {
             activePresses[key]?.invalidated = true
+        }
+    }
+
+    /// Removes all currently held presses originating from a stopped input source and bumps generation.
+    public func clearActivePresses(source: InputSourceKind) {
+        generation &+= 1
+        for (button, press) in activePresses where press.source == source {
+            activePresses.removeValue(forKey: button)
         }
     }
 
