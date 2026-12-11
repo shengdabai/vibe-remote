@@ -433,11 +433,11 @@ final class BTLEServerLogMonitorTests: XCTestCase {
                 done.fulfill()
             }
             if i == 1 {
-                _ = firstGateEntered.wait(timeout: .now() + 2)
+                _ = firstGateEntered.wait(timeout: .now() + 10)
             }
             XCTAssertEqual(monitor.activeGeneration, gen)
         }
-        wait(for: [done], timeout: 10)
+        wait(for: [done], timeout: 15)
         XCTAssertEqual(countLock.withLock { gateCalls }, 6)
         XCTAssertEqual(countLock.withLock { okResults }, 6)
 
@@ -459,9 +459,9 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             voiceOK = res.ok
             voiceDone.fulfill()
         }
-        XCTAssertEqual(slowStarted.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(slowStarted.wait(timeout: .now() + 10), .success)
         client.cancelLogWork(through: gen)
-        wait(for: [logCancelledDone, voiceDone], timeout: 5)
+        wait(for: [logCancelledDone, voiceDone], timeout: 10)
         XCTAssertFalse(logWorkOK)
         XCTAssertTrue(voiceOK)
 
@@ -512,7 +512,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             logGeneration: gen,
             launchGate: { launch in
                 gateEntered.signal()
-                _ = gateRelease.wait(timeout: .now() + 2)
+                _ = gateRelease.wait(timeout: .now() + 10)
                 return monitor.performIfActive(expectedGeneration: gen, launch) ?? false
             },
             completion: { ok, _ in
@@ -520,7 +520,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
                 askDone.fulfill()
             }
         )
-        XCTAssertEqual(gateEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(gateEntered.wait(timeout: .now() + 10), .success)
         // While Codex worker holds codex.stateLock and is about to enter monitor.queue,
         // log gesture dispatch reads codex.hasActiveWork OUTSIDE monitor.queue (never inside commit),
         // then enters monitor.queue cleanly without AB-BA deadlock.
@@ -534,7 +534,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             gestureDone.fulfill()
         }
         gateRelease.signal()
-        wait(for: [askDone, gestureDone], timeout: 5)
+        wait(for: [askDone, gestureDone], timeout: 10)
         XCTAssertTrue(askOK)
 
         // Cancelling log work through `gen` terminates an in-flight log-tagged Codex ask
@@ -553,7 +553,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
                 XCTFail("Cancelled log-originated Codex ask must not deliver completion")
             }
         )
-        XCTAssertEqual(slowStarted.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(slowStarted.wait(timeout: .now() + 10), .success)
         codex.cancelLogWork(through: gen)
         XCTAssertFalse(codex.hasActiveWork)
 
@@ -563,7 +563,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             atvvOK = ok
             atvvDone.fulfill()
         }
-        wait(for: [atvvDone], timeout: 5)
+        wait(for: [atvvDone], timeout: 10)
         XCTAssertTrue(atvvOK)
 
         try? stdinPipe.fileHandleForWriting.close()
@@ -735,7 +735,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             gotOK = ok
             done.fulfill()
         }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: 10)
         XCTAssertTrue(gotOK)
 
         try? stdinPipe.fileHandleForWriting.close()

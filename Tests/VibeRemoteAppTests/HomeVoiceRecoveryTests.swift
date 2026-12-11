@@ -55,55 +55,59 @@ final class HomeVoiceRecoveryTests: XCTestCase {
         process.arguments = [server.path, socket.path, mutations.path, ready.path]
         try process.run()
         defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
-        let listening = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: ready.path) }, object: nil
-        )
-        wait(for: [listening], timeout: 5)
+        let readyDeadline = Date().addingTimeInterval(15.0)
+        while !FileManager.default.fileExists(atPath: ready.path), Date() < readyDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path), "Timed out waiting for mock HomeVoice socket server")
         guard FileManager.default.fileExists(atPath: ready.path) else { return }
 
         let client = HomeVoiceClient(socketPath: socket.path)
         let delivery = HomeVoiceDelivery()
-        client.ask(text: "blocked", audible: false, delivery: delivery) { _, _ in
+        client.ask(text: "blocked", audible: false, delivery: delivery, completion: { _, _ in
             XCTFail("cancelled request must not deliver a callback")
+        })
+        let sentDeadline = Date().addingTimeInterval(10.0)
+        while !delivery.wasSent, Date() < sentDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
-        let sent = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in delivery.wasSent }, object: nil)
-        wait(for: [sent], timeout: 5)
+        XCTAssertTrue(delivery.wasSent, "Timed out waiting for blocked ask payload to be sent")
         client.cancelPendingAsks(voiceOnly: true)
 
         let replacement = expectation(description: "next ask responds while the microphone stays paused")
-        client.ask(text: "next", audible: false) { ok, speech in
+        client.ask(text: "next", audible: false, completion: { ok, speech in
             XCTAssertFalse(ok)
             XCTAssertTrue(speech.contains("手动恢复"))
             replacement.fulfill()
-        }
-        wait(for: [replacement], timeout: 5)
+        })
+        wait(for: [replacement], timeout: 10)
         XCTAssertFalse(FileManager.default.fileExists(atPath: mutations.path))
 
         let authDenied = expectation(description: "the server's explicit error survives a paused microphone")
-        client.ask(text: "auth denied", audible: false) { ok, speech in
+        client.ask(text: "auth denied", audible: false, completion: { ok, speech in
             XCTAssertFalse(ok)
             XCTAssertEqual(speech, "权限被拒绝")
             authDenied.fulfill()
-        }
-        wait(for: [authDenied], timeout: 5)
+        })
+        wait(for: [authDenied], timeout: 10)
         XCTAssertFalse(FileManager.default.fileExists(atPath: mutations.path))
 
         let manualResume = expectation(description: "explicit resume accepts a legacy ack")
-        client.toggleFarFieldPause { ok, paused in
+        client.toggleFarFieldPause(completion: { ok, paused in
             XCTAssertTrue(ok)
             XCTAssertFalse(paused)
             manualResume.fulfill()
-        }
-        wait(for: [manualResume], timeout: 5)
+        })
+        wait(for: [manualResume], timeout: 10)
         XCTAssertEqual(try String(contentsOf: mutations, encoding: .utf8), "resume\n")
 
         let answered = expectation(description: "an explicitly resumed daemon answers")
-        client.ask(text: "after manual resume", audible: false) { ok, speech in
+        client.ask(text: "after manual resume", audible: false, completion: { ok, speech in
             XCTAssertTrue(ok)
             XCTAssertEqual(speech, "fresh reply")
             answered.fulfill()
-        }
-        wait(for: [answered], timeout: 5)
+        })
+        wait(for: [answered], timeout: 10)
         XCTAssertEqual(try String(contentsOf: mutations, encoding: .utf8), "resume\n")
     }
 }

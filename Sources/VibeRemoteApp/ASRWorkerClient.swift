@@ -115,8 +115,12 @@ public final class ASRWorkerClient {
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
 
-        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETFL, O_NONBLOCK)
-        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let inWriteFD = inPipe.fileHandleForWriting.fileDescriptor
+        let existingFlags = fcntl(inWriteFD, F_GETFL, 0)
+        if existingFlags >= 0 {
+            _ = fcntl(inWriteFD, F_SETFL, existingFlags | O_NONBLOCK)
+        }
+        _ = fcntl(inWriteFD, F_SETNOSIGPIPE, 1)
 
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -303,6 +307,8 @@ public final class ASRWorkerClient {
                 if n > 0 {
                     sent += n
                     retries = 0
+                } else if n < 0 && errno == EINTR {
+                    continue
                 } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                     retries += 1
                     if retries > 50 { return false }
