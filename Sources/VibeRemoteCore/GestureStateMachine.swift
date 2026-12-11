@@ -110,11 +110,12 @@ public final class GestureStateMachine {
         }
     }
 
-    /// Removes all currently held presses originating from a stopped input source and bumps generation.
-    public func clearActivePresses(source: InputSourceKind) {
+    /// Marks all currently held presses from a stopped input source as invalidated without removing them,
+    /// so a continuously held key across disconnect/reconnect cannot register as a fresh press until released.
+    public func invalidateActivePresses(source: InputSourceKind) {
         generation &+= 1
         for (button, press) in activePresses where press.source == source {
-            activePresses.removeValue(forKey: button)
+            activePresses[button]?.invalidated = true
         }
     }
 

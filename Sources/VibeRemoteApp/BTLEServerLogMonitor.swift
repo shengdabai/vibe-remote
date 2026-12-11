@@ -164,7 +164,18 @@ public final class BTLEServerLogMonitor {
         }
     }
 
-    /// Serializes a log-compatibility action commit against EOF / `<private>` teardown on the same queue.
+    func isActive(generation expectedGeneration: UInt64) -> Bool {
+        queue.sync {
+            guard _isRunning, generation == expectedGeneration else { return false }
+            if hasProcessEndedLocked() {
+                teardownLocked(notifyStop: true)
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Serializes a log-compatibility state transition or non-RunLoop commit against EOF / `<private>` teardown.
     @discardableResult
     func performIfActive<T>(expectedGeneration: UInt64, _ body: () -> T) -> T? {
         queue.sync {
@@ -253,35 +264,33 @@ public final class BTLEServerLogMonitor {
     }
 }
 
-/// Serializes log-compatibility gesture commits against `BTLEServerLogMonitor` invalidation
-/// and clears log-originated hold state whenever the monitor stops.
+/// Serializes log-compatibility gesture evaluation against `BTLEServerLogMonitor` invalidation
+/// without holding the monitor queue across RunLoop-pumping side effects, and clears log-originated
+/// hold state whenever the monitor stops.
 struct LogGestureGate {
     let monitor: BTLEServerLogMonitor
     let clearLogHoldState: () -> Void
 
     @discardableResult
-    func dispatch(
+    func dispatch<Result>(
         _ event: GestureEvent,
         isLogTier: Bool,
         expectedGeneration: UInt64?,
-        commit: (GestureEvent) -> Void
-    ) -> Bool {
+        commit: (GestureEvent) -> Result
+    ) -> Result? {
         guard event.source == .btleServerLog else {
-            commit(event)
-            return true
+            return commit(event)
         }
         guard isLogTier, let expectedGeneration else {
             clearLogHoldState()
-            return false
+            return nil
         }
-        let ran: Bool? = monitor.performIfActive(expectedGeneration: expectedGeneration) {
+        guard let result = monitor.performIfActive(expectedGeneration: expectedGeneration, {
             commit(event)
-            return true
-        }
-        if ran == nil {
+        }) else {
             clearLogHoldState()
-            return false
+            return nil
         }
-        return true
+        return result
     }
 }

@@ -120,14 +120,16 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         var clearedCount = 0
         let gate = LogGestureGate(monitor: monitor) {
             clearedCount += 1
-            fsm.clearActivePresses(source: .btleServerLog)
+            fsm.invalidateActivePresses(source: .btleServerLog)
             policy.clearHeldBindings(for: .btleServerLog)
         }
 
         for ev in fsm.applySnapshot([.up], source: .btleServerLog, eventTimestamp: now) {
-            XCTAssertTrue(gate.dispatch(ev, isLogTier: true, expectedGeneration: gen) { event in
-                emittedEffects.append(contentsOf: policy.handleGesture(event).effects)
-            })
+            let effects = gate.dispatch(ev, isLogTier: true, expectedGeneration: gen) { event in
+                policy.handleGesture(event).effects
+            }
+            XCTAssertNotNil(effects)
+            emittedEffects.append(contentsOf: effects ?? [])
         }
 
         now += 0.5
@@ -139,9 +141,11 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         childProcess?.waitUntilExit()
 
         for ev in tickEvents {
-            XCTAssertFalse(gate.dispatch(ev, isLogTier: true, expectedGeneration: gen) { event in
-                emittedEffects.append(contentsOf: policy.handleGesture(event).effects)
-            })
+            let effects = gate.dispatch(ev, isLogTier: true, expectedGeneration: gen) { event in
+                policy.handleGesture(event).effects
+            }
+            XCTAssertNil(effects)
+            emittedEffects.append(contentsOf: effects ?? [])
         }
         allowEOFEnqueue.signal()
 
@@ -201,19 +205,19 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         var directOKPinned = false
         var emittedEffects: [PolicyEffect] = []
 
-        func commit(_ ev: GestureEvent) {
+        func evaluate(_ ev: GestureEvent) -> [PolicyEffect] {
             let res = policy.handleGesture(ev)
             if case .down(let btn, _, _) = ev, btn == .ok, policy.hasActiveDirectConfirmHold {
                 directOKPinned = true
             }
-            emittedEffects.append(contentsOf: res.effects)
             if !policy.hasActiveDirectConfirmHold {
                 directOKPinned = false
             }
+            return res.effects
         }
 
         let gate = LogGestureGate(monitor: monitor) {
-            fsm.clearActivePresses(source: .btleServerLog)
+            fsm.invalidateActivePresses(source: .btleServerLog)
             policy.clearHeldBindings(for: .btleServerLog)
             if !policy.hasActiveDirectConfirmHold {
                 directOKPinned = false
@@ -221,14 +225,18 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         }
 
         for ev in fsm.applySnapshot([.ok], source: .btleServerLog, eventTimestamp: now) {
-            XCTAssertTrue(gate.dispatch(ev, isLogTier: true, expectedGeneration: gen, commit: commit))
+            let effects = gate.dispatch(ev, isLogTier: true, expectedGeneration: gen, commit: evaluate)
+            XCTAssertNotNil(effects)
+            emittedEffects.append(contentsOf: effects ?? [])
         }
         XCTAssertTrue(policy.hasActiveDirectConfirmHold)
         XCTAssertTrue(directOKPinned)
 
         now += 0.85
         for ev in fsm.tick() {
-            XCTAssertTrue(gate.dispatch(ev, isLogTier: true, expectedGeneration: gen, commit: commit))
+            let effects = gate.dispatch(ev, isLogTier: true, expectedGeneration: gen, commit: evaluate)
+            XCTAssertNotNil(effects)
+            emittedEffects.append(contentsOf: effects ?? [])
         }
         XCTAssertTrue(policy.isApprovalHoldReady)
 
@@ -241,7 +249,9 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         childProcess?.waitUntilExit()
 
         for ev in releaseEvents {
-            XCTAssertFalse(gate.dispatch(ev, isLogTier: true, expectedGeneration: gen, commit: commit))
+            let effects = gate.dispatch(ev, isLogTier: true, expectedGeneration: gen, commit: evaluate)
+            XCTAssertNil(effects)
+            emittedEffects.append(contentsOf: effects ?? [])
         }
 
         XCTAssertFalse(policy.hasActiveDirectConfirmHold)
@@ -251,6 +261,90 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             if case .sendConfirmReturn = $0 { return true }
             return false
         })
+        monitor.stop()
+        withExtendedLifetime(delegate) {}
+    }
+
+    func testHeldOKAcrossLogDisconnectAndReconnectCannotBecomeFreshConfirmUntilReleased() {
+        var now: TimeInterval = 300
+        let policy = ActionPolicyEngine(clock: { now })
+        policy.qualificationTier = .logCompatibility
+        policy.logRecoveryLayerBOptIn = true
+        policy.accessibilityTrusted = true
+        policy.allowAllRemoteApprovals = true
+        policy.strictSafetyMode = false
+        _ = policy.setWorkMode(.codingOnly)
+        let target = TargetSnapshot(
+            bundleID: "com.apple.Terminal",
+            pid: 99,
+            focusResolved: true,
+            isSecureField: false,
+            isEditableTextFocus: false,
+            isTerminalInput: true,
+            appDisplayName: "Terminal",
+            windowID: 12
+        )
+        _ = policy.updateTarget(target, runningBundleIDs: ["com.apple.Terminal"])
+
+        let fsm = GestureStateMachine(clock: { now })
+        for ev in fsm.applySnapshot([.ok], source: .btleServerLog, eventTimestamp: now) {
+            _ = policy.handleGesture(ev)
+        }
+        XCTAssertTrue(policy.hasActiveDirectConfirmHold)
+
+        // Simulate disconnect / log restart while OK remains physically held.
+        fsm.invalidateActivePresses(source: .btleServerLog)
+        policy.clearHeldBindings(for: .btleServerLog)
+        XCTAssertFalse(policy.hasActiveDirectConfirmHold)
+
+        // Reconnected log stream emits a snapshot with OK still held.
+        now += 0.1
+        let heldAgain = fsm.applySnapshot([.ok], source: .btleServerLog, eventTimestamp: now)
+        XCTAssertTrue(heldAgain.isEmpty)
+        XCTAssertFalse(policy.hasActiveDirectConfirmHold)
+
+        // Holding past 0.8s and releasing must NOT trigger a fresh confirm Return.
+        now += 1.0
+        XCTAssertTrue(fsm.tick().isEmpty)
+        var releaseEffects: [PolicyEffect] = []
+        for ev in fsm.applySnapshot([], source: .btleServerLog, eventTimestamp: now) {
+            releaseEffects.append(contentsOf: policy.handleGesture(ev).effects)
+        }
+        XCTAssertFalse(releaseEffects.contains {
+            if case .sendConfirmReturn = $0 { return true }
+            return false
+        })
+    }
+
+    func testLogGateReturnsEffectsOutsideMonitorQueueSoReenteringActiveCheckCannotDeadlock() {
+        let stdinPipe = Pipe()
+        let monitor = BTLEServerLogMonitor(
+            profileInstalled: { true },
+            makeLogProcess: {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", "read _"]
+                process.standardInput = stdinPipe
+                return process
+            }
+        )
+        let delegate = LogDelegate(onStop: {})
+        monitor.delegate = delegate
+        XCTAssertTrue(monitor.start(enrolledPeripheralUUID: UUID().uuidString))
+        guard let gen = monitor.activeGeneration else {
+            return XCTFail("Expected active log generation")
+        }
+
+        let gate = LogGestureGate(monitor: monitor, clearLogHoldState: {})
+        let effects = gate.dispatch(.shortPress(button: .up, source: .btleServerLog, generation: 1, holdDuration: 0.05), isLogTier: true, expectedGeneration: gen) { _ in
+            [PolicyEffect.deviceControl(command: "iphone:up", title: "iPhone 上")]
+        }
+        XCTAssertEqual(effects?.count, 1)
+        // Side-effect execution happens outside monitor.queue, so nested RunLoop ticks querying activeGeneration / isActive never deadlock.
+        XCTAssertEqual(monitor.activeGeneration, gen)
+        XCTAssertTrue(monitor.isActive(generation: gen))
+
+        try? stdinPipe.fileHandleForWriting.close()
         monitor.stop()
         withExtendedLifetime(delegate) {}
     }

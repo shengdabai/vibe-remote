@@ -707,6 +707,7 @@ public final class ActionPolicyEngine {
     private var boundApprovalDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64, elevatedThresholdMet: Bool)?
     private var boundApprovalBackDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64)?
     private var boundDirectConfirmDown: (target: TargetSnapshot, source: InputSourceKind, gestureGen: UInt64, appGen: UInt64, thresholdMet: Bool)?
+    private var boundMuteVoiceStop: (source: InputSourceKind, gestureGen: UInt64)?
     private var tuiArrowBoundTarget: (bundleID: String, pid: Int32, windowID: UInt32?, boundElement: TargetSnapshot?)?
 
     private func setTuiArrowMode(_ enabled: Bool, expiresAt: TimeInterval? = nil, boundTarget: TargetSnapshot? = nil, bindElement: Bool = false) {
@@ -763,6 +764,9 @@ public final class ActionPolicyEngine {
         if boundApprovalBackDown?.source == source {
             boundApprovalBackDown = nil
         }
+        if boundMuteVoiceStop?.source == source {
+            boundMuteVoiceStop = nil
+        }
     }
 
     public var isApprovalHoldReady: Bool {
@@ -808,6 +812,7 @@ public final class ActionPolicyEngine {
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         boundDirectConfirmDown = nil
+        boundMuteVoiceStop = nil
         pendingApprovalQueue.removeAll()
         overlay = .none
         focusGeneration &+= 1
@@ -842,6 +847,7 @@ public final class ActionPolicyEngine {
         boundDirectConfirmDown = nil
         boundApprovalDown = nil
         boundApprovalBackDown = nil
+        boundMuteVoiceStop = nil
         pendingApprovalQueue.removeAll()
         overlay = .none
         focusGeneration &+= 1
@@ -1119,6 +1125,7 @@ public final class ActionPolicyEngine {
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         boundDirectConfirmDown = nil
+        boundMuteVoiceStop = nil
         targetGeneration &+= 1
         overlay = .approval(request)
         var effects: [PolicyEffect] = [.invalidateActiveGestures, .cancelPendingHomeVoice, .cancelPendingDeviceControl]
@@ -1149,6 +1156,7 @@ public final class ActionPolicyEngine {
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         boundDirectConfirmDown = nil
+        boundMuteVoiceStop = nil
         _ = cancelAllVoiceSessions(into: &effects)
         effects.append(.updateHUD)
         return PolicyResult(effects: effects)
@@ -1687,6 +1695,8 @@ public final class ActionPolicyEngine {
                 boundDirectConfirmDown = nil
             } else if button == .back {
                 boundApprovalBackDown = nil
+            } else if button == .mute {
+                boundMuteVoiceStop = nil
             }
             if button == .mic && micMode == .holdToTalk && isRecording {
                 isRecording = false
@@ -1705,6 +1715,14 @@ public final class ActionPolicyEngine {
     private func handleDown(button: RemoteButton, source: InputSourceKind, generation: UInt64) -> PolicyResult {
         if button == .mic {
             return handleMicDown()
+        }
+        if button == .mute {
+            if isLayerBAllowed(source: source) && canInterruptVoice {
+                boundMuteVoiceStop = (source, generation)
+            } else {
+                boundMuteVoiceStop = nil
+            }
+            return PolicyResult()
         }
         if case .approval(let req) = overlay {
             boundDirectConfirmDown = nil
@@ -1755,8 +1773,17 @@ public final class ActionPolicyEngine {
         }
 
         // Cancellation never sends keystrokes or answers an approval, even over a modal.
-        if button == .mute, isLayerBAllowed(source: source), canInterruptVoice {
-            return interruptVoice()
+        if button == .mute {
+            let hadStopIntent = (boundMuteVoiceStop?.source == source && boundMuteVoiceStop?.gestureGen == generation)
+            boundMuteVoiceStop = nil
+            if isLayerBAllowed(source: source) {
+                if canInterruptVoice {
+                    return interruptVoice()
+                }
+                if hadStopIntent {
+                    return PolicyResult(effects: [.showToast(message: "语音已结束"), .updateHUD])
+                }
+            }
         }
 
         guard armed, !secureInputActive, currentTarget?.isSecureField != true else {
@@ -1970,6 +1997,7 @@ public final class ActionPolicyEngine {
 
     private func handleLongPressTriggered(button: RemoteButton, threshold: TimeInterval, source: InputSourceKind, generation: UInt64) -> PolicyResult {
         if button == .mute && threshold >= 0.75 {
+            boundMuteVoiceStop = nil
             guard remoteLockGestureEnabled || strictSafetyMode else {
                 return PolicyResult()
             }

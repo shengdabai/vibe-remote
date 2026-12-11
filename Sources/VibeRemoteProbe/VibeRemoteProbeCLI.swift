@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import CoreBluetooth
 import CoreGraphics
 import Darwin
@@ -94,6 +95,10 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
         if source == .btleServerLog {
             print("[probe] 日志模式验机前退出 VibeRemote，期间不要使用其他键盘或遥控器。")
+            guard !Self.isSecureInputEnabled() else {
+                print("[probe] 检测到系统安全输入（Secure Input）已激活，会遮蔽系统按键观测，日志验机不放行。")
+                return 2
+            }
             guard Self.legacyHIDProcessesAbsent() else {
                 print("[probe] 检测到正在运行的 VibeRemote 或旧版探针，或无法确认进程状态，日志验机不放行。")
                 return 2
@@ -109,13 +114,21 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         var nextAppCheck = ProcessInfo.processInfo.systemUptime
         while !isStopped && Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
-            if source == .btleServerLog && ProcessInfo.processInfo.systemUptime >= nextAppCheck {
-                guard Self.legacyHIDProcessesAbsent() else {
-                    print("[probe] 验机期间检测到 VibeRemote 或旧版探针运行，或无法核验进程，已停止。")
+            if source == .btleServerLog {
+                if Self.isSecureInputEnabled() {
+                    print("[probe] 验机期间检测到系统安全输入（Secure Input）已激活，系统按键观测受遮蔽，已作废本轮。")
+                    leakObservationInterrupted = true
                     stopAll()
                     break
                 }
-                nextAppCheck = ProcessInfo.processInfo.systemUptime + 1
+                if ProcessInfo.processInfo.systemUptime >= nextAppCheck {
+                    guard Self.legacyHIDProcessesAbsent() else {
+                        print("[probe] 验机期间检测到 VibeRemote 或旧版探针运行，或无法核验进程，已停止。")
+                        stopAll()
+                        break
+                    }
+                    nextAppCheck = ProcessInfo.processInfo.systemUptime + 1
+                }
             }
             if allButtonsCounted() && voiceMet() {
                 break
@@ -127,10 +140,42 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             let tail = ProcessInfo.processInfo.systemUptime + 1
             while !isStopped && ProcessInfo.processInfo.systemUptime < tail {
                 RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                if Self.isSecureInputEnabled() {
+                    print("[probe] 验机收尾阶段检测到系统安全输入（Secure Input）已激活，已作废本轮。")
+                    leakObservationInterrupted = true
+                    stopAll()
+                    break
+                }
+            }
+            // Run final ps check off the main RunLoop so CGEventTap continues draining callbacks.
+            var finalProcessesAbsent: Bool?
+            if !isStopped {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let absent = Self.legacyHIDProcessesAbsent()
+                    DispatchQueue.main.async { finalProcessesAbsent = absent }
+                }
+                let psDeadline = ProcessInfo.processInfo.systemUptime + 5
+                while !isStopped && finalProcessesAbsent == nil && ProcessInfo.processInfo.systemUptime < psDeadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                    if Self.isSecureInputEnabled() {
+                        print("[probe] 验机最终核验期间检测到系统安全输入（Secure Input）已激活，已作废本轮。")
+                        leakObservationInterrupted = true
+                        stopAll()
+                        break
+                    }
+                }
+                // Drain any pending main-RunLoop tap events before finalizing the observation.
+                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
             }
             if !isStopped, leakObservationActive, !leakObservationInterrupted,
-               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap), Self.legacyHIDProcessesAbsent() {
-                logPassthroughObservation.finish()
+               !Self.isSecureInputEnabled(),
+               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap),
+               finalProcessesAbsent == true {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+                if !leakObservationInterrupted {
+                    logPassthroughObservation.finish()
+                }
             }
         }
 
@@ -197,9 +242,13 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runInspect() -> Int32 {
-        guard let lock = HIDObservationLock.acquire() else {
-            print("[probe] 其他 VibeRemote 进程正在使用按键，或无法取得验机锁。")
-            return 2
+        var lock: HIDObservationLock?
+        if source == .iohid {
+            guard let acquired = HIDObservationLock.acquire() else {
+                print("[probe] 其他 VibeRemote 进程正在使用按键，或无法取得验机锁。")
+                return 2
+            }
+            lock = acquired
         }
         defer { withExtendedLifetime(lock) {} }
         print("[probe] 开始 G9N9N 硬件实时诊断 (seconds=\(Int(inspectSeconds)), source=\(source.rawValue), saveWav=\(saveWavPath ?? "nil"), --no-output)")
@@ -336,6 +385,10 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     private func voiceMet() -> Bool {
         voiceStats.frameCount > 0 && voiceStats.measuredDurationSeconds >= voiceSeconds
+    }
+
+    private static func isSecureInputEnabled() -> Bool {
+        IsSecureEventInputEnabled()
     }
 
     private static func legacyHIDProcessesAbsent() -> Bool {

@@ -217,4 +217,26 @@ final class ExplicitVoiceModeTests: XCTestCase {
         policy.hasInFlightRemoteVoice = false
         XCTAssertTrue(policy.handleGesture(press(.mute)).effects.contains(.localMedia(.mute)))
     }
+
+    func testMuteDownDuringVoiceDoesNotToggleMuteIfVoiceFinishesBeforeRelease() {
+        let policy = ActionPolicyEngine()
+        policy.qualificationTier = .native
+        policy.workMode = .homeVoice
+        policy.hasInFlightRemoteVoice = true
+
+        _ = policy.handleGesture(.down(button: .mute, source: .iohid, generation: 9))
+        // Voice completes between Mute down and Mute release.
+        policy.hasInFlightRemoteVoice = false
+        let release = policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 9, holdDuration: 0.1))
+        XCTAssertFalse(release.effects.contains(.localMedia(.mute)))
+        XCTAssertFalse(release.effects.contains {
+            if case .deviceControl = $0 { return true }
+            return false
+        })
+
+        // Next fresh idle press still toggles Mac mute normally.
+        _ = policy.handleGesture(.down(button: .mute, source: .iohid, generation: 10))
+        let idleRelease = policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 10, holdDuration: 0.1))
+        XCTAssertTrue(idleRelease.effects.contains(.localMedia(.mute)))
+    }
 }

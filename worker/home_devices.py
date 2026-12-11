@@ -1541,6 +1541,11 @@ class HomeDevicesController:
         if target == "remote_mac" and op in ("on", "off", "brightness"):
             return self.handle_display(target, op, value=value)
         computers = self.config.get("computers") or {}
+        if target == "local_mac" and target not in computers:
+            for comp_id, comp_cfg in computers.items():
+                if str(comp_cfg.get("backend") or "local").lower() == "local":
+                    target = comp_id
+                    break
         if target in computers:
             cfg = computers[target]
             try:

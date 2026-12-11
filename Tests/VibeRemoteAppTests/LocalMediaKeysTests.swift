@@ -22,4 +22,31 @@ final class LocalMediaKeysTests: XCTestCase {
             }
         }
     }
+
+    func testLocalVolumeFallsBackToLocalDeviceBackendWhenSystemVolumeUnavailable() {
+        XCTAssertEqual(
+            LocalMediaKeys.route(for: .volumeUp, supportsSystemVolume: false, deviceControlAvailable: true),
+            .localDeviceBackend(command: "local_mac:volume_up", title: "音量 +")
+        )
+        XCTAssertEqual(
+            LocalMediaKeys.route(for: .volumeDown, supportsSystemVolume: false, deviceControlAvailable: true),
+            .localDeviceBackend(command: "local_mac:volume_down", title: "音量 -")
+        )
+        XCTAssertEqual(
+            LocalMediaKeys.route(for: .mute, supportsSystemVolume: false, deviceControlAvailable: true),
+            .localDeviceBackend(command: "local_mac:mute", title: "切换静音")
+        )
+        XCTAssertEqual(
+            LocalMediaKeys.route(for: .playPause, supportsSystemVolume: false, deviceControlAvailable: true),
+            .systemMediaKey(.playPause)
+        )
+        XCTAssertEqual(
+            LocalMediaKeys.route(for: .volumeUp, supportsSystemVolume: true, deviceControlAvailable: true),
+            .systemMediaKey(.volumeUp)
+        )
+        XCTAssertEqual(
+            LocalMediaKeys.route(for: .mute, supportsSystemVolume: false, deviceControlAvailable: false),
+            .systemMediaKey(.mute)
+        )
+    }
 }
