@@ -22,6 +22,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
 
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
+    private var atvvSessionLock: HIDObservationLock?
     private var lifecycleGeneration: UInt64 = 0
 
     private var txChar: CBCharacteristic?
@@ -94,9 +95,12 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         }
     }
 
-    public func start() {
+    public func start(sessionLock: HIDObservationLock? = nil) {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            if let sessionLock {
+                self.atvvSessionLock = sessionLock
+            }
             self.started = true
             self.lifecycleGeneration &+= 1
             if self.central == nil {
@@ -111,21 +115,35 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         }
     }
 
-    public func stop() {
+    public func stop(releaseSessionLock: Bool = true) {
         bleQueue.async { [weak self] in
             guard let self else { return }
-            self.started = false
-            self.lifecycleGeneration &+= 1
-            self.reconnectWorkItem?.cancel()
-            self.reconnectWorkItem = nil
-            self.abortOrFinishVoiceOnLifecycleEndLocked(reason: "stopped")
-            if let p = self.peripheral {
-                p.delegate = nil
-                self.central?.cancelPeripheralConnection(p)
-            }
-            self.peripheral = nil
-            self.resetConnectionStateLocked(status: "等待蓝牙连接")
-            self.central?.stopScan()
+            self.stopLocked(releaseSessionLock: releaseSessionLock)
+        }
+    }
+
+    /// Synchronously stops CoreBluetooth teardown on `bleQueue` before releasing the cooperative ATVV flock.
+    public func stopSyncAndReleaseSessionLock() {
+        bleQueue.sync {
+            self.stopLocked(releaseSessionLock: true)
+        }
+    }
+
+    private func stopLocked(releaseSessionLock: Bool) {
+        self.started = false
+        self.lifecycleGeneration &+= 1
+        self.reconnectWorkItem?.cancel()
+        self.reconnectWorkItem = nil
+        self.abortOrFinishVoiceOnLifecycleEndLocked(reason: "stopped")
+        if let p = self.peripheral {
+            p.delegate = nil
+            self.central?.cancelPeripheralConnection(p)
+        }
+        self.peripheral = nil
+        self.resetConnectionStateLocked(status: "等待蓝牙连接")
+        self.central?.stopScan()
+        if releaseSessionLock {
+            self.atvvSessionLock = nil
         }
     }
 

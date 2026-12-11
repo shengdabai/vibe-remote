@@ -19,12 +19,14 @@ public final class BTLEServerLogMonitor {
     private let queue = DispatchQueue(label: "com.viberemote.btle-log")
     private var buffer = Data()
     private var generation: UInt64 = 0
+    private var _lastStoppedGeneration: UInt64 = 0
     private var _isRunning = false
     private var _redactedPaused = false
     private var needsExplicitRestart = false
 
     public var isRunning: Bool { queue.sync { _isRunning && !hasProcessEndedLocked() } }
     var activeGeneration: UInt64? { queue.sync { (_isRunning && !hasProcessEndedLocked()) ? generation : nil } }
+    var lastStoppedGeneration: UInt64 { queue.sync { _lastStoppedGeneration } }
 
     private let profileInstalled: () -> Bool
     private let makeLogProcess: () -> Process
@@ -147,20 +149,24 @@ public final class BTLEServerLogMonitor {
         return started
     }
 
-    public func stop() {
+    @discardableResult
+    public func stop() -> UInt64 {
         queue.sync {
             teardownLocked(notifyStop: false)
             needsExplicitRestart = false
             _redactedPaused = false
+            return _lastStoppedGeneration
         }
     }
 
     /// Automatic Bluetooth disconnect must not invalidate a queued failure notification or clear its latch.
-    func stopForDisconnect() {
+    @discardableResult
+    func stopForDisconnect() -> UInt64? {
         queue.sync {
-            guard _isRunning else { return }
+            guard _isRunning else { return nil }
             let unexpectedEnd = hasProcessEndedLocked()
             teardownLocked(notifyStop: unexpectedEnd)
+            return _lastStoppedGeneration
         }
     }
 
@@ -203,7 +209,9 @@ public final class BTLEServerLogMonitor {
     }
 
     private func teardownLocked(notifyStop: Bool) {
+        let stoppedGen = generation
         generation &+= 1
+        _lastStoppedGeneration = max(_lastStoppedGeneration, stoppedGen)
         if let pipe = process?.standardOutput as? Pipe {
             pipe.fileHandleForReading.readabilityHandler = nil
         }

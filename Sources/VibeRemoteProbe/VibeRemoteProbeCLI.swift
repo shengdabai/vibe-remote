@@ -45,6 +45,9 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var assembler = ATVVFrameAssembler(frameSize: 20, mode: .v1Headerless)
     private var capabilities: ATVVCapabilities = .defaultV10
     private var capabilitiesReceived = false
+    private var atvvControlSubscribed = false
+    private var atvvAudioSubscribed = false
+    private var atvvReadyObserved = false
     private var bleStateDescription: String = "unknown"
     private var capturedPCM: [Int16] = []
     private var bestVoicePCM: [Int16] = []
@@ -58,7 +61,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private let logStateQueue = DispatchQueue(label: "vibe-remote-probe.log-state")
     private var logReadSource: DispatchSourceRead?
     private var logReadFD: Int32 = -1
-    private var logReadBuffer = Data()
+    private var logLineBuffer = LogNDJSONLineBuffer()
     private var logReaderInvalidated = false
     private var shouldParticipateInATVV: Bool {
         !(inspectMode && source == .btleServerLog && saveWavPath == nil)
@@ -184,21 +187,24 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 CGEvent.tapEnable(tap: tap, enable: false)
                 while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
                 // Drain all pending non-blocking pipe bytes and cancel the DispatchSource strictly on logStateQueue
-                // so no buffered <private> line or EOF can escape finalization.
+                // so no buffered <private> line, partial trailing line, or EOF can escape finalization.
                 let activeGen = logGeneration
                 let readerStillValid = logStateQueue.sync { () -> Bool in
                     self.drainLogPipeLocked(activeGen: activeGen)
                     self.logReadSource?.cancel()
                     self.logReadSource = nil
-                    if self.logReaderInvalidated { return false }
-                    guard let proc = self.logProcess, proc.isRunning else { return false }
+                    let processRunning = self.logProcess?.isRunning == true
+                    var pipeQuiet = false
                     if self.logReadFD >= 0 {
                         var pfd = pollfd(fd: self.logReadFD, events: Int16(POLLIN), revents: 0)
-                        if poll(&pfd, 1, 0) > 0, (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                            return false
-                        }
+                        let pollRC = poll(&pfd, 1, 0)
+                        pipeQuiet = (pollRC == 0) && ((pfd.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0)
                     }
-                    return true
+                    return self.logLineBuffer.canFinalize(
+                        readerInvalidated: self.logReaderInvalidated,
+                        processRunning: processRunning,
+                        pipeQuiet: pipeQuiet
+                    )
                 }
                 while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
                 if readerStillValid, !isStopped, !logRedacted, !leakObservationInterrupted,
@@ -320,7 +326,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
         let summary: [String: Any] = [
             "inspect": true,
-            "atvv_observed": shouldParticipateInATVV,
+            "atvv_mode": shouldParticipateInATVV ? "active" : "passive_log_only",
+            "atvv_observed": atvvReadyObserved,
             "iohid_matched": enrolledDeviceKey != nil,
             "iohid_seize_confirmed": iohidSeizeConfirmed,
             "location_id": fingerprint.hidLocationID ?? NSNull(),
@@ -334,8 +341,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             "leak_observer_active": leakObservationActive && !leakObservationInterrupted,
             "hid_reports_seen": hidReportsSeen,
             "buttons_seen": buttonsSeen.sorted(),
-            "voice_sessions_seen": shouldParticipateInATVV ? voiceSessionsSeen : NSNull(),
-            "captured_pcm_samples": shouldParticipateInATVV ? capturedPCM.count : NSNull(),
+            "voice_sessions_seen": atvvReadyObserved ? voiceSessionsSeen : NSNull(),
+            "captured_pcm_samples": atvvReadyObserved ? capturedPCM.count : NSNull(),
             "saved_wav": savedWavResolvedPath ?? NSNull()
         ]
         if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
@@ -646,12 +653,18 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         proc.standardError = FileHandle.nullDevice
         let fd = pipe.fileHandleForReading.fileDescriptor
         let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 {
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            logStateQueue.sync {
+                logReaderInvalidated = true
+                logReadFD = -1
+            }
+            print("[probe] ERROR: 无法将 log stream 管道设为非阻塞，拒绝启动日志验机")
+            stopAll()
+            return
         }
         logStateQueue.sync {
             logReaderInvalidated = false
-            logReadBuffer.removeAll()
+            logLineBuffer.reset()
             logReadFD = fd
             let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: logStateQueue)
             src.setEventHandler { [weak self] in
@@ -665,6 +678,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             logProcess = proc
         } catch {
             logStateQueue.sync {
+                logReaderInvalidated = true
                 logReadSource?.cancel()
                 logReadSource = nil
                 logReadFD = -1
@@ -679,12 +693,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         while true {
             let n = Darwin.read(logReadFD, &temp, temp.count)
             if n > 0 {
-                logReadBuffer.append(contentsOf: temp[0..<n])
-                while let nl = logReadBuffer.firstIndex(of: 0x0A) {
-                    let lineData = logReadBuffer.subdata(in: 0..<nl)
-                    logReadBuffer.removeSubrange(0...nl)
-                    guard let line = String(data: lineData, encoding: .utf8),
-                          let ev = p.ingestNDJSONLine(line) else { continue }
+                for ev in logLineBuffer.append(temp[0..<n], parser: p) {
                     if case .redactedDetected = ev {
                         logReaderInvalidated = true
                         DispatchQueue.main.async {
@@ -898,6 +907,25 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         }
     }
 
+    private func refreshATVVReadyObserved() {
+        if shouldParticipateInATVV && capabilitiesReceived && atvvControlSubscribed && atvvAudioSubscribed {
+            atvvReadyObserved = true
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, characteristic.isNotifying else { return }
+        switch characteristic.uuid.uuidString.uppercased() {
+        case ATVVProtocol.controlUUIDString:
+            atvvControlSubscribed = true
+        case ATVVProtocol.audioUUIDString:
+            atvvAudioSubscribed = true
+        default:
+            break
+        }
+        refreshATVVReadyObserved()
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
         let uuid = characteristic.uuid.uuidString.uppercased()
@@ -918,6 +946,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             case .capabilities(let caps):
                 capabilities = caps
                 capabilitiesReceived = true
+                refreshATVVReadyObserved()
                 currentSampleRate = caps.sampleRate
                 assembler = ATVVFrameAssembler(frameSize: caps.frameSize, mode: caps.streamMode)
                 print("[probe] ATVV 能力协商完成: version=\(caps.versionString) mode=\(caps.streamMode.rawValue) frameSize=\(caps.frameSize) bytesPerChar=\(caps.bytesPerCharacteristic) sampleRate=\(caps.sampleRate)Hz codec=0x\(String(format: "%02X", caps.selectedCodec))")

@@ -473,3 +473,35 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         )
     }
 }
+
+/// Buffers NDJSON chunks for `vibe-remote-probe` and tracks unparsed trailing bytes
+/// so qualification never finalizes while a partial line (such as a split `<private>` record) remains unparsed.
+public struct LogNDJSONLineBuffer {
+    private var buffer = Data()
+
+    public init() {}
+
+    public var hasTrailingBytes: Bool { !buffer.isEmpty }
+
+    public mutating func reset() {
+        buffer.removeAll()
+    }
+
+    public mutating func append<S: Sequence>(_ bytes: S, parser: BTLEServerLogParser) -> [BTLEServerLogEvent] where S.Element == UInt8 {
+        buffer.append(contentsOf: bytes)
+        var events: [BTLEServerLogEvent] = []
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer.subdata(in: 0..<nl)
+            buffer.removeSubrange(0...nl)
+            if let line = String(data: lineData, encoding: .utf8),
+               let ev = parser.ingestNDJSONLine(line) {
+                events.append(ev)
+            }
+        }
+        return events
+    }
+
+    public func canFinalize(readerInvalidated: Bool, processRunning: Bool, pipeQuiet: Bool) -> Bool {
+        !readerInvalidated && !hasTrailingBytes && processRunning && pipeQuiet
+    }
+}

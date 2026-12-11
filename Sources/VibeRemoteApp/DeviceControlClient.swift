@@ -32,7 +32,7 @@ public final class DeviceControlClient {
     private var generation: UInt64 = 1
     private var voiceGeneration: UInt64 = 1
     private var activeProcesses: [(process: Process, isVoice: Bool, logGeneration: UInt64?)] = []
-    private var cancelledLogGenerations: Set<UInt64> = []
+    private var cancelledLogGenerationFloor: UInt64 = 0
     private let scriptPathOverride: String?
 
     public convenience init() {
@@ -53,22 +53,20 @@ public final class DeviceControlClient {
         terminate(running)
     }
 
-    /// Cancels only log-originated device work without touching independent BLE ATVV voice requests.
-    public func cancelLogWork(generation logGen: UInt64? = nil) {
+    /// Cancels only log-originated device work at or below `maxGeneration` without touching independent BLE ATVV voice requests.
+    public func cancelLogWork(through maxGeneration: UInt64) {
         let running = stateLock.withLock { () -> [Process] in
-            if let logGen {
-                cancelledLogGenerations.insert(logGen)
-                let matching = activeProcesses.filter { $0.logGeneration == logGen }
-                activeProcesses.removeAll { $0.logGeneration == logGen }
-                return matching.map(\.process)
-            } else {
-                let matching = activeProcesses.filter { $0.logGeneration != nil }
-                for entry in matching {
-                    if let g = entry.logGeneration { cancelledLogGenerations.insert(g) }
-                }
-                activeProcesses.removeAll { $0.logGeneration != nil }
-                return matching.map(\.process)
+            cancelledLogGenerationFloor = max(cancelledLogGenerationFloor, maxGeneration)
+            let floor = cancelledLogGenerationFloor
+            let matching = activeProcesses.filter { entry in
+                if let g = entry.logGeneration { return g <= floor }
+                return false
             }
+            activeProcesses.removeAll { entry in
+                if let g = entry.logGeneration { return g <= floor }
+                return false
+            }
+            return matching.map(\.process)
         }
         terminate(running)
     }
@@ -256,7 +254,7 @@ public final class DeviceControlClient {
             guard let self else { return }
             guard self.stateLock.withLock({
                 self.generationForWork(isVoice: isVoice) == capturedGen
-                    && (logGeneration == nil || !self.cancelledLogGenerations.contains(logGeneration!))
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
             }) else {
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
@@ -288,7 +286,7 @@ public final class DeviceControlClient {
 
             self.stateLock.lock()
             if self.generationForWork(isVoice: isVoice) != capturedGen
-                || (logGeneration != nil && self.cancelledLogGenerations.contains(logGeneration!)) {
+                || (logGeneration != nil && logGeneration! <= self.cancelledLogGenerationFloor) {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }

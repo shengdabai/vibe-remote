@@ -18,6 +18,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     private let ipcServer = ApprovalIPCServer()
     // Delivery records a complete command frame sent to the separate home daemon.
     private var remoteVoiceRequests: [UUID: HomeVoiceDelivery] = [:]
+    private var remoteVoiceLogGenerations: [UUID: UInt64] = [:]
     private let homeVoice = HomeVoiceClient()
     private let codexVoice = CodexVoiceClient()
     private let deviceControl = DeviceControlClient()
@@ -127,35 +128,51 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
         ipcServer.stop()
         codexVoice.cancelPendingAsks()
-        logMonitor.stop()
+        let stoppedGen = logMonitor.stop()
+        cancelLogOriginatedWork(through: stoppedGen)
         hidMonitor.stop()
-        stopBLEManagerAndReleaseATVVLock()
+        bleManager.stopSyncAndReleaseSessionLock()
+        bleHasSessionLock = false
+        pendingBLEStartRetry = false
         asrClient.stop()
     }
 
     private var logQualification: QualificationReport?
     private var pendingNativeHIDRetry = false
-    private var atvvSessionLock: HIDObservationLock?
+    private var bleHasSessionLock = false
     private var pendingBLEStartRetry = false
-    private var lastActiveLogGeneration: UInt64?
 
     private func startBLEManagerIfATVVLockAvailable() {
-        if atvvSessionLock == nil {
+        if !bleHasSessionLock {
             guard let lock = HIDObservationLock.acquireATVVSession() else {
                 pendingBLEStartRetry = true
                 statusText = "等待探针释放蓝牙语音会话锁…"
                 return
             }
-            atvvSessionLock = lock
+            bleHasSessionLock = true
+            pendingBLEStartRetry = false
+            bleManager.start(sessionLock: lock)
+            return
         }
         pendingBLEStartRetry = false
         bleManager.start()
     }
 
-    private func stopBLEManagerAndReleaseATVVLock() {
-        bleManager.stop()
-        atvvSessionLock = nil
-        pendingBLEStartRetry = false
+    private func cancelLogOriginatedWork(through maxGeneration: UInt64) {
+        clearLogSourceHoldState()
+        guard maxGeneration > 0 else { return }
+        deviceControl.cancelLogWork(through: maxGeneration)
+        codexVoice.cancelLogWork(through: maxGeneration)
+        let logVoiceIDs = remoteVoiceLogGenerations.compactMap { (id, gen) -> UUID? in
+            gen <= maxGeneration ? id : nil
+        }
+        for id in logVoiceIDs {
+            remoteVoiceRequests.removeValue(forKey: id)
+            remoteVoiceLogGenerations.removeValue(forKey: id)
+        }
+        if !logVoiceIDs.isEmpty {
+            homeVoice.cancelLogWork(through: maxGeneration)
+        }
     }
 
     private func refreshLogMonitor() {
@@ -167,12 +184,14 @@ public final class VibeRemoteAppDelegate: NSObject,
             if !logMonitor.isRunning {
                 clearLogSourceHoldState()
                 _ = logMonitor.start(enrolledPeripheralUUID: uuid)
-                lastActiveLogGeneration = logMonitor.activeGeneration
             }
             policy.qualificationTier = logMonitor.isRunning ? .logCompatibility : .voiceOnly
         } else {
-            logMonitor.stopForDisconnect()
-            clearLogSourceHoldState()
+            if let stoppedGen = logMonitor.stopForDisconnect() {
+                cancelLogOriginatedWork(through: stoppedGen)
+            } else {
+                clearLogSourceHoldState()
+            }
             policy.qualificationTier = .voiceOnly
         }
     }
@@ -181,8 +200,8 @@ public final class VibeRemoteAppDelegate: NSObject,
         logQualification = nil
         pendingNativeHIDRetry = false
         if logMonitor.isRunning {
-            logMonitor.stop()
-            clearLogSourceHoldState()
+            let stoppedGen = logMonitor.stop()
+            cancelLogOriginatedWork(through: stoppedGen)
         }
         let url = URL(fileURLWithPath: lastQualificationPath)
         guard let data = try? Data(contentsOf: url),
@@ -522,8 +541,9 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     @objc private func reloadQualification() {
         hidMonitor.stop()
-        logMonitor.stop()
-        stopBLEManagerAndReleaseATVVLock()
+        let stoppedGen = logMonitor.stop()
+        cancelLogOriginatedWork(through: stoppedGen)
+        bleManager.stop(releaseSessionLock: false)
         let resetRes = policy.invalidateInputStateOnEnrollmentChange()
         applyEffects(resetRes.effects)
         batteryLevel = nil
@@ -597,6 +617,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         let gate = makeLogGestureGate()
         var logInvalidated = false
         for ev in gestureEvents {
+            syncInFlightRemoteVoiceState()
             if ev.source == .btleServerLog {
                 if logInvalidated { continue }
                 guard let effects = gate.dispatch(ev, isLogTier: logTier, expectedGeneration: logGeneration, commit: evaluateGestureWithPin) else {
@@ -853,6 +874,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 _ = runLogGated { _ = injector.execute(eff, catalog: policy.catalog) }
             case .cancelPendingHomeVoice:
                 remoteVoiceRequests.removeAll()
+                remoteVoiceLogGenerations.removeAll()
                 homeVoice.cancelPendingAsks()
                 codexVoice.cancelPendingAsks()
             case .interruptRemoteVoice(let resetASR):
@@ -860,6 +882,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 homeVoice.cancelPendingAsks(voiceOnly: true)
                 let wasHomeBackend = remoteVoiceRequests.values.contains { $0.wasSent }
                 remoteVoiceRequests.removeAll()
+                remoteVoiceLogGenerations.removeAll()
                 codexVoice.cancelPendingAsks()
                 deviceControl.invalidateVoiceWork()
                 latestToast = wasHomeBackend
@@ -1002,6 +1025,9 @@ public final class VibeRemoteAppDelegate: NSObject,
                 let voiceWriteGate = makeLogWriteGate()
                 guard runLogGated({
                     remoteVoiceRequests[voiceID] = delivery
+                    if let logGeneration {
+                        remoteVoiceLogGenerations[voiceID] = logGeneration
+                    }
                     latestToast = "正在匹配语音指令 · \(policy.voiceStopHint)"
                     shouldUpdateHUD = true
                 }) else { break }
@@ -1072,7 +1098,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                         }
                         self.hud.refresh(policy: self.policy, toast: "🤖 Codex 处理中：\(String(aiPrompt.prefix(36)))")
                         handedOff = true
-                        self.codexVoice.ask(text: aiPrompt, audible: true, launchGate: voiceLaunchGate) { [weak self] ok, speech in
+                        self.codexVoice.ask(text: aiPrompt, audible: true, logGeneration: logGeneration, launchGate: voiceLaunchGate) { [weak self] ok, speech in
                             guard let self else { return }
                             self.finishRemoteVoice(voiceID)
                             guard self.policy.targetGeneration == capturedGen, self.policy.armed,
@@ -1098,7 +1124,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                         return
                     }
                     handedOff = true
-                    self.homeVoice.ask(text: aiPrompt, audible: true, delivery: delivery, writeGate: voiceWriteGate) { [weak self] ok, speech in
+                    self.homeVoice.ask(text: aiPrompt, audible: true, delivery: delivery, logGeneration: logGeneration, writeGate: voiceWriteGate) { [weak self] ok, speech in
                         guard let self else { return }
                         self.finishRemoteVoice(voiceID)
                         guard self.policy.targetGeneration == capturedGen, self.policy.armed,
@@ -1477,10 +1503,15 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     private func finishRemoteVoice(_ id: UUID) {
         remoteVoiceRequests.removeValue(forKey: id)
+        remoteVoiceLogGenerations.removeValue(forKey: id)
+    }
+
+    /// Reads Codex worker lock OUTSIDE `logMonitor.queue` so lock order stays strictly `codex.stateLock -> logMonitor.queue`.
+    private func syncInFlightRemoteVoiceState() {
+        policy.hasInFlightRemoteVoice = !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork
     }
 
     private func evaluateGestureWithPin(_ ev: GestureEvent) -> [PolicyEffect] {
-        policy.hasInFlightRemoteVoice = !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork
         let wasOptionMode = policy.tuiArrowMode
         let res = policy.handleGesture(ev)
         if !wasOptionMode && policy.tuiArrowMode {
@@ -1510,6 +1541,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     private func handleGestureWithPin(_ ev: GestureEvent) {
+        syncInFlightRemoteVoiceState()
         let effects = evaluateGestureWithPin(ev)
         commitGestureEffects(effects)
     }
@@ -1545,6 +1577,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         let events = gestureFSM.applySnapshot(buttons, source: .btleServerLog, eventTimestamp: ProcessInfo.processInfo.systemUptime)
         let gate = makeLogGestureGate()
         for ev in events {
+            syncInFlightRemoteVoiceState()
             guard let effects = gate.dispatch(ev, isLogTier: policy.qualificationTier == .logCompatibility, expectedGeneration: generation, commit: evaluateGestureWithPin) else {
                 break
             }
@@ -1556,8 +1589,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         guard logQualification != nil else { return }
         logQualification = nil
         policy.qualificationTier = .voiceOnly
-        clearLogSourceHoldState()
-        deviceControl.cancelLogWork(generation: lastActiveLogGeneration)
+        cancelLogOriginatedWork(through: logMonitor.lastStoppedGeneration)
         hud.refresh(policy: policy, toast: "蓝牙日志仍含 <private>，已安全暂停日志按键恢复")
         rebuildMenu()
     }
@@ -1566,8 +1598,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         guard logQualification != nil else { return }
         logQualification = nil
         policy.qualificationTier = .voiceOnly
-        clearLogSourceHoldState()
-        deviceControl.cancelLogWork(generation: lastActiveLogGeneration)
+        cancelLogOriginatedWork(through: logMonitor.lastStoppedGeneration)
         hud.refresh(policy: policy, toast: "蓝牙日志监听意外中断，已退回语音模式")
         rebuildMenu()
     }

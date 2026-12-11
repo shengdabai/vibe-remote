@@ -460,7 +460,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             voiceDone.fulfill()
         }
         XCTAssertEqual(slowStarted.wait(timeout: .now() + 2), .success)
-        client.cancelLogWork(generation: gen)
+        client.cancelLogWork(through: gen)
         wait(for: [logCancelledDone, voiceDone], timeout: 5)
         XCTAssertFalse(logWorkOK)
         XCTAssertTrue(voiceOK)
@@ -468,6 +468,200 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         try? stdinPipe.fileHandleForWriting.close()
         monitor.stop()
         withExtendedLifetime(delegate) {}
+    }
+
+    func testCodexLaunchGateAndLogGestureSyncDoNotDeadlockAndCancelLogWorkPreservesATVV() throws {
+        let stdinPipe = Pipe()
+        let monitor = BTLEServerLogMonitor(
+            profileInstalled: { true },
+            makeLogProcess: {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", "read _"]
+                process.standardInput = stdinPipe
+                return process
+            }
+        )
+        let delegate = LogDelegate(onStop: {})
+        monitor.delegate = delegate
+        XCTAssertTrue(monitor.start(enrolledPeripheralUUID: UUID().uuidString))
+        guard let gen = monitor.activeGeneration else {
+            return XCTFail("Expected active log generation")
+        }
+
+        let stubURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibe-codex-stub-\(UUID().uuidString).py")
+        try """
+        import json, sys, time
+        if any("slow" in a for a in sys.argv):
+            time.sleep(3.0)
+        print(json.dumps({'ok': True, 'speech': 'stub-reply'}))
+        """
+            .write(to: stubURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: stubURL) }
+
+        let codex = CodexVoiceClient(scriptPathOverride: stubURL.path)
+        let gateEntered = DispatchSemaphore(value: 0)
+        let gateRelease = DispatchSemaphore(value: 0)
+        let askDone = expectation(description: "Codex ask with log launchGate completes without deadlock")
+        var askOK = false
+
+        codex.ask(
+            text: "quick",
+            audible: false,
+            logGeneration: gen,
+            launchGate: { launch in
+                gateEntered.signal()
+                _ = gateRelease.wait(timeout: .now() + 2)
+                return monitor.performIfActive(expectedGeneration: gen, launch) ?? false
+            },
+            completion: { ok, _ in
+                askOK = ok
+                askDone.fulfill()
+            }
+        )
+        XCTAssertEqual(gateEntered.wait(timeout: .now() + 2), .success)
+        // While Codex worker holds codex.stateLock and is about to enter monitor.queue,
+        // log gesture dispatch reads codex.hasActiveWork OUTSIDE monitor.queue (never inside commit),
+        // then enters monitor.queue cleanly without AB-BA deadlock.
+        let gate = LogGestureGate(monitor: monitor, clearLogHoldState: {})
+        let gestureDone = expectation(description: "Log gesture dispatch finishes alongside Codex launchGate")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let activeBeforeGate = codex.hasActiveWork
+            _ = gate.dispatch(.shortPress(button: .up, source: .btleServerLog, generation: 1, holdDuration: 0.05), isLogTier: true, expectedGeneration: gen) { _ in
+                activeBeforeGate ? [PolicyEffect.updateHUD] : []
+            }
+            gestureDone.fulfill()
+        }
+        gateRelease.signal()
+        wait(for: [askDone, gestureDone], timeout: 5)
+        XCTAssertTrue(askOK)
+
+        // Cancelling log work through `gen` terminates an in-flight log-tagged Codex ask
+        // without preventing a subsequent independent ATVV ask (`logGeneration == nil`).
+        let slowStarted = DispatchSemaphore(value: 0)
+        codex.ask(
+            text: "slow task",
+            audible: false,
+            logGeneration: gen,
+            launchGate: { launch in
+                let ok = launch()
+                if ok { slowStarted.signal() }
+                return ok
+            },
+            completion: { _, _ in
+                XCTFail("Cancelled log-originated Codex ask must not deliver completion")
+            }
+        )
+        XCTAssertEqual(slowStarted.wait(timeout: .now() + 2), .success)
+        codex.cancelLogWork(through: gen)
+        XCTAssertFalse(codex.hasActiveWork)
+
+        let atvvDone = expectation(description: "Independent ATVV Codex ask succeeds after log cancellation")
+        var atvvOK = false
+        codex.ask(text: "independent", audible: false, logGeneration: nil) { ok, _ in
+            atvvOK = ok
+            atvvDone.fulfill()
+        }
+        wait(for: [atvvDone], timeout: 5)
+        XCTAssertTrue(atvvOK)
+
+        try? stdinPipe.fileHandleForWriting.close()
+        monitor.stop()
+        withExtendedLifetime(delegate) {}
+    }
+
+    func testLogNDJSONLineBufferRejectsSplitRedactedAndTrailingBytes() {
+        let uuid = UUID().uuidString
+        let parser = BTLEServerLogParser(enrolledPeripheralUUID: uuid)
+        var lineBuffer = LogNDJSONLineBuffer()
+
+        let splitLine = #"{"subsystem":"com.apple.bluetooth","eventMessage":"Updated input report for ID #1 <private>","processImagePath":"/usr/sbin/BTLEServer","timestamp":"2026-12-11 14:40:00.000000+0800"}"# + "\n"
+        let bytes = Array(splitLine.utf8)
+        let mid = bytes.count / 2
+
+        let firstEvents = lineBuffer.append(bytes[0..<mid], parser: parser)
+        XCTAssertTrue(firstEvents.isEmpty)
+        XCTAssertTrue(lineBuffer.hasTrailingBytes)
+        XCTAssertFalse(lineBuffer.canFinalize(readerInvalidated: false, processRunning: true, pipeQuiet: true))
+
+        let secondEvents = lineBuffer.append(bytes[mid..<bytes.count], parser: parser)
+        XCTAssertEqual(secondEvents.count, 1)
+        if case .redactedDetected = secondEvents[0] {
+            // expected
+        } else {
+            XCTFail("Expected .redactedDetected on second chunk")
+        }
+        XCTAssertFalse(lineBuffer.hasTrailingBytes)
+        XCTAssertFalse(lineBuffer.canFinalize(readerInvalidated: true, processRunning: true, pipeQuiet: true))
+
+        // Clean complete non-redacted line allows finalization only when pipe is quiet and buffer is empty.
+        var cleanBuffer = LogNDJSONLineBuffer()
+        let cleanLine = #"{"eventMessage":"unrelated bluetooth log"}"# + "\n"
+        _ = cleanBuffer.append(Array(cleanLine.utf8), parser: parser)
+        XCTAssertFalse(cleanBuffer.hasTrailingBytes)
+        XCTAssertTrue(cleanBuffer.canFinalize(readerInvalidated: false, processRunning: true, pipeQuiet: true))
+        XCTAssertFalse(cleanBuffer.canFinalize(readerInvalidated: false, processRunning: true, pipeQuiet: false))
+    }
+
+    func testHomeVoiceWriteGateRejectionDoesNotRetryOnStaleErrno() throws {
+        let dir = URL(fileURLWithPath: "/tmp").appendingPathComponent("vr-hv-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("a.sock").path
+
+        let serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        defer { close(serverFD) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            let utf8 = Array(sockPath.utf8) + [0]
+            raw.copyBytes(from: utf8.prefix(raw.count))
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRC, 0)
+        XCTAssertEqual(chmod(sockPath, 0o600), 0)
+        XCTAssertEqual(listen(serverFD, 4), 0)
+
+        let acceptQueue = DispatchQueue(label: "test.hv.accept")
+        acceptQueue.async {
+            let clientFD = accept(serverFD, nil, nil)
+            if clientFD >= 0 {
+                Thread.sleep(forTimeInterval: 0.2)
+                close(clientFD)
+            }
+        }
+
+        let client = HomeVoiceClient(socketPath: sockPath)
+        let delivery = HomeVoiceDelivery()
+        var gateCalls = 0
+        let startTime = ProcessInfo.processInfo.systemUptime
+        let done = expectation(description: "HomeVoice ask exits immediately when writeGate rejects even with stale EAGAIN")
+        client.ask(
+            text: "test stale errno",
+            audible: false,
+            delivery: delivery,
+            logGeneration: 1,
+            writeGate: { _ in
+                gateCalls += 1
+                errno = EAGAIN
+                return nil
+            },
+            completion: { ok, _ in
+                XCTAssertFalse(ok)
+                done.fulfill()
+            }
+        )
+        wait(for: [done], timeout: 3)
+        let elapsed = ProcessInfo.processInfo.systemUptime - startTime
+        XCTAssertEqual(gateCalls, 1)
+        XCTAssertFalse(delivery.wasSent)
+        XCTAssertLessThan(elapsed, 2.0)
     }
 
     func testLogGateReturnsEffectsOutsideMonitorQueueSoReenteringActiveCheckCannotDeadlock() {

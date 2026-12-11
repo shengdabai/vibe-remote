@@ -10,10 +10,22 @@ public final class CodexVoiceClient {
     private var hasPendingAsk = false
     private var activeProcess: Process?
     private var activeSayProcess: Process?
+    private var activeLogGeneration: UInt64?
+    private var cancelledLogGenerationFloor: UInt64 = 0
+    private let scriptPathOverride: String?
 
-    public init() {}
+    public convenience init() {
+        self.init(scriptPathOverride: nil)
+    }
+
+    init(scriptPathOverride: String?) {
+        self.scriptPathOverride = scriptPathOverride
+    }
 
     public func resolveScriptPath() -> String? {
+        if let scriptPathOverride {
+            return FileManager.default.fileExists(atPath: scriptPathOverride) ? scriptPathOverride : nil
+        }
         if let res = Bundle.main.resourceURL {
             let bundled = res.appendingPathComponent("worker/codex_voice.py").path
             if FileManager.default.isExecutableFile(atPath: bundled) || FileManager.default.fileExists(atPath: bundled) {
@@ -69,6 +81,31 @@ public final class CodexVoiceClient {
         let (proc, sayProc) = stateLock.withLock { () -> (Process?, Process?) in
             askGeneration &+= 1
             hasPendingAsk = false
+            activeLogGeneration = nil
+            let p = activeProcess
+            let s = activeSayProcess
+            activeProcess = nil
+            activeSayProcess = nil
+            return (p, s)
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+        if let sayProc, sayProc.isRunning {
+            sayProc.terminate()
+        }
+    }
+
+    /// Cancels only log-originated Codex asks and TTS playback at or below `maxGeneration`, preserving independent ATVV asks.
+    public func cancelLogWork(through maxGeneration: UInt64) {
+        let (proc, sayProc) = stateLock.withLock { () -> (Process?, Process?) in
+            cancelledLogGenerationFloor = max(cancelledLogGenerationFloor, maxGeneration)
+            guard let activeLogGen = activeLogGeneration, activeLogGen <= cancelledLogGenerationFloor else {
+                return (nil, nil)
+            }
+            askGeneration &+= 1
+            hasPendingAsk = false
+            activeLogGeneration = nil
             let p = activeProcess
             let s = activeSayProcess
             activeProcess = nil
@@ -86,6 +123,7 @@ public final class CodexVoiceClient {
     public func ask(
         text: String,
         audible: Bool,
+        logGeneration: UInt64? = nil,
         launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable (Bool, String) -> Void
     ) {
@@ -94,21 +132,34 @@ public final class CodexVoiceClient {
             DispatchQueue.main.async { completion(false, "指令为空或过长") }
             return
         }
-        let capturedGen = stateLock.withLock { () -> UInt64 in
+        let capturedGen: UInt64? = stateLock.withLock {
+            if let logGeneration, logGeneration <= cancelledLogGenerationFloor {
+                return nil
+            }
             askGeneration &+= 1
             hasPendingAsk = true
+            activeLogGeneration = logGeneration
             if let oldSay = activeSayProcess, oldSay.isRunning {
                 oldSay.terminate()
                 activeSayProcess = nil
             }
             return askGeneration
         }
-        runWorker(args: ["ask", trimmed], capturedGen: capturedGen, launchGate: launchGate) { [weak self] data in
+        guard let capturedGen else {
+            DispatchQueue.main.async { completion(false, "语音请求已取消") }
+            return
+        }
+        runWorker(args: ["ask", trimmed], capturedGen: capturedGen, logGeneration: logGeneration, launchGate: launchGate) { [weak self] data in
             guard let self else { return }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
+            guard self.stateLock.withLock({
+                self.askGeneration == capturedGen
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
+            }) else { return }
             defer {
                 self.stateLock.withLock {
-                    if self.askGeneration == capturedGen { self.hasPendingAsk = false }
+                    if self.askGeneration == capturedGen {
+                        self.hasPendingAsk = false
+                    }
                 }
             }
             guard let data else {
@@ -118,7 +169,7 @@ public final class CodexVoiceClient {
             let ok = (data["ok"] as? Bool) ?? false
             let speech = (data["speech"] as? String) ?? ""
             if ok && audible && !speech.isEmpty {
-                self.speakSummaryIfEnabled(speech, capturedGen: capturedGen)
+                self.speakSummaryIfEnabled(speech, capturedGen: capturedGen, logGeneration: logGeneration, launchGate: launchGate)
             }
             completion(ok, speech)
         }
@@ -133,7 +184,12 @@ public final class CodexVoiceClient {
         }
     }
 
-    private func speakSummaryIfEnabled(_ speech: String, capturedGen: UInt64) {
+    private func speakSummaryIfEnabled(
+        _ speech: String,
+        capturedGen: UInt64,
+        logGeneration: UInt64?,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)?
+    ) {
         let env = ProcessInfo.processInfo.environment
         guard env["VIBE_REMOTE_CODEX_TTS"] != "0" else { return }
         let sayBin = "/usr/bin/say"
@@ -151,13 +207,26 @@ public final class CodexVoiceClient {
             }
         }
         stateLock.withLock {
-            guard askGeneration == capturedGen else { return }
+            guard askGeneration == capturedGen,
+                  logGeneration == nil || logGeneration! > cancelledLogGenerationFloor else { return }
             if let prev = activeSayProcess, prev.isRunning { prev.terminate() }
-            do {
-                try proc.run()
-                activeSayProcess = proc
-            } catch {
-                activeSayProcess = nil
+            if let launchGate {
+                let launched = launchGate {
+                    do {
+                        try proc.run()
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+                activeSayProcess = launched ? proc : nil
+            } else {
+                do {
+                    try proc.run()
+                    activeSayProcess = proc
+                } catch {
+                    activeSayProcess = nil
+                }
             }
         }
     }
@@ -165,12 +234,16 @@ public final class CodexVoiceClient {
     private func runWorker(
         args: [String],
         capturedGen: UInt64,
+        logGeneration: UInt64? = nil,
         launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable ([String: Any]?) -> Void
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
+            guard self.stateLock.withLock({
+                self.askGeneration == capturedGen
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
+            }) else { return }
             guard let scriptPath = self.resolveScriptPath() else {
                 DispatchQueue.main.async { completion(nil) }
                 return
@@ -194,7 +267,8 @@ public final class CodexVoiceClient {
 
             do {
                 let started = try self.stateLock.withLock { () throws -> Bool in
-                    guard self.askGeneration == capturedGen else { return false }
+                    guard self.askGeneration == capturedGen,
+                          logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor else { return false }
                     if let launchGate {
                         var launchErr: Error?
                         let ok = launchGate {
@@ -243,7 +317,10 @@ public final class CodexVoiceClient {
                     self.activeProcess = nil
                 }
             }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
+            guard self.stateLock.withLock({
+                self.askGeneration == capturedGen
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
+            }) else { return }
 
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
