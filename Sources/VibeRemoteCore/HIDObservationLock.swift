@@ -15,6 +15,17 @@ public final class HIDObservationLock {
         return acquire(at: url)
     }
 
+    /// The running probe lists itself. Only other VibeRemote binaries can compete
+    /// with the observation, including old native probes that do not participate in the lock.
+    public static func hasLegacyHIDProcess(in listing: String, excluding ownPID: Int32) -> Bool {
+        listing.split(whereSeparator: \.isNewline).contains { line in
+            let fields = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard fields.count == 2, let pid = Int32(fields[0]), pid != ownPID else { return false }
+            let name = URL(fileURLWithPath: String(fields[1])).lastPathComponent
+            return ["VibeRemoteApp", "vibe-remote-probe", "VibeRemoteProbe"].contains(name)
+        }
+    }
+
     static func acquire(at url: URL) -> HIDObservationLock? {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),

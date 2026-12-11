@@ -144,9 +144,19 @@ public final class BTLEServerLogMonitor {
         parser = nil
         _isRunning = false
         buffer.removeAll()
-        if notifyStop {
-            DispatchQueue.main.async { [weak self] in
-                self?.delegate?.logMonitorDidStopUnexpectedly()
+        if notifyStop { notifyStoppedLocked(redacted: false) }
+    }
+
+    private func notifyStoppedLocked(redacted: Bool) {
+        let stoppedGeneration = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let stillStopped = self.queue.sync { self.generation == stoppedGeneration && !self._isRunning }
+            guard stillStopped else { return }
+            if redacted {
+                self.delegate?.logMonitorDidPauseRedacted()
+            } else {
+                self.delegate?.logMonitorDidStopUnexpectedly()
             }
         }
     }
@@ -169,9 +179,7 @@ public final class BTLEServerLogMonitor {
             case .redactedDetected:
                 _redactedPaused = true
                 teardownLocked(notifyStop: false)
-                DispatchQueue.main.async { [weak self] in
-                    self?.delegate?.logMonitorDidPauseRedacted()
-                }
+                notifyStoppedLocked(redacted: true)
                 return
             case .ambiguousDropped, .unattributedDropped:
                 break

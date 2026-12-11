@@ -39,8 +39,6 @@ public final class HomeVoiceClient {
     private let stateLock = NSLock()
     private let askGate = HomeVoiceWriteGate()
     private var controlGeneration: UInt64 = 0
-    // Accessed only on controlQueue. A temporary resume does not change the user's intended setting.
-    private var temporaryResume = false
 
     public init(socketPath: String = HomeVoiceClient.defaultSocketPath()) {
         self.socketPath = socketPath
@@ -126,52 +124,15 @@ public final class HomeVoiceClient {
                 "audible": audible,
                 "channel": "local"
             ]
-            var resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
-            if let firstResp = resp, (firstResp["ok"] as? Bool) != true {
-                // Manual Power and temporary resume/restore share one control lane.
-                let attempt: (resumed: Bool, acknowledged: Bool) = self.controlQueue.sync {
-                    guard self.askGate.isCurrent(capturedGen),
-                          let status = self.sendRequest(["command": "status"], timeoutSeconds: 1.5),
-                          (status["ok"] as? Bool) == true,
-                          (status["paused"] as? Bool) == true,
-                          (status["working"] as? Bool) == false else { return (false, !self.temporaryResume) }
-                    let resumeFrame = HomeVoiceDelivery()
-                    let reply = self.sendRequest(
-                        ["command": "resume"], timeoutSeconds: 2.0,
-                        voiceToken: capturedGen, delivery: resumeFrame, finishReadingAfterWrite: true
-                    )
-                    // A complete write may change the daemon even if the ack is incomplete or lost.
-                    if resumeFrame.wasSent { self.temporaryResume = true }
-                    let acknowledged = !resumeFrame.wasSent || reply != nil
-                    return (self.askGate.isCurrent(capturedGen) && self.confirmedPauseState(reply) == false, acknowledged)
-                }
-                if attempt.resumed && self.askGate.isCurrent(capturedGen) {
-                    resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
-                }
-                let restored = self.controlQueue.sync {
-                    guard self.temporaryResume else { return true }
-                    let pause = self.sendRequest(["command": "pause"], timeoutSeconds: 2.0)
-                    guard attempt.acknowledged,
-                          self.confirmedPauseState(pause, allowStatusAfterFailure: true) == true else { return false }
-                    self.temporaryResume = false
-                    return true
-                }
-                if !restored {
-                    resp = ["ok": false, "speech": "未能确认远场监听已恢复到原暂停状态"]
-                }
-            }
-            if let currentResp = resp,
-               (currentResp["ok"] as? Bool) != true,
-               ((currentResp["error_type"] as? String) == "PermissionError" ||
-                ((currentResp["speech"] as? String)?.contains("这次请求没有完成") == true)),
-               self.askGate.isCurrent(capturedGen) {
-                resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
-            }
-            guard self.askGate.isCurrent(capturedGen) else {
-                return
-            }
+            // An ask never changes far-field microphone state and is never automatically retried.
+            let resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
+            guard self.askGate.isCurrent(capturedGen) else { return }
+
             let ok = (resp?["ok"] as? Bool) ?? false
-            let speech = (resp?["speech"] as? String) ?? ""
+            let paused = resp != nil && !ok && self.pausedStatus(voiceToken: capturedGen) == true
+            let speech = paused
+                ? "远场麦克风保持暂停。若需使用家庭语音服务，请先手动恢复监听。"
+                : ((resp?["speech"] as? String) ?? "")
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.askGate.isCurrent(capturedGen) else {
                     return
@@ -200,12 +161,11 @@ public final class HomeVoiceClient {
                 }
                 return
             }
-            let currentlyPaused = self.temporaryResume || statusPaused
+            let currentlyPaused = statusPaused
             let cmd = currentlyPaused ? "resume" : "pause"
             let res = self.sendRequest(["command": cmd], timeoutSeconds: 2.0)
             let nowPaused = self.confirmedPauseState(res) ?? currentlyPaused
             let confirmed = nowPaused != currentlyPaused
-            if confirmed { self.temporaryResume = false }
             guard self.stateLock.withLock({ self.controlGeneration == capturedGen }) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.stateLock.withLock({ self.controlGeneration == capturedGen }) else { return }
@@ -238,16 +198,16 @@ public final class HomeVoiceClient {
         return true
     }
 
-    // Called by controlQueue. Older compatible daemons can acknowledge a change without a state field.
-    private func confirmedPauseState(_ response: [String: Any]?, allowStatusAfterFailure: Bool = false) -> Bool? {
-        if (response?["ok"] as? Bool) == true {
-            if let state = response?["paused"] as? Bool { return state }
-        } else if !allowStatusAfterFailure {
-            return nil
-        }
-        guard let status = sendRequest(["command": "status"], timeoutSeconds: 1.5),
+    private func pausedStatus(voiceToken: UInt64? = nil) -> Bool? {
+        guard let status = sendRequest(["command": "status"], timeoutSeconds: 1.5, voiceToken: voiceToken),
               (status["ok"] as? Bool) == true else { return nil }
         return status["paused"] as? Bool
+    }
+
+    // Called only by the manual Power path; older daemons may omit the state in the reply.
+    private func confirmedPauseState(_ response: [String: Any]?) -> Bool? {
+        guard (response?["ok"] as? Bool) == true else { return nil }
+        return (response?["paused"] as? Bool) ?? pausedStatus()
     }
 
     private func waitSocketReady(fd: Int32, events: Int16, deadline: TimeInterval, voiceToken: UInt64?) -> Bool {
@@ -276,8 +236,7 @@ public final class HomeVoiceClient {
 
     private func sendRequest(
         _ obj: [String: Any], timeoutSeconds: TimeInterval,
-        voiceToken: UInt64? = nil, delivery: HomeVoiceDelivery? = nil,
-        finishReadingAfterWrite: Bool = false
+        voiceToken: UInt64? = nil, delivery: HomeVoiceDelivery? = nil
     ) -> [String: Any]? {
         guard verifySocketOwnership() else { return nil }
         guard var body = try? JSONSerialization.data(withJSONObject: obj, options: []) else {
@@ -355,12 +314,10 @@ public final class HomeVoiceClient {
         }
         guard sent == body.count else { return nil }
 
-        // A committed resume must settle before we send a compensating pause on another connection.
-        let readToken = finishReadingAfterWrite ? nil : voiceToken
         var respData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         while respData.count < 131_072 {
-            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline, voiceToken: readToken) else { return nil }
+            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline, voiceToken: voiceToken) else { return nil }
             let n = Darwin.recv(fd, &buf, buf.count, 0)
             if n > 0 {
                 respData.append(buf, count: n)

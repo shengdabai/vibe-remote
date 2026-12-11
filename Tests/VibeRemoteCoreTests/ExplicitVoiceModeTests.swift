@@ -157,6 +157,15 @@ final class ExplicitVoiceModeTests: XCTestCase {
         XCTAssertTrue(policy.handleGesture(press(.power)).effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
     }
 
+    func testLegacyProcessCheckExcludesSelfAndRejectsOldSeizers() {
+        let own = "  42 /example/current/vibe-remote-probe"
+        XCTAssertFalse(HIDObservationLock.hasLegacyHIDProcess(in: own, excluding: 42))
+        for row in ["  77 /example/old/vibe-remote-probe", "  87 /some folder/VibeRemoteApp",
+                    "  90 VibeRemoteProbe"] {
+            XCTAssertTrue(HIDObservationLock.hasLegacyHIDProcess(in: own + "\n" + row, excluding: 42))
+        }
+    }
+
     func testHIDLockExcludesAnotherAcquisitionUntilOwnerFinishes() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

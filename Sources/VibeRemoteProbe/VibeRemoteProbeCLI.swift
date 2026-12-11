@@ -94,8 +94,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
         if source == .btleServerLog {
             print("[probe] 日志模式验机前退出 VibeRemote，期间不要使用其他键盘或遥控器。")
-            guard Self.playerNotRunning() else {
-                print("[probe] VibeRemote 正在运行或无法确认进程状态，日志验机不放行。")
+            guard Self.legacyHIDProcessesAbsent() else {
+                print("[probe] 检测到正在运行的 VibeRemote 或旧版探针，或无法确认进程状态，日志验机不放行。")
                 return 2
             }
         }
@@ -110,8 +110,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         while !isStopped && Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
             if source == .btleServerLog && ProcessInfo.processInfo.systemUptime >= nextAppCheck {
-                guard Self.playerNotRunning() else {
-                    print("[probe] 验机期间检测到 VibeRemote 运行或无法核验进程，已停止。")
+                guard Self.legacyHIDProcessesAbsent() else {
+                    print("[probe] 验机期间检测到 VibeRemote 或旧版探针运行，或无法核验进程，已停止。")
                     stopAll()
                     break
                 }
@@ -129,7 +129,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
             }
             if !isStopped, leakObservationActive, !leakObservationInterrupted,
-               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap), Self.playerNotRunning() {
+               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap), Self.legacyHIDProcessesAbsent() {
                 logPassthroughObservation.finish()
             }
         }
@@ -338,10 +338,10 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         voiceStats.frameCount > 0 && voiceStats.measuredDurationSeconds >= voiceSeconds
     }
 
-    private static func playerNotRunning() -> Bool {
+    private static func legacyHIDProcessesAbsent() -> Bool {
         let probe = Process()
         probe.executableURL = URL(fileURLWithPath: "/bin/ps")
-        probe.arguments = ["-A", "-o", "comm="]
+        probe.arguments = ["-A", "-o", "pid=", "-o", "comm="]
         let pipe = Pipe()
         probe.standardOutput = pipe
         probe.standardError = FileHandle.nullDevice
@@ -349,10 +349,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         probe.waitUntilExit()
         guard probe.terminationStatus == 0, let listing = String(data: data, encoding: .utf8) else { return false }
-        return !listing.split(whereSeparator: \.isNewline).contains { line in
-            let executable = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            return URL(fileURLWithPath: executable).lastPathComponent == "VibeRemoteApp"
-        }
+        return !HIDObservationLock.hasLegacyHIDProcess(in: listing, excluding: getpid())
     }
 
     private func startOSLeakObserver() {

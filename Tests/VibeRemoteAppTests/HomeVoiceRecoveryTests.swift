@@ -3,20 +3,20 @@ import XCTest
 @testable import VibeRemoteApp
 
 final class HomeVoiceRecoveryTests: XCTestCase {
-    func testStopReleasesBlockedSocketAndLegacyAckRestoresPause() throws {
+    func testStopReleasesBlockedSocketWithoutResumingPausedMicrophone() throws {
         let directory = URL(fileURLWithPath: "/tmp").appendingPathComponent("vr-\(UUID().uuidString.prefix(12))")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
         let socket = directory.appendingPathComponent("test.sock")
         let server = directory.appendingPathComponent("server.py")
-        let restored = directory.appendingPathComponent("restored")
+        let mutations = directory.appendingPathComponent("mutations")
+        let ready = directory.appendingPathComponent("ready")
         try """
         import json, os, socket, sys, threading, time
         from pathlib import Path
         paused = True
         state = threading.Lock()
-        root = Path(sys.argv[2]).parent
         def handle(conn):
             global paused
             with conn:
@@ -25,29 +25,18 @@ final class HomeVoiceRecoveryTests: XCTestCase {
                 if q.get("text") == "blocked":
                     time.sleep(15)
                     return
-                delayed = (root / "delay").exists()
-                if cmd == "resume" and delayed:
-                    (root / "resuming").touch()
-                    until = time.monotonic() + 1.5
-                    while not (root / "release").exists() and time.monotonic() < until:
-                        time.sleep(.01)
-                    time.sleep(.10)
                 with state:
                     if cmd == "ask":
                         out = {"ok": not paused, "speech": "fresh reply" if not paused else ""}
                     elif cmd == "status":
                         out = {"ok": True, "paused": paused, "working": False}
-                    elif cmd == "resume":
-                        paused = False
-                        if delayed:
-                            (root / "resume-completed").touch()
+                    elif cmd in {"resume", "pause"}:
+                        paused = cmd == "pause"
+                        with Path(sys.argv[2]).open("a") as log:
+                            log.write(cmd + "\\n")
                         out = {"ok": True}
                     else:
-                        if delayed and not (root / "resume-completed").exists():
-                            (root / "wrong-order").touch()
-                        paused = True
-                        Path(sys.argv[2]).touch()
-                        out = {"ok": True}
+                        out = {"ok": False}
                 conn.sendall(json.dumps(out).encode() + b"\\n")
         with socket.socket(socket.AF_UNIX) as server:
             server.bind(sys.argv[1])
@@ -58,10 +47,9 @@ final class HomeVoiceRecoveryTests: XCTestCase {
                 conn, _ = server.accept()
                 threading.Thread(target=handle, args=(conn,), daemon=True).start()
         """.write(to: server, atomically: true, encoding: .utf8)
-        let ready = directory.appendingPathComponent("ready")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [server.path, socket.path, restored.path, ready.path]
+        process.arguments = [server.path, socket.path, mutations.path, ready.path]
         try process.run()
         defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
         let listening = XCTNSPredicateExpectation(
@@ -79,29 +67,31 @@ final class HomeVoiceRecoveryTests: XCTestCase {
         wait(for: [sent], timeout: 5)
         client.cancelPendingAsks(voiceOnly: true)
 
-        let replacement = expectation(description: "next ask completed and previous pause restored")
+        let replacement = expectation(description: "next ask responds while the microphone stays paused")
         client.ask(text: "next", audible: false) { ok, speech in
-            XCTAssertTrue(ok)
-            XCTAssertEqual(speech, "fresh reply")
-            XCTAssertTrue(FileManager.default.fileExists(atPath: restored.path))
+            XCTAssertFalse(ok)
+            XCTAssertTrue(speech.contains("手动恢复"))
             replacement.fulfill()
         }
         wait(for: [replacement], timeout: 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mutations.path))
 
-        // Cancel while the remote server deliberately delays applying a complete resume frame.
-        try FileManager.default.removeItem(at: restored)
-        try Data().write(to: directory.appendingPathComponent("delay"))
-        client.ask(text: "delayed", audible: false) { _, _ in XCTFail("must not deliver cancelled reply") }
-        let resuming = directory.appendingPathComponent("resuming")
-        wait(for: [XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: resuming.path) }, object: nil
-        )], timeout: 5)
-        client.cancelPendingAsks(voiceOnly: true)
-        try Data().write(to: directory.appendingPathComponent("release"))
-        wait(for: [XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: restored.path) }, object: nil
-        )], timeout: 5)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("resume-completed").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("wrong-order").path))
+        let manualResume = expectation(description: "explicit resume accepts a legacy ack")
+        client.toggleFarFieldPause { ok, paused in
+            XCTAssertTrue(ok)
+            XCTAssertFalse(paused)
+            manualResume.fulfill()
+        }
+        wait(for: [manualResume], timeout: 5)
+        XCTAssertEqual(try String(contentsOf: mutations, encoding: .utf8), "resume\n")
+
+        let answered = expectation(description: "an explicitly resumed daemon answers")
+        client.ask(text: "after manual resume", audible: false) { ok, speech in
+            XCTAssertTrue(ok)
+            XCTAssertEqual(speech, "fresh reply")
+            answered.fulfill()
+        }
+        wait(for: [answered], timeout: 5)
+        XCTAssertEqual(try String(contentsOf: mutations, encoding: .utf8), "resume\n")
     }
 }

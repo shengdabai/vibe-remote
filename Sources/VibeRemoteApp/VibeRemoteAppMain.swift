@@ -1324,6 +1324,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         policy.qualificationTier = .voiceOnly
         gestureFSM.invalidateActiveGestures()
         hud.refresh(policy: policy, toast: "蓝牙日志仍含 <private>，已安全暂停日志按键恢复")
+        rebuildMenu()
     }
 
     public func logMonitorDidStopUnexpectedly() {
@@ -1332,6 +1333,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         policy.qualificationTier = .voiceOnly
         gestureFSM.invalidateActiveGestures()
         hud.refresh(policy: policy, toast: "蓝牙日志监听意外中断，已退回语音模式")
+        rebuildMenu()
     }
 
     // MARK: - ApprovalIPCServerDelegate

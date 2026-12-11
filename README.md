@@ -20,7 +20,7 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - **`Power` button & direct HVAC voice**: Short-press `Power` toggles the primary AC/device (`power_target`); long-press `Power` toggles the TV; in Ask / Control mode, hold `Mic` (standalone without needing an external Home Voice daemon) and speak natural commands like `制冷 26 度` / `高风` / `打开扫风` / `调风向` / `打开电视` / `关主屏`, or compound multi-device commands like `关闭主屏、副屏和远程 Mac`.
   - **Plug-in Multi-Backend Registry (`custom_devices` & `air_conditioners`)**: Supports Wi-Fi ADB (`adb_tv`), USB Android `ConsumerIrManager` (`android/home-remote-ir/`, `raw_ir`), Android Mi Remote UI automation (`android_miremote` via `com.duokan.phone.remotecontroller` for TVs & ACs calibrated in the phone app), BetterDisplay monitors (`display_ddc`), BatchMode SSH remote Macs (`ssh_mac`), **Zero-Phone Multi-Room IR** via local LAN `broadlink` hubs (BroadLink RM4 Mini / `pip3 install broadlink`) or `mijia` cloud (`mijia-login`), and arbitrary HTTP webhooks / Home Assistant (`http_webhook`).
 - **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) to reduce repeated macOS Bluetooth & Accessibility prompts across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
-- **Two explicit voice modes**: Tap `Input` to switch between **Dictation Only** (hold `Mic`, then release to insert without sending) and **Ask / Control** (hold `Mic`, then release to run the request). Dictation does not turn into a command when focus is lost. Ask / Control uses local device rules first, then the configured local Codex CLI. The optional Home Voice socket remains supported via explicit `VIBE_REMOTE_AI_BACKEND=homevoice`. On a qualified remote, tap `Mute` to stop the current voice request or spoken reply. The menu bar also has Stop Current Voice. Physical volume and Power are independent of the voice mode.
+- **Two explicit voice modes**: Tap `Input` to switch between **Dictation Only** (hold `Mic`, then release to insert without sending) and **Ask / Control** (hold `Mic`, then release to run the request). Dictation does not turn into a command when focus is lost. Ask / Control uses local device rules first, then the configured local Codex CLI. The optional Home Voice socket remains supported via explicit `VIBE_REMOTE_AI_BACKEND=homevoice`. A request never reopens a paused far-field microphone; resume it manually if needed. On a qualified remote, tap `Mute` to stop the current voice request or spoken reply. The menu bar also has Stop Current Voice. Physical volume and Power are independent of the voice mode.
 
 ---
 
@@ -80,6 +80,15 @@ Swift 测试覆盖音频解码、按键解析和权限策略；Python 测试使�
 探针需要系统蓝牙权限。若报告提示无法观察系统按键穿透，请先检查探针的「输入监控」或「辅助功能」授权，再验收，不要把缺少观测数据当作通过。`run-phase2.sh` 会录制测试音频、调用本地 ASR，并在验证后写入本机资格报告。只有按键响应或只有语音转写都不等于完整验收。
 
 使用短包固件时，如果原生通道未覆盖全部 14 个按键，请参考 [短包诊断与日志通道](docs/TECH.md)，不要用原生批次的结果代替。日志描述文件会更改系统蓝牙日志设置，不是单测所需。探针的 `btle-log` 验收仍需按键和语音样本，生成的报告须交给 [验收脚本的 `--qualification` 路径](scripts/acceptance.sh) 校验和保存。日志通道不能批准 Layer A。即使日志验收通过，交互按键也需在应用菜单中另行启用，该选项不会跨应用重启保留。
+
+已安装常驻服务时，日志验机前先停用它，并退出手动启动的 VibeRemote 和其他验机探针：
+
+```bash
+launchctl bootout "gui/$(id -u)/${VIBE_REMOTE_LABEL:-com.viberemote.app}"
+pgrep -x VibeRemoteApp
+```
+
+`pgrep` 应无输出。未安装 LaunchAgent 时跳过 `bootout`。日志验机完成后，运行 `./scripts/install-launchagent.sh` 恢复后台服务。
 
 验收报告保存后，已在运行的应用需要在菜单栏选择「重新读取验收报告」，或在下次启动时重新读取。用菜单显示的验收级别确认是否生效。旧日志验机报告须重新验机，原生 HID 报告不受影响。
 
