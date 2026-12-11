@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -165,17 +166,79 @@ def is_reset_utterance(text: str) -> bool:
     return normalized in {p.replace(" ", "").lower() for p in RESET_PHRASES}
 
 
+_stop_requested = False
+_child_cleanup_needed = False
+
+
+def _request_stop(_signum, _frame):
+    # A flag also covers a signal arriving during Popen, before we know the group ID.
+    global _stop_requested
+    _stop_requested = True
+    if not _child_cleanup_needed:
+        raise SystemExit(143)
+
+
+def _abort_if_stopped() -> None:
+    if _stop_requested:
+        raise SystemExit(143)
+
+
+def _signal_codex_group(proc: subprocess.Popen[str], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
 def _default_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    global _child_cleanup_needed
+    _child_cleanup_needed = True
+    try:
+        _abort_if_stopped()
+        result = _run_codex_group(cmd, timeout)
+    finally:
+        _child_cleanup_needed = False
+    _abort_if_stopped()
+    return result
+
+
+def _run_codex_group(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        start_new_session=True,
         shell=False,
-    )
+    ) as proc:
+        try:
+            while True:
+                if _stop_requested:
+                    raise SystemExit(143)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(remaining, 0.10))
+                except subprocess.TimeoutExpired:
+                    continue
+                if _stop_requested:
+                    raise SystemExit(143)
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        except BaseException:
+            _signal_codex_group(proc, signal.SIGTERM)
+            # Give the leader a bounded chance to exit. Descendants can outlive it.
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                _signal_codex_group(proc, signal.SIGKILL)
+            raise
 
 
 class CodexVoiceController:
@@ -230,16 +293,22 @@ class CodexVoiceController:
             pass
         payload = {"turns": turns[-MAX_HISTORY_TURNS:]}
         tmp_path = parent / f".{self.history_path.name}.tmp.{os.getpid()}"
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, self.history_path)
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            _abort_if_stopped()
+            os.replace(tmp_path, self.history_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def reset_history(self) -> dict[str, Any]:
+        _abort_if_stopped()
         if self.history_path.exists():
             try:
+                _abort_if_stopped()
                 self.history_path.unlink()
             except OSError:
                 self._save_history([])
@@ -367,6 +436,7 @@ class CodexVoiceController:
         return cmd
 
     def ask(self, text: str, timeout: float = 100.0) -> dict[str, Any]:
+        _abort_if_stopped()
         cleaned = (text or "").strip()
         if not cleaned:
             return {"ok": False, "speech": "语音指令为空", "full_text": "", "codex_bin": None}
@@ -447,6 +517,7 @@ class CodexVoiceController:
                     "codex_bin": codex_bin,
                 }
 
+        _abort_if_stopped()
         turns.append({"ts": self._now(), "user": cleaned, "assistant": reply[:1500]})
         try:
             self._save_history(turns)
@@ -487,4 +558,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
     raise SystemExit(main())

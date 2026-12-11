@@ -56,10 +56,10 @@ struct HUDOverlayView: View {
             if model.isRecording {
                 Text(
                     model.isApprovalVoiceRecording
-                        ? String(format: "正在听审批决策 %.1fs", model.recordingDuration)
+                        ? String(format: "选项／审批 %.1fs", model.recordingDuration)
                         : (model.isHomeVoiceRecording
-                            ? String(format: "正在听指令 %.1fs", model.recordingDuration)
-                            : String(format: "正在听写 %.1fs", model.recordingDuration))
+                            ? String(format: "问答／控机 %.1fs · 静音键停止", model.recordingDuration)
+                            : String(format: "只听写 %.1fs · 不发送", model.recordingDuration))
                 )
                 .font(.system(size: 12, weight: .semibold))
             } else if !model.armed {
@@ -79,13 +79,13 @@ struct HUDOverlayView: View {
                     .padding(.vertical, 2)
                     .background(Color.green.opacity(0.22), in: Capsule())
             } else if model.workMode == .homeVoice {
-                Text("🏠 家庭语音")
+                Text("🗣 问答／控机")
                     .font(.system(size: 12, weight: .bold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.blue.opacity(0.22), in: Capsule())
             } else {
-                Text("VibeRemote")
+                Text("✍️ 只听写")
                     .font(.system(size: 12, weight: .semibold))
             }
 
@@ -194,6 +194,8 @@ struct HUDOverlayView: View {
                 Text("终端/弹窗：长按 OK ≥0.8s 随时批准 · ←/→ 或 Netflix 切选项模式")
                     .font(.system(size: 11))
                 Text("语音输入：光标在任意输入框即可听写；或说「去备忘录输入…」直达")
+                    .font(.system(size: 11))
+                Text("短按 Input：只听写 ↔ 问答／控机 · 短按 Mute：停止本机语音")
                     .font(.system(size: 11))
                 Text("Power：短按开关空调/主设备 · 长按开关电视 · 长按 Input：全屋设备面板")
                     .font(.system(size: 11))
@@ -324,7 +326,8 @@ public final class HUDPanelController {
         model.isRecording = policy.isRecording
         let dest = policy.activeVoiceSession?.destination
         model.isHomeVoiceRecording = (dest == .homeVoice)
-        model.isApprovalVoiceRecording = (dest == .approvalDecision || dest == .tuiOptionDecision)
+        model.isApprovalVoiceRecording = (dest == .approvalDecision || dest == .tuiOptionDecision
+            || policy.activeVoiceSession?.tuiArrowModeAtStart == true)
         model.armed = policy.armed
         model.tuiArrowMode = policy.tuiArrowMode
         model.workMode = policy.workMode
@@ -378,7 +381,7 @@ public final class HUDPanelController {
                 if let target = policy.currentTarget {
                     model.targetName = policy.catalog[target.bundleID]?.displayName ?? target.bundleID
                 } else {
-                    model.targetName = "仅编程模式（未聚焦目标）"
+                    model.targetName = "请先点进输入框"
                 }
             }
         }

@@ -30,7 +30,7 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 1. 不按固件号硬编码路由，以 `vibe-remote-probe qualify` 实测能力为准。
 2. `.mobileconfig` 默认关闭，仅针对 `com.apple.bluetooth` 开启 `Enable-Private-Data` + `Level=Debug`（不持久化写盘）。
 3. 100ms 关联窗口内若出现多外设并发派发、`redacted`（`<private>`）或目标外设未登记，严格 Fail-Closed 丢弃事件。
-4. 日志恢复通道禁止直接授予 Layer A 结构化审批；仅在通过 14 键验收且显式开启 opt-in 后允许驱动 Layer B。
+4. 日志恢复通道禁止直接授予 Layer A 结构化审批；仅在新探针通过 14 键验收且显式开启 opt-in 后允许驱动 Layer B。日志模式要求整个试验（含结束缓冲）有连续的系统键观察，期间出现任何系统键事件均拒绝补发。旧日志报告须重新验机，已有原生 HID 验机不受影响。
 
 ## 3. 双层批准/发送与 15 键人体工学布局
 
@@ -42,8 +42,8 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
   - `destructive` / `unknown`（危险命令、管道/元字符、敏感路径 `.env`/`.ssh`/密钥等、未识别工具）：默认在开启「遥控直接批准全部终端请求」时允许长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准（短按不误放行）；关闭菜单开关或设置 `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 时立即回退为仅键盘确认（`PreToolUse` 通道下 0ms 瞬时放行给原生界面）。
 - 永不返回永久通配放行；超时、锁定、Secure Input 或断连直接交还原生弹窗。
 
-### Layer B — 16 款交互式终端/编码窗口控制与智能联动语音
-支持 16 款白名单终端与编码应用（Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode）及可选本地家庭语音 Socket / 设备桥接（默认 `auto` 智能联动模式：焦点与辅助功能就绪时听写编码草稿，否则无缝降级至设备指令或家庭语音，且远场暂停时透明执行后自动恢复原暂停状态）。按键注入与剪贴板粘贴统一采用 `.cghidEventTap`（按前校验前台 `bundleID`、`pid` 与 Secure Input），确保 Electron/Orca 等终端宿主稳定接收，并支持在辅助功能授权变化时自动检测刷新状态。
+### Layer B — 16 款交互式终端/编码窗口控制与显式语音模式
+支持 16 款白名单终端与编码应用（Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode）及可选本地家庭语音 Socket / 设备桥接（默认「只听写」，可编辑焦点就绪时只插入文字，焦点不可用时不执行指令；短按 Input 才切换到「问答／控机」）。按键注入与剪贴板粘贴统一采用 `.cghidEventTap`（按前校验前台 `bundleID`、`pid` 与 Secure Input），确保 Electron/Orca 等终端宿主稳定接收，并支持在辅助功能授权变化时自动检测刷新状态。
 
 | 按键 | 短按 / 默认 | 长按 / 说明 |
 |---|---|---|
@@ -51,11 +51,11 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 | **Up / Down** | 滚动视图（终端应用发 `Shift+PageUp`/`Shift+PageDown` 防误入备用屏历史；可连发） | HUD 打开或进入 TUI 模式时改为上下方向键（不连发） |
 | **Left / Right** | 设备面板切分组 / HUD 内部切换 / 家庭语音模式下切歌 | 不向未打开浮层的前台编码窗口泄漏 |
 | **OK** | HUD 确认；审批 `low` 单按批准；草稿后 / TUI 模式下发单次 `Return` | Layer A 审批或空闲态任意白名单终端内长按 `>=0.8s` 见绿条松开批准/发回车（短按空闲态仍拦截防误触） |
-| **Back** | 拒绝审批 / 取消录音 / 关闭 HUD / 退出 TUI / 家庭模式退回 `auto`；否则发 `Esc` | 长按 `>=0.8s` 在白名单终端内发 `Ctrl+C`（动态提示当前终端名称） |
+| **Back** | 拒绝审批 / 取消录音 / 关闭 HUD / 退出 TUI / 问答／控机退回只听写；否则发 `Esc` | 长按 `>=0.8s` 在白名单终端内发 `Ctrl+C`（动态提示当前终端名称） |
 | **Home** | 打开运行中编码应用切换浮层 | — |
 | **YouTube** | 打开预设草稿菜单（`继续` / `跑测试并验证` 等，仅插入草稿） | — |
 | **Netflix** | 切换临时 `↑↓ TUI · OK ↵` 模式（OK/Back/15s 空闲/切窗自动退出） | 长按显示快捷键速查浮窗 |
-| **Input** | 切换 `🏠 随时控机（homeVoice）` 与 `💻+🏠 智能联动（auto）` | 长按 `>=0.8s` 打开四分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷`） |
+| **Input** | 切换 「问答／控机」与「只听写」 | 长按 `>=0.8s` 打开四分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷`） |
 | **Vol+ / Vol-** | 通过可选家庭语音 Socket 调节音量 | 默认被 IOHID 独占拦截，不泄漏系统按键 |
 | **Mute** | 智能打断播报或暂停/继续播放 | 长按 `>=0.8s` 一键锁定/暂停遥控器（`🔒 已锁定`） |
 | **Power** | 切换远场唤醒静音状态 | — |

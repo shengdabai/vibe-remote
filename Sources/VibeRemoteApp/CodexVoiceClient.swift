@@ -7,6 +7,7 @@ public final class CodexVoiceClient {
     private let stateLock = NSLock()
     private let timeoutSeconds: TimeInterval = 120.0
     private var askGeneration: UInt64 = 0
+    private var hasPendingAsk = false
     private var activeProcess: Process?
     private var activeSayProcess: Process?
 
@@ -26,30 +27,48 @@ public final class CodexVoiceClient {
         return nil
     }
 
-    public func resolveCodexBinaryPath() -> String? {
-        let env = ProcessInfo.processInfo.environment
-        if let explicit = env["VIBE_REMOTE_CODEX_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty,
-           FileManager.default.isExecutableFile(atPath: explicit) {
-            return explicit
+    private static func workerPATH(environment: [String: String], home: String) -> String {
+        let inherited = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        return "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + inherited
+    }
+
+    static func resolveCodexBinaryPath(
+        environment: [String: String], home: String, isExecutable: ((String) -> Bool)? = nil
+    ) -> String? {
+        let executable = isExecutable ?? { path in
+            let fm = FileManager.default
+            var isDirectory: ObjCBool = false
+            return fm.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
+                && fm.isExecutableFile(atPath: path)
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "\(home)/.local/bin/codex",
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex",
-            "/usr/bin/codex",
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        if let explicit = environment["VIBE_REMOTE_CODEX_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            let expanded = explicit == "~" ? home : (explicit.hasPrefix("~/") ? home + String(explicit.dropFirst()) : explicit)
+            if executable(expanded) { return expanded }
+        }
+        let fixed = ["\(home)/.local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/usr/bin/codex"]
+        let inherited = workerPATH(environment: environment, home: home).components(separatedBy: ":").map {
+            ($0.isEmpty ? "." : $0) + "/codex"
+        }
+        return (fixed + inherited).first(where: executable)
+    }
+
+    public func resolveCodexBinaryPath() -> String? {
+        Self.resolveCodexBinaryPath(environment: ProcessInfo.processInfo.environment, home: NSHomeDirectory())
     }
 
     public var isAvailable: Bool {
         resolveCodexBinaryPath() != nil && resolveScriptPath() != nil
     }
 
+    public var hasActiveWork: Bool {
+        stateLock.withLock { hasPendingAsk || activeSayProcess?.isRunning == true }
+    }
+
     public func cancelPendingAsks() {
         let (proc, sayProc) = stateLock.withLock { () -> (Process?, Process?) in
             askGeneration &+= 1
+            hasPendingAsk = false
             let p = activeProcess
             let s = activeSayProcess
             activeProcess = nil
@@ -72,6 +91,7 @@ public final class CodexVoiceClient {
         }
         let capturedGen = stateLock.withLock { () -> UInt64 in
             askGeneration &+= 1
+            hasPendingAsk = true
             if let oldSay = activeSayProcess, oldSay.isRunning {
                 oldSay.terminate()
                 activeSayProcess = nil
@@ -81,6 +101,11 @@ public final class CodexVoiceClient {
         runWorker(args: ["ask", trimmed], capturedGen: capturedGen) { [weak self] data in
             guard let self else { return }
             guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
+            defer {
+                self.stateLock.withLock {
+                    if self.askGeneration == capturedGen { self.hasPendingAsk = false }
+                }
+            }
             guard let data else {
                 completion(false, "Codex 服务未响应或执行超时")
                 return
@@ -110,26 +135,25 @@ public final class CodexVoiceClient {
         guard FileManager.default.isExecutableFile(atPath: sayBin) else { return }
         let singleLine = String(speech.replacingOccurrences(of: "\n", with: " ").prefix(160))
         guard !singleLine.isEmpty else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: sayBin)
-            proc.arguments = [singleLine]
-            self.stateLock.withLock {
-                if let prev = self.activeSayProcess, prev.isRunning {
-                    prev.terminate()
-                }
-                self.activeSayProcess = proc
-            }
-            proc.terminationHandler = { [weak self] doneProc in
-                self?.stateLock.withLock {
-                    if self?.activeSayProcess === doneProc {
-                        self?.activeSayProcess = nil
-                    }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: sayBin)
+        proc.arguments = [singleLine]
+        proc.terminationHandler = { [weak self] doneProc in
+            self?.stateLock.withLock {
+                if self?.activeSayProcess === doneProc {
+                    self?.activeSayProcess = nil
                 }
             }
-            try? proc.run()
+        }
+        stateLock.withLock {
+            guard askGeneration == capturedGen else { return }
+            if let prev = activeSayProcess, prev.isRunning { prev.terminate() }
+            do {
+                try proc.run()
+                activeSayProcess = proc
+            } catch {
+                activeSayProcess = nil
+            }
         }
     }
 
@@ -150,8 +174,7 @@ public final class CodexVoiceClient {
             process.arguments = [scriptPath] + args
             var env = ProcessInfo.processInfo.environment
             let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + existingPath
+            env["PATH"] = Self.workerPATH(environment: env, home: home)
             env["PYTHONUNBUFFERED"] = "1"
             process.environment = env
 
@@ -163,21 +186,15 @@ public final class CodexVoiceClient {
             let doneSema = DispatchSemaphore(value: 0)
             process.terminationHandler = { _ in doneSema.signal() }
 
-            self.stateLock.withLock {
-                if let old = self.activeProcess, old.isRunning {
-                    old.terminate()
-                }
-                self.activeProcess = process
-            }
-
             do {
-                try process.run()
-            } catch {
-                self.stateLock.withLock {
-                    if self.activeProcess === process {
-                        self.activeProcess = nil
-                    }
+                let started = try self.stateLock.withLock {
+                    guard self.askGeneration == capturedGen else { return false }
+                    try process.run()
+                    self.activeProcess = process
+                    return true
                 }
+                guard started else { return }
+            } catch {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }

@@ -57,6 +57,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var leakTap: CFMachPort?
     private var leakObservationActive = false
     private var leakObservationInterrupted = false
+    private var logPassthroughObservation = LogPassthroughObservation()
     private var activeButtonsForLeakCheck: Set<RemoteButton> = []
     private var lastButtonEventAt: TimeInterval = 0
 
@@ -86,17 +87,32 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         print("[probe] 开始 G9N9N 硬件能力验收 (source=\(source.rawValue), trials=\(buttonTrials)/键, voice>=\(Int(voiceSeconds))s, --no-output)")
         print("[probe] 请确保遥控器已在系统蓝牙配对，然后依次按全部 14 颗普通键各 \(buttonTrials) 次，并录制 ≥\(Int(voiceSeconds))s 语音...")
 
+        if source == .btleServerLog {
+            print("[probe] 日志模式验机期间不要使用键盘或其他遥控器；任何系统键事件都会阻止补发。")
+        }
+        startOSLeakObserver()
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
         if source == .iohid {
             startIOHID()
         }
-        startOSLeakObserver()
 
         let deadline = Date().addingTimeInterval(max(180.0, voiceSeconds + 120.0))
         while !isStopped && Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
             if allButtonsCounted() && voiceMet() {
                 break
+            }
+        }
+
+        if source == .btleServerLog && !isStopped && allButtonsCounted() && voiceMet() {
+            // Continue servicing the active tap after the last trial. This is not an attribution window.
+            let tail = ProcessInfo.processInfo.systemUptime + 1
+            while !isStopped && ProcessInfo.processInfo.systemUptime < tail {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            if !isStopped, leakObservationActive, !leakObservationInterrupted,
+               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap) {
+                logPassthroughObservation.finish()
             }
         }
 
@@ -128,6 +144,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             maxDroppedFramesAllowed: 5,
             leakObservationVerified: leakObservationActive && !leakObservationInterrupted,
             seizeVerified: (source == .iohid) ? (iohidSeizeConfirmed && !iohidSeizeFailed) : false,
+            logPassthroughObservation: source == .btleServerLog ? logPassthroughObservation : nil,
             fingerprint: fingerprint,
             buttonTrials: buttonStats,
             voiceStats: voiceStats,
@@ -313,6 +330,9 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     me.leakObservationInterrupted = true
                     me.leakObservationActive = false
                     return Unmanaged.passUnretained(event)
+                }
+                if me.source == .btleServerLog && (type == .keyDown || type.rawValue == 14) {
+                    me.logPassthroughObservation.recordSystemKey()
                 }
                 let now = ProcessInfo.processInfo.systemUptime
                 if (now - me.lastButtonEventAt) < 0.08, !me.activeButtonsForLeakCheck.isEmpty {

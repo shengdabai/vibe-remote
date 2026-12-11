@@ -282,6 +282,21 @@ public struct QualificationValidationResult: Equatable, Sendable {
     public let failures: [String]
 }
 
+/// Independent whole-run observation for the log fallback. Any OS key during the controlled
+/// trial is treated as possible pass-through, irrespective of when the BLE log arrives.
+public struct LogPassthroughObservation: Codable, Equatable, Sendable {
+    private let methodVersion: Int
+    public private(set) var systemKeyEvents = 0
+    public private(set) var completed = false
+
+    enum CodingKeys: String, CodingKey { case methodVersion, systemKeyEvents, completed }
+
+    public init() { methodVersion = 1 }
+    public mutating func recordSystemKey() { systemKeyEvents += 1 }
+    public mutating func finish() { completed = true }
+    public var allowsReplay: Bool { methodVersion == 1 && completed && systemKeyEvents == 0 }
+}
+
 public struct QualificationReport: Codable, Equatable, Sendable {
     public var timestampISO8601: String
     public var osVersion: String
@@ -290,6 +305,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
     public var requiredVoiceSeconds: Double
     public var maxDroppedFramesAllowed: Int
     public var leakObservationVerified: Bool
+    public var logPassthroughObservation: LogPassthroughObservation?
     public var seizeVerified: Bool
     public var fingerprint: DeviceFingerprint
     public var buttonTrials: [String: ButtonTrialStats]
@@ -305,6 +321,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         case requiredVoiceSeconds
         case maxDroppedFramesAllowed
         case leakObservationVerified
+        case logPassthroughObservation
         case seizeVerified
         case fingerprint
         case buttonTrials
@@ -322,6 +339,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         maxDroppedFramesAllowed: Int = 5,
         leakObservationVerified: Bool = false,
         seizeVerified: Bool = false,
+        logPassthroughObservation: LogPassthroughObservation? = nil,
         fingerprint: DeviceFingerprint,
         buttonTrials: [String: ButtonTrialStats],
         voiceStats: VoiceProbeStats,
@@ -336,6 +354,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         self.maxDroppedFramesAllowed = maxDroppedFramesAllowed
         self.leakObservationVerified = leakObservationVerified
         self.seizeVerified = seizeVerified
+        self.logPassthroughObservation = logPassthroughObservation
         self.fingerprint = fingerprint
         self.buttonTrials = buttonTrials
         self.voiceStats = voiceStats
@@ -353,6 +372,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         self.maxDroppedFramesAllowed = try container.decode(Int.self, forKey: .maxDroppedFramesAllowed)
         self.leakObservationVerified = try container.decode(Bool.self, forKey: .leakObservationVerified)
         self.seizeVerified = try container.decodeIfPresent(Bool.self, forKey: .seizeVerified) ?? false
+        self.logPassthroughObservation = try container.decodeIfPresent(LogPassthroughObservation.self, forKey: .logPassthroughObservation)
         self.fingerprint = try container.decode(DeviceFingerprint.self, forKey: .fingerprint)
         self.buttonTrials = try container.decode([String: ButtonTrialStats].self, forKey: .buttonTrials)
         self.voiceStats = try container.decode(VoiceProbeStats.self, forKey: .voiceStats)
@@ -384,8 +404,12 @@ public struct QualificationReport: Codable, Equatable, Sendable {
             failures.append("os_leak_observation_unverified")
         }
 
+        let replayEvidenceOK = report.source == .iohid || (
+            report.source == .btleServerLog && report.logPassthroughObservation?.allowsReplay == true
+        )
+        if !replayEvidenceOK { failures.append("log_passthrough_audit_required_or_system_keys_observed") }
         let minTrials = max(3, report.requiredButtonTrials)
-        var allButtonsPassed = report.leakObservationVerified && seizeOK && report.requiredButtonTrials >= 3 && report.requiredVoiceSeconds >= 5.0
+        var allButtonsPassed = replayEvidenceOK && report.leakObservationVerified && seizeOK && report.requiredButtonTrials >= 3 && report.requiredVoiceSeconds >= 5.0
         for btn in RemoteButton.ordinaryButtons {
             guard let stat = report.buttonTrials[btn.rawValue] else {
                 allButtonsPassed = false

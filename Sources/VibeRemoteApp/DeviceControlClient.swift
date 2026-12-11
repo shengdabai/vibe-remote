@@ -30,7 +30,8 @@ public final class DeviceControlClient {
     private let timeoutSeconds: TimeInterval = 22.0
     private let maxOutputBytes: Int = 262_144
     private var generation: UInt64 = 1
-    private var activeProcesses: [Process] = []
+    private var voiceGeneration: UInt64 = 1
+    private var activeProcesses: [(process: Process, isVoice: Bool)] = []
 
     public init() {}
 
@@ -38,9 +39,23 @@ public final class DeviceControlClient {
     public func invalidatePendingWork() {
         stateLock.lock()
         generation &+= 1
-        let running = activeProcesses
+        let running = activeProcesses.map(\.process)
         activeProcesses.removeAll()
         stateLock.unlock()
+        terminate(running)
+    }
+
+    public func invalidateVoiceWork() {
+        let running = stateLock.withLock {
+            voiceGeneration &+= 1
+            let voice = activeProcesses.filter(\.isVoice)
+            activeProcesses.removeAll(where: \.isVoice)
+            return voice.map(\.process)
+        }
+        terminate(running)
+    }
+
+    private func terminate(_ running: [Process]) {
         for proc in running where proc.isRunning {
             proc.terminate()
             let pid = proc.processIdentifier
@@ -129,7 +144,7 @@ public final class DeviceControlClient {
         if let activeTarget, !activeTarget.isEmpty, activeTarget != "local" {
             args.append(contentsOf: ["--active-target", activeTarget])
         }
-        runWorker(args: args, stdinData: trimmed.data(using: .utf8)) { data, errorReason in
+        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -180,22 +195,26 @@ public final class DeviceControlClient {
         return .device(id: id, name: name, kind: kind)
     }
 
-    private func currentGeneration() -> UInt64 {
-        stateLock.lock()
-        let gen = generation
-        stateLock.unlock()
-        return gen
+    private struct Generation: Equatable {
+        let general: UInt64
+        let voice: UInt64?
+    }
+
+    // The caller holds stateLock.
+    private func generationForWork(isVoice: Bool) -> Generation {
+        Generation(general: generation, voice: isVoice ? voiceGeneration : nil)
     }
 
     private func runWorker(
         args: [String],
         stdinData: Data? = nil,
+        isVoice: Bool = false,
         completion: @escaping @Sendable ([String: Any]?, String?) -> Void
     ) {
-        let capturedGen = currentGeneration()
+        let capturedGen = stateLock.withLock { generationForWork(isVoice: isVoice) }
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.currentGeneration() == capturedGen else {
+            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }) else {
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
             }
@@ -225,7 +244,7 @@ public final class DeviceControlClient {
             process.terminationHandler = { _ in doneSema.signal() }
 
             self.stateLock.lock()
-            if self.generation != capturedGen {
+            if self.generationForWork(isVoice: isVoice) != capturedGen {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
@@ -239,12 +258,12 @@ public final class DeviceControlClient {
                 DispatchQueue.main.async { completion(nil, "设备控制器启动失败") }
                 return
             }
-            self.activeProcesses.append(process)
+            self.activeProcesses.append((process, isVoice))
             self.stateLock.unlock()
 
             defer {
                 self.stateLock.lock()
-                self.activeProcesses.removeAll { $0 === process }
+                self.activeProcesses.removeAll { $0.process === process }
                 self.stateLock.unlock()
             }
 
@@ -314,7 +333,7 @@ public final class DeviceControlClient {
             let errData = errBox.get()
             let clipboardRestoreFailed = String(decoding: errData, as: UTF8.self).contains("VR_CLIPBOARD_RESTORE_FAILED")
 
-            guard self.currentGeneration() == capturedGen else {
+            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }) else {
                 let msg = clipboardRestoreFailed ? "设备操作已取消，且剪贴板恢复失败" : "设备操作已取消"
                 DispatchQueue.main.async { completion(nil, msg) }
                 return

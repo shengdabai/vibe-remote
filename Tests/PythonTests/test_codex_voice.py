@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import time
 import os
 import unittest
 from unittest import mock
@@ -14,6 +15,78 @@ import codex_voice  # noqa: E402
 
 
 class CodexVoiceTests(unittest.TestCase):
+    def test_cancelled_new_conversation_does_not_clear_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            history = Path(td) / "history.json"
+            history.write_text('{"turns": []}', encoding="utf-8")
+            ctrl = codex_voice.CodexVoiceController(history_path=history)
+            with mock.patch.object(codex_voice, "_stop_requested", True):
+                for requested_reset in (ctrl.reset_history, lambda: ctrl.ask("新对话")):
+                    with self.assertRaises(SystemExit) as stopped:
+                        requested_reset()
+                    self.assertEqual(stopped.exception.code, 143)
+            self.assertEqual(history.read_text(encoding="utf-8"), '{"turns": []}')
+
+    def test_sigterm_at_history_commit_prevents_unlink_and_replace(self):
+        with tempfile.TemporaryDirectory() as td:
+            history = Path(td) / "history.json"
+            original = '{"turns": []}'
+            history.write_text(original, encoding="utf-8")
+            ctrl = codex_voice.CodexVoiceController(history_path=history)
+            unlink = Path.unlink
+
+            def interrupt_unlink(path, *args, **kwargs):
+                if path == history:
+                    codex_voice._request_stop(None, None)
+                return unlink(path, *args, **kwargs)
+
+            with mock.patch.object(codex_voice, "_stop_requested", False):
+                with mock.patch.object(Path, "unlink", interrupt_unlink):
+                    with self.assertRaises(SystemExit):
+                        ctrl.reset_history()
+            with mock.patch.object(codex_voice, "_stop_requested", False):
+                with mock.patch.object(os, "replace", side_effect=lambda *_: codex_voice._request_stop(None, None)):
+                    with self.assertRaises(SystemExit):
+                        ctrl._save_history([{"user": "new"}])
+            self.assertEqual(history.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(history.parent.iterdir()), [history])
+
+    def test_terminate_worker_stops_codex_and_its_child_before_side_effect(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ready = tmp / "ready"
+            effect = tmp / "effect"
+            child = (
+                "import signal,time,pathlib,sys; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "pathlib.Path(sys.argv[1]).touch(); time.sleep(1.2); "
+                "pathlib.Path(sys.argv[2]).touch()"
+            )
+            worker = (
+                "import signal,sys,codex_voice as c; "
+                "signal.signal(signal.SIGTERM,c._request_stop); "
+                "c._default_runner(sys.argv[1:],15)"
+            )
+            env = {**os.environ, "PYTHONPATH": str(ROOT / "worker")}
+            with subprocess.Popen(
+                [sys.executable, "-c", worker, "/bin/sh", "-c", '"$@" & wait', "sh",
+                 sys.executable, "-c", child, str(ready), str(effect)],
+                env=env,
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 5
+                    while not ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(ready.exists())
+                    proc.terminate()
+                    self.assertEqual(proc.wait(timeout=3), 143)
+                    time.sleep(1.25)
+                    self.assertFalse(effect.exists())
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+
     def test_strip_markdown_and_reset_detection(self):
         self.assertTrue(codex_voice.is_reset_utterance("新对话"))
         self.assertTrue(codex_voice.is_reset_utterance("清空对话。"))

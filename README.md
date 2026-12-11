@@ -17,10 +17,10 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - **iPhone (`iphone_mirroring`)**: Native macOS `iPhone Mirroring` (`com.apple.ScreenContinuity`) gestures/shortcuts (`⌘1` Home, `⌘2` App Switcher, `⌘3` Spotlight, `Esc` Back, scroll/swipe, app launch via Spotlight + clipboard paste) and macOS `Shortcuts`.
   - **Local & Remote Macs (`local` / `ssh`)**: Volume & mute (auto-falling back to BetterDisplay when HDMI/external audio returns `missing value`), media playback, window placement, display sleep/wake/brightness, `BatchMode=yes` SSH with `ControlMaster`, and safe `pbcopy`/base64 text input.
 - **Universal Voice-First Home Control (`Mic` from anywhere + `Power` quick toggle + `long-press Input`)**: Control ANY configured phone, computer, or home appliance hands-free by voice or single button clicks—backed by `worker/home_devices.py` and `~/.local/share/vibe-remote/devices.json` (see [docs/devices.example.json](docs/devices.example.json)):
-  - **`Power` button & direct HVAC voice**: Short-press `Power` toggles the primary AC/device (`power_target`); long-press `Power` toggles the TV; hold `Mic` anywhere (standalone without needing an external Home Voice daemon) and speak natural commands like `制冷 26 度` / `高风` / `打开扫风` / `调风向` / `打开电视` / `关主屏`, or compound multi-device commands like `关闭主屏、副屏和远程 Mac`.
+  - **`Power` button & direct HVAC voice**: Short-press `Power` toggles the primary AC/device (`power_target`); long-press `Power` toggles the TV; in Ask / Control mode, hold `Mic` (standalone without needing an external Home Voice daemon) and speak natural commands like `制冷 26 度` / `高风` / `打开扫风` / `调风向` / `打开电视` / `关主屏`, or compound multi-device commands like `关闭主屏、副屏和远程 Mac`.
   - **Plug-in Multi-Backend Registry (`custom_devices` & `air_conditioners`)**: Supports Wi-Fi ADB (`adb_tv`), USB Android `ConsumerIrManager` (`android/home-remote-ir/`, `raw_ir`), Android Mi Remote UI automation (`android_miremote` via `com.duokan.phone.remotecontroller` for TVs & ACs calibrated in the phone app), BetterDisplay monitors (`display_ddc`), BatchMode SSH remote Macs (`ssh_mac`), **Zero-Phone Multi-Room IR** via local LAN `broadlink` hubs (BroadLink RM4 Mini / `pip3 install broadlink`) or `mijia` cloud (`mijia-login`), and arbitrary HTTP webhooks / Home Assistant (`http_webhook`).
 - **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) to reduce repeated macOS Bluetooth & Accessibility prompts across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
-- **Smart Auto Mode (`auto` by default), Direct Local Codex CLI & Universal Voice Typing**: Launches in `auto` mode by default—dictating drafts directly into 16 allowlisted coding apps/terminals when focused, supporting `输入：...` / `打字：...` free-text voice typing into any macOS input field, executing local smart-home commands (`worker/home_devices.py`) directly, and defaulting unmatched AI queries/actions straight to the locally configured `codex` CLI (`worker/codex_voice.py`, using your `~/.codex/config.toml` and existing login; it uses GPT-6.1 Terra by default when `config.toml` (under `$CODEX_HOME` if set) is confirmed to use the built-in OpenAI provider, or lean mode is on; otherwise, including a custom `model_provider`, it keeps your configured model unless `VIBE_REMOTE_CODEX_MODEL` is set, example keywords switch to GPT-6.2 Sol (为什么 / 怎么 / 总结 / 翻译) or GPT-6.2 Astra (排查 / 报错 / 写代码 / 方案), requests over 120 characters go to Astra, a request that is only a device operation (打开微信 / 调一下亮度怎么弄 / 播放音乐) stays on Terra, while one that adds more work (打开终端并重构这个模块) goes through the keyword rules, and a leading `"用 sol，..."` picks one; optional `VIBE_REMOTE_CODEX_LEAN=1` skips config.toml, AGENTS.md, skills, MCP and plugins for ~4x faster start-up when you use the default ChatGPT login, with multi-turn voice context, `"新对话"` reset, and optional `/usr/bin/say` spoken summary; also triggered inside coding windows via `"问Codex，..."` or `"Codex: ..."`). Optional Home Voice daemon sockets (`VIBE_REMOTE_HOME_VOICE_SOCK`) remain supported via `VIBE_REMOTE_AI_BACKEND=homevoice`.
+- **Two explicit voice modes**: Tap `Input` to switch between **Dictation Only** (hold `Mic`, then release to insert without sending) and **Ask / Control** (hold `Mic`, then release to run the request). Dictation does not turn into a command when focus is lost. Ask / Control uses local device rules first, then the configured local Codex CLI. The optional Home Voice socket remains supported via explicit `VIBE_REMOTE_AI_BACKEND=homevoice`. Tap `Mute` to stop the current VibeRemote voice request or spoken reply.
 
 ---
 
@@ -29,8 +29,8 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 - **蓝牙直连语音流，不动系统音频设备**：通过 CoreBluetooth 直连 G9N9N 的 ATVV 服务并解码 16 kHz IMA-ADPCM，由本地 `worker/asr_worker.py` 离线转写，不安装虚拟声卡，不影响 Mac 原有麦克风与扬声器。
 - **家中免锁 · 顺滑语音优先体验（可选安全限制模式）**：
 - **默认直连本机 Codex CLI 问答/操作 + 任意窗口语音打字**：
-  - 在 `auto` 默认联动模式下：聚焦 16 款编码终端/IDE 时直接输入听写文字（若说「问Codex，…」或「让AI …」可直接转给 Codex CLI 执行并保留短时多轮上下文，说「新对话 / 清空对话」重置）；
-  - 聚焦浏览器、备忘录、聊天框等任意可编辑输入框时：**光标所在位置可直接按住 `Mic` 语音听写**，也可说出「`去备忘录输入…` / `打开备忘录新建一条输入…` / `去 Chrome 地址栏输入…`」自动打开并填入文字，或用「`输入：…` / `打字：…`」向当前目标输入；说出家电指令直控全屋设备；其他自然语言提问或操作指令默认直连本机已登录配置的 `codex` CLI（`worker/codex_voice.py`，沿用 `~/.codex/config.toml` 与现有登录；确认 `config.toml`（设置了 `$CODEX_HOME` 时读取其中的）使用内置 OpenAI 服务商，或开启精简模式时默认 GPT-6.1 Terra，其余情况（含自定义 `model_provider`）沿用你配置的模型，除非设置 `VIBE_REMOTE_CODEX_MODEL`；关键词示例「为什么 / 怎么 / 总结 / 翻译」走 GPT-6.2 Sol、「排查 / 报错 / 写代码 / 方案」走 GPT-6.2 Astra，超过 120 字走 Astra，整句只是设备操作（打开微信 / 调一下亮度怎么弄 / 播放音乐）时留在 Terra，附带其他任务（打开终端并重构这个模块）时按关键词分级，句首「用 sol，…」可指定；使用默认 ChatGPT 登录时可设 `VIBE_REMOTE_CODEX_LEAN=1` 跳过 config.toml、AGENTS.md、技能、MCP 与插件，启动快约 4 倍），并以 HUD 浮层 + 可选系统语音播报简洁结论。
+  - 默认「只听写」，短按 `Input` 切换到「问答／控机」。只听写松开后插入文字但不发送，光标失焦不会变成指令；问答／控机才运行语音请求。
+  - 在「只听写」模式下，聚焦浏览器、备忘录、聊天框等任意可编辑输入框时，**光标所在位置可直接按住 `Mic` 语音听写**。切到「问答／控机」后，也可说出「`去备忘录输入…` / `打开备忘录新建一条输入…` / `去 Chrome 地址栏输入…`」自动打开并填入文字，或用「`输入：…` / `打字：…`」向当前目标输入；说出家电指令直控全屋设备；其他自然语言提问或操作指令默认直连本机已登录配置的 `codex` CLI（`worker/codex_voice.py`，沿用 `~/.codex/config.toml` 与现有登录；确认 `config.toml`（设置了 `$CODEX_HOME` 时读取其中的）使用内置 OpenAI 服务商，或开启精简模式时默认 GPT-6.1 Terra，其余情况（含自定义 `model_provider`）沿用你配置的模型，除非设置 `VIBE_REMOTE_CODEX_MODEL`；关键词示例「为什么 / 怎么 / 总结 / 翻译」走 GPT-6.2 Sol、「排查 / 报错 / 写代码 / 方案」走 GPT-6.2 Astra，超过 120 字走 Astra，整句只是设备操作（打开微信 / 调一下亮度怎么弄 / 播放音乐）时留在 Terra，附带其他任务（打开终端并重构这个模块）时按关键词分级，句首「用 sol，…」可指定；使用默认 ChatGPT 登录时可设 `VIBE_REMOTE_CODEX_LEAN=1` 跳过 config.toml、AGENTS.md、技能、MCP 与插件，启动快约 4 倍），并以 HUD 浮层 + 可选系统语音播报简洁结论。
   - **可选安全限制模式（Safety Mode）**：若在办公/多人环境需要严格防护，可在菜单栏开启「安全限制模式」，或设置 `VIBE_REMOTE_STRICT_SAFETY=1`、`VIBE_REMOTE_ENABLE_LOCK_GESTURE=1`、`VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 恢复高危长按 ≥0.8s 确认、长按 `Mute` 锁定与高危仅键盘确认。
 - **支持主流桌面 AI 编码工具链与任意界面随时批准/选选项/语音决策**：一键接入 Claude Code (`PermissionRequest`)、Codex CLI / ChatGPT Desktop (`PermissionRequest`)、Antigravity (`PreToolUse`，含 `call_mcp_tool`)、Cursor (`beforeShellExecution` / `beforeMCPExecution`)；浮层支持 `OK` 批准、`Back` 拒绝、`↑↓←→` 交还终端手动选择其他选项，或按住 `Mic` 语音决策（支持「批准」「拒绝」「交回终端选选项」，或用「回复：… / 告诉它：…」把自定义指示传回 AI）；自动开启 Orca/Electron `AXManualAccessibility`，在任意非安全前台界面长按 `OK ≥ 0.8s` 随时确认批准，按 `←/→` 或 `Netflix` 进入选项导航模式，`Back` 长按 ≥0.8s 发送 `Ctrl+C`（或退回本机电脑）。
 - **通用手机、电脑与全屋设备控制（`worker/device_fleet.py` + `worker/home_devices.py` + [配置模板](docs/devices.example.json)）**：通过菜单栏「🎯 遥控目标」、长按 `Input`（6 分组面板：`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷 / 📱 手机 / 💻 电脑`）或语音口令（`「控制主力手机 / iPhone / 远程 Mac」`、`「切回本机电脑」`，随时**长按 `Back ≥ 0.8s`** 一键退回本机电脑）实现跨设备接管与一句直控：
@@ -81,7 +81,7 @@ Swift 测试覆盖音频解码、按键解析和权限策略；Python 测试使�
 
 使用短包固件时，如果原生通道未覆盖全部 14 个按键，请参考 [短包诊断与日志通道](docs/TECH.md)，不要用原生批次的结果代替。日志描述文件会更改系统蓝牙日志设置，不是单测所需。探针的 `btle-log` 验收仍需按键和语音样本，生成的报告须交给 [验收脚本的 `--qualification` 路径](scripts/acceptance.sh) 校验和保存。日志通道不能批准 Layer A。即使日志验收通过，交互按键也需在应用菜单中另行启用，该选项不会跨应用重启保留。
 
-验收报告保存后，已在运行的应用需要在菜单栏选择「重新读取验收报告」，或在下次启动时重新读取。用菜单显示的验收级别确认是否生效。首次启动是 `auto`；当白名单编码输入未就绪时，只有已配置且可用的家庭语音服务才是回退路径。
+验收报告保存后，已在运行的应用需要在菜单栏选择「重新读取验收报告」，或在下次启动时重新读取。用菜单显示的验收级别确认是否生效。旧日志验机报告须重新验机，原生 HID 报告不受影响。
 
 ### 3. 安装开机自启后台服务与 AI 审批 Hook
 
@@ -118,7 +118,7 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 
 - **辅助功能权限**：授权后解锁 16 款编码窗口的听写插稿与滚动/按键控制。
 - **锁定 / 解锁遥控器**：长按 `Mute ≥ 0.8s` 可一键锁定防误触；锁定后在此点击解锁。
-- **联动模式**：在 `💻+🏠 智能联动（auto）` → `🏠 随时控机（homeVoice）` → `💻 仅编程（codingOnly）` 间切换。
+- **语音模式**：在「只听写」和「问答／控机」之间切换。
 - **语音模式**：在「按住说话」与「点按免提」间切换。
 - **拦截 Antigravity / Cursor 工具前审批（PreToolUse）**：控制是否将 `PreToolUse` 钩子接入遥控器审批。
 - **遥控直接批准全部终端请求（高危长按 OK）**：控制是否允许长按 `OK` 批准 `HIGH RISK` / `UNKNOWN` 请求。
@@ -131,14 +131,14 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 |---|---|---|
 | **Mic** | 按住说话，松开插入草稿（或免提点按） | 最长 310s（兼容批次 60s）安全停麦 |
 | **OK** | 批准 `LOW` 审批 / HUD 确认 / 草稿后发回车 / 家庭模式暂停继续 | ≥ 0.8s 见绿色确认条后松开，批准全部审批或直接向当前白名单终端发确认回车 |
-| **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` / 家庭模式退回智能联动 / 设备模式下返回 | ≥ 0.8s 在设备模式下**退回本机电脑**；本机终端内发 `Ctrl+C` |
+| **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` / 问答／控机退回只听写 / 设备模式下返回 | ≥ 0.8s 在设备模式下**退回本机电脑**；本机终端内发 `Ctrl+C` |
 | **Up / Down** | 页面滚动（HUD/TUI 下为方向键，家庭模式调音量，设备模式下翻页/上下） | 连续滚动（编码滚动模式 / 设备遥控模式） |
 | **Left / Right** | 设备面板切分组 / HUD 左右切换 / 家庭模式切歌 / 设备模式左右滑 | — |
 | **Home** | 打开白名单应用切换浮层 / 设备模式下回设备主屏幕 | — |
 | **YouTube** | 打开预设编程短语草稿菜单 / 设备模式下切多任务视图 | — |
 | **Netflix** | 切换临时 `TUI 方向键` 模式（15s 自动退出）/ 设备模式切滑动与方向键或聚焦搜索 | ≥ 0.55s 打开按键速查卡片 |
-| **Input** | 切换 `智能联动（默认）` / `随时控机` 模式（设备模式下切回本机） | ≥ 0.8s 打开六分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷 / 📱 手机 / 💻 电脑`） |
-| **Vol+ / Vol- / Mute / Power** | 家庭语音调音量 / 打断播报；短按 **`Power` 开关空调/主设备**（`power_target`） | 长按 **`Power` ≥ 0.8s 开关电视**；开启安全模式后长按 `Mute ≥ 0.8s` 可锁定 |
+| **Input** | 切换 「只听写（默认）」／「问答／控机」 模式（设备模式下切回本机） | ≥ 0.8s 打开六分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷 / 📱 手机 / 💻 电脑`） |
+| **Vol+ / Vol- / Mute / Power** | Mac 系统音量 / 短按 Mute 停止本机语音任务；短按 **`Power` 开关空调/主设备**（`power_target`） | 长按 **`Power` ≥ 0.8s 开关电视**；开启安全模式后长按 `Mute ≥ 0.8s` 可锁定 |
 
 ---
 

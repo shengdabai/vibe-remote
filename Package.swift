@@ -61,6 +61,12 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "VibeRemoteAppTests",
+            dependencies: ["VibeRemoteApp"],
+            path: "Tests/VibeRemoteAppTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
             name: "VibeRemoteCoreTests",
             dependencies: ["VibeRemoteCore"],
             path: "Tests/VibeRemoteCoreTests",

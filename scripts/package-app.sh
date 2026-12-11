@@ -8,12 +8,17 @@ DIST_DIR="${ROOT_DIR}/dist"
 APP_DEST="${HOME}/Applications/VibeRemote.app"
 BUNDLE_ID="${VIBE_REMOTE_BUNDLE_ID:-com.viberemote.app}"
 CONFIG="release"
+STAGE_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --configuration)
       CONFIG="$2"
       shift 2
+      ;;
+    --stage-only)
+      STAGE_ONLY=1
+      shift
       ;;
     *)
       echo "Unknown option: $1" >&2
@@ -62,9 +67,9 @@ cat > "${STAGE_DIR}/VibeRemote.app/Contents/Info.plist" <<PLIST
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
@@ -124,6 +129,11 @@ codesign --force --deep --sign "${IDENTITY}" "${STAGE_DIR}/VibeRemote.app"
 codesign --verify --deep --strict "${STAGE_DIR}/VibeRemote.app"
 codesign --force --sign "${IDENTITY}" "${STAGE_DIR}/vibe-remote-probe"
 codesign --verify --strict "${STAGE_DIR}/vibe-remote-probe"
+
+if [[ "$STAGE_ONLY" == 1 ]]; then
+    echo "[package] Signed stage ready: ${STAGE_DIR}/VibeRemote.app"
+    exit 0
+fi
 
 # Install app bundle to ~/Applications (outside iCloud Desktop) and standalone probe CLI to dist/
 mkdir -p "${HOME}/Applications"
