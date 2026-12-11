@@ -1822,7 +1822,7 @@ class MacComputerBackend:
             return disp
         return None
 
-    def _get_betterdisplay_volume(self, disp: str) -> tuple[int | None, bool]:
+    def _get_betterdisplay_volume(self, disp: str) -> tuple[int | None, bool | None]:
         vc, vout = self._cmd([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-volume"], timeout=5.0)
         mc, mout = self._cmd([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-mute"], timeout=5.0)
         vol_val: int | None = None
@@ -1837,17 +1837,24 @@ class MacComputerBackend:
                 m = re.search(r"\b(\d{1,3})\b", dout)
                 if m:
                     vol_val = max(0, min(100, int(m.group(1))))
-        muted = (mc == 0 and "on" in mout.lower())
+        muted: bool | None = None
+        if mc == 0:
+            low = mout.strip().lower()
+            if re.search(r"\bon\b|\btrue\b|^1$", low):
+                muted = True
+            elif re.search(r"\boff\b|\bfalse\b|^0$", low):
+                muted = False
         return vol_val, muted
 
     def execute_betterdisplay_volume(self, name: str, disp: str, op: str) -> dict[str, Any]:
-        """Directly adjust volume or mute via BetterDisplay without falling back to osascript."""
+        """Directly adjust volume or mute via BetterDisplay without guessing unknown state or calling osascript."""
         if not SAFE_DISPLAY_NAME_RE.fullmatch(disp):
             raise FleetError("显示器名称非法")
         if op in ("volume_up", "volume_down"):
             cur, _ = self._get_betterdisplay_volume(disp)
-            base = 50 if cur is None else cur
-            lvl = max(0, min(100, base + (8 if op == "volume_up" else -8)))
+            if cur is None:
+                raise FleetError(f"无法读取 {disp} 当前音量，已取消调节")
+            lvl = max(0, min(100, cur + (8 if op == "volume_up" else -8)))
             c, out = self._cmd([BETTER_DISPLAY_BIN, "set", f"-name={disp}", f"-volume={lvl / 100:.2f}"], timeout=5.0)
             if c != 0 or "Failed" in out:
                 c2, out2 = self._cmd([BETTER_DISPLAY_BIN, "set", f"-name={disp}", "-ddc", "-vcp=audioSpeakerVolume", f"-value={lvl}"], timeout=5.0)
@@ -1856,6 +1863,8 @@ class MacComputerBackend:
             return {"ok": True, "speech": f"🔊 {name}（{disp}）音量 {lvl}%", "volume": lvl}
         if op == "mute":
             _, cur_muted = self._get_betterdisplay_volume(disp)
+            if cur_muted is None:
+                raise FleetError(f"无法读取 {disp} 当前静音状态，已取消切换")
             target_muted = not cur_muted
             nxt = "on" if target_muted else "off"
             c, out = self._cmd([BETTER_DISPLAY_BIN, "set", f"-name={disp}", f"-mute={nxt}"], timeout=5.0)

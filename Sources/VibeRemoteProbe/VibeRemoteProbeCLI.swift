@@ -55,6 +55,11 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var savedWavResolvedPath: String?
     private var voiceStartedAt: CFAbsoluteTime = 0
     private var isStopped = false
+    private let logStateQueue = DispatchQueue(label: "vibe-remote-probe.log-state")
+    private var logReaderInvalidated = false
+    private var shouldParticipateInATVV: Bool {
+        !(inspectMode && source == .btleServerLog && saveWavPath == nil)
+    }
     private var leakTap: CFMachPort?
     private var leakObservationActive = false
     private var leakObservationInterrupted = false
@@ -174,7 +179,23 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                finalProcessesAbsent == true {
                 CGEvent.tapEnable(tap: tap, enable: false)
                 while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
-                if !isStopped, !logRedacted, !leakObservationInterrupted,
+                // Detach log reader and drain its serial queue so any parsed <private>/EOF cannot lag behind finish().
+                if let pipe = logProcess?.standardOutput as? Pipe {
+                    pipe.fileHandleForReading.readabilityHandler = nil
+                }
+                let readerStillValid = logStateQueue.sync { () -> Bool in
+                    if self.logReaderInvalidated { return false }
+                    guard let proc = self.logProcess, proc.isRunning else { return false }
+                    if let pipe = proc.standardOutput as? Pipe {
+                        var pfd = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: 0, revents: 0)
+                        if poll(&pfd, 1, 0) > 0, (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+                if readerStillValid, !isStopped, !logRedacted, !leakObservationInterrupted,
                    !Self.isSecureInputEnabled(), logProcess?.isRunning == true {
                     logPassthroughObservation.finish()
                 }
@@ -244,9 +265,13 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runInspect() -> Int32 {
-        guard let lock = HIDObservationLock.acquire() else {
-            print("[probe] 其他 VibeRemote 进程正在使用按键或语音会话，或无法取得独占锁。")
-            return 2
+        var lock: HIDObservationLock?
+        if source == .iohid || shouldParticipateInATVV {
+            guard let acquired = HIDObservationLock.acquire(), Self.legacyHIDProcessesAbsent() else {
+                print("[probe] 其他 VibeRemote 进程正在使用按键或语音会话，或无法取得独占锁。")
+                return 2
+            }
+            lock = acquired
         }
         defer { withExtendedLifetime(lock) {} }
         print("[probe] 开始 G9N9N 硬件实时诊断 (seconds=\(Int(inspectSeconds)), source=\(source.rawValue), saveWav=\(saveWavPath ?? "nil"), --no-output)")
@@ -608,37 +633,42 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
+        logStateQueue.sync { logReaderInvalidated = false }
         var buf = Data()
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let chunk = h.availableData
             guard let self else { return }
-            if chunk.isEmpty {
-                DispatchQueue.main.async {
-                    if self.logGeneration == activeGen {
-                        self.stopAll()
-                    }
-                }
-                return
-            }
-            buf.append(chunk)
-            while let nl = buf.firstIndex(of: 0x0A) {
-                let lineData = buf.subdata(in: 0..<nl)
-                buf.removeSubrange(0...nl)
-                guard let line = String(data: lineData, encoding: .utf8),
-                      let ev = p.ingestNDJSONLine(line) else { continue }
-                if case .redactedDetected = ev {
+            self.logStateQueue.async {
+                if chunk.isEmpty {
+                    self.logReaderInvalidated = true
                     DispatchQueue.main.async {
-                        guard self.logGeneration == activeGen else { return }
-                        self.logRedacted = true
-                        print("[probe] ERROR: 检测到 <private>，请先安装并确认 .mobileconfig 描述文件生效")
-                        self.stopAll()
+                        if self.logGeneration == activeGen {
+                            self.stopAll()
+                        }
                     }
                     return
                 }
-                if case .buttons(_, _, let pressed, _) = ev {
-                    DispatchQueue.main.async {
-                        guard self.logGeneration == activeGen, !self.logRedacted, !self.isStopped else { return }
-                        self.recordButtonSnapshot(pressed)
+                buf.append(chunk)
+                while let nl = buf.firstIndex(of: 0x0A) {
+                    let lineData = buf.subdata(in: 0..<nl)
+                    buf.removeSubrange(0...nl)
+                    guard let line = String(data: lineData, encoding: .utf8),
+                          let ev = p.ingestNDJSONLine(line) else { continue }
+                    if case .redactedDetected = ev {
+                        self.logReaderInvalidated = true
+                        DispatchQueue.main.async {
+                            guard self.logGeneration == activeGen else { return }
+                            self.logRedacted = true
+                            print("[probe] ERROR: 检测到 <private>，请先安装并确认 .mobileconfig 描述文件生效")
+                            self.stopAll()
+                        }
+                        return
+                    }
+                    if case .buttons(_, _, let pressed, _) = ev {
+                        DispatchQueue.main.async {
+                            guard self.logGeneration == activeGen, !self.logRedacted, !self.isStopped else { return }
+                            self.recordButtonSnapshot(pressed)
+                        }
                     }
                 }
             }
@@ -798,16 +828,20 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         for c in chars {
             switch c.uuid.uuidString.uppercased() {
             case ATVVProtocol.transmitUUIDString:
-                txChar = c
+                if shouldParticipateInATVV {
+                    txChar = c
+                }
             case ATVVProtocol.audioUUIDString, ATVVProtocol.controlUUIDString:
-                peripheral.setNotifyValue(true, for: c)
+                if shouldParticipateInATVV {
+                    peripheral.setNotifyValue(true, for: c)
+                }
             case ATVVProtocol.firmwareRevisionUUIDString, ATVVProtocol.hardwareRevisionUUIDString, ATVVProtocol.modelNumberUUIDString:
                 peripheral.readValue(for: c)
             default:
                 break
             }
         }
-        if service.uuid.uuidString.uppercased() == ATVVProtocol.serviceUUIDString, let tx = txChar {
+        if shouldParticipateInATVV, service.uuid.uuidString.uppercased() == ATVVProtocol.serviceUUIDString, let tx = txChar {
             print("[probe] 发送 ATVV GET_CAPS…")
             peripheral.writeValue(ATVVProtocol.getCapabilitiesV10, for: tx, type: .withoutResponse)
         }

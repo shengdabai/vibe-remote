@@ -86,7 +86,7 @@ public final class DeviceControlClient {
     /// Executes an explicit colon-separated command such as `"tv:on"`, `"ac_aux:cool:26"`, `"android_primary:open_app:WeChat"`, or `"remote_mac:brightness:50"`.
     public func executeCommand(
         _ command: String,
-        shouldRun: (@Sendable () -> Bool)? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable (DeviceControlResult) -> Void
     ) {
         let parts = command.split(separator: ":", maxSplits: 2).map(String.init)
@@ -115,7 +115,7 @@ public final class DeviceControlClient {
                 args.append(contentsOf: ["--temp", extra])
             }
         }
-        runWorker(args: args, stdinData: stdinData, shouldRun: shouldRun) { data, errorReason in
+        runWorker(args: args, stdinData: stdinData, launchGate: launchGate) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -135,7 +135,7 @@ public final class DeviceControlClient {
     public func tryVoiceCommand(
         _ text: String,
         activeTarget: String? = nil,
-        shouldRun: (@Sendable () -> Bool)? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable (DeviceControlResult) -> Void
     ) {
         let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
@@ -149,7 +149,7 @@ public final class DeviceControlClient {
         if let activeTarget, !activeTarget.isEmpty, activeTarget != "local" {
             args.append(contentsOf: ["--active-target", activeTarget])
         }
-        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true, shouldRun: shouldRun) { data, errorReason in
+        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true, launchGate: launchGate) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -214,14 +214,13 @@ public final class DeviceControlClient {
         args: [String],
         stdinData: Data? = nil,
         isVoice: Bool = false,
-        shouldRun: (@Sendable () -> Bool)? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable ([String: Any]?, String?) -> Void
     ) {
         let capturedGen = stateLock.withLock { generationForWork(isVoice: isVoice) }
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }),
-                  shouldRun?() != false else {
+            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }) else {
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
             }
@@ -251,18 +250,38 @@ public final class DeviceControlClient {
             process.terminationHandler = { _ in doneSema.signal() }
 
             self.stateLock.lock()
-            if self.generationForWork(isVoice: isVoice) != capturedGen || shouldRun?() == false {
+            if self.generationForWork(isVoice: isVoice) != capturedGen {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
             }
-            do {
-                try process.run()
-            } catch {
+            var launchError: Error?
+            let launched: Bool
+            if let launchGate {
+                launched = launchGate {
+                    do {
+                        try process.run()
+                        return true
+                    } catch {
+                        launchError = error
+                        return false
+                    }
+                }
+            } else {
+                do {
+                    try process.run()
+                    launched = true
+                } catch {
+                    launchError = error
+                    launched = false
+                }
+            }
+            guard launched else {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
-                DispatchQueue.main.async { completion(nil, "设备控制器启动失败") }
+                let msg = (launchError != nil) ? "设备控制器启动失败" : "设备操作已取消"
+                DispatchQueue.main.async { completion(nil, msg) }
                 return
             }
             self.activeProcesses.append((process, isVoice))

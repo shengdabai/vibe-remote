@@ -303,9 +303,11 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         XCTAssertTrue(heldAgain.isEmpty)
         XCTAssertFalse(policy.hasActiveDirectConfirmHold)
 
-        // Holding past 0.8s AND past the 10s ordinary stuck-key timeout must STILL stay suppressed until released.
+        // Holding past 0.8s AND past the 10s ordinary stuck-key timeout AND past the 30ms debounce window
+        // must STILL stay suppressed until released.
         now += 15.0
         _ = fsm.tick()
+        now += 0.5
         let heldAfterTimeout = fsm.applySnapshot([.ok], source: .btleServerLog, eventTimestamp: now)
         XCTAssertTrue(heldAfterTimeout.isEmpty)
         XCTAssertFalse(policy.hasActiveDirectConfirmHold)
@@ -318,6 +320,26 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         }
         XCTAssertFalse(releaseEffects.contains {
             if case .sendConfirmReturn = $0 { return true }
+            return false
+        })
+
+        // Reverse order: 10s ordinary hold timeout happens FIRST, THEN disconnect occurs, THEN reconnect past debounce.
+        now += 0.2
+        _ = fsm.applySnapshot([.back], source: .btleServerLog, eventTimestamp: now)
+        now += 12.0
+        _ = fsm.tick() // removes .back from activePresses via maxOrdinaryHoldSeconds
+        fsm.invalidateActivePresses(source: .btleServerLog) // must still suppress .back from physicalPressed
+        now += 0.5 // well outside 30ms debounce window
+        let backHeldAfterReconnect = fsm.applySnapshot([.back], source: .btleServerLog, eventTimestamp: now)
+        XCTAssertTrue(backHeldAfterReconnect.isEmpty)
+        now += 1.0
+        XCTAssertTrue(fsm.tick().isEmpty)
+        var backReleaseEffects: [PolicyEffect] = []
+        for ev in fsm.applySnapshot([], source: .btleServerLog, eventTimestamp: now) {
+            backReleaseEffects.append(contentsOf: policy.handleGesture(ev).effects)
+        }
+        XCTAssertFalse(backReleaseEffects.contains {
+            if case .sendCtrlC = $0 { return true }
             return false
         })
 
@@ -354,6 +376,44 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         }
         XCTAssertTrue(confirmedWithValidPin)
         XCTAssertFalse(directOKPinned)
+    }
+
+    func testOverlappingDeviceCommandsWithLogLaunchGateDoNotDeadlock() {
+        let stdinPipe = Pipe()
+        let monitor = BTLEServerLogMonitor(
+            profileInstalled: { true },
+            makeLogProcess: {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", "read _"]
+                process.standardInput = stdinPipe
+                return process
+            }
+        )
+        let delegate = LogDelegate(onStop: {})
+        monitor.delegate = delegate
+        XCTAssertTrue(monitor.start(enrolledPeripheralUUID: UUID().uuidString))
+        guard let gen = monitor.activeGeneration else {
+            return XCTFail("Expected active log generation")
+        }
+
+        let client = DeviceControlClient()
+        let done = expectation(description: "Overlapping device commands finish without deadlocking")
+        done.expectedFulfillmentCount = 6
+        let launchGate: @Sendable (@escaping () -> Bool) -> Bool = { launch in
+            monitor.performIfActive(expectedGeneration: gen, launch) ?? false
+        }
+        // Main thread enqueues overlapping commands OUTSIDE monitor.queue while concurrently querying monitor state.
+        for _ in 0..<6 {
+            client.executeCommand("invalid_target:noop", launchGate: launchGate) { _ in
+                done.fulfill()
+            }
+            XCTAssertEqual(monitor.activeGeneration, gen)
+        }
+        wait(for: [done], timeout: 5)
+        try? stdinPipe.fileHandleForWriting.close()
+        monitor.stop()
+        withExtendedLifetime(delegate) {}
     }
 
     func testLogGateReturnsEffectsOutsideMonitorQueueSoReenteringActiveCheckCannotDeadlock() {

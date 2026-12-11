@@ -623,9 +623,37 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertTrue(any("betterdisplay" in c[0].lower() and "-name=Mi Monitor" in c for c in calls))
             self.assertFalse(any("osascript" in c[0] or "ssh" in c[0] for c in calls))
 
-            # Mismatched HDMI output must refuse rather than change another display.
+            # Mismatched HDMI output or missing output name must refuse rather than change another display.
             with self.assertRaises(home_devices.DeviceError):
                 ctrl.execute_action("__local_betterdisplay__", "mute", text="Other HDMI Monitor")
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("__local_betterdisplay__", "volume_up", text="")
+
+            # Exact display matching: "Pro Monitor" must NOT match an earlier "Monitor" candidate.
+            cfg["computers"]["my_local"]["volume_display"] = "Monitor"
+            cfg["computers"]["my_pro"] = {"name": "Pro Mac", "backend": "local", "volume_display": "Pro Monitor"}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            calls.clear()
+            ctrl2 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=fake_run)
+            res2 = ctrl2.execute_action("__local_betterdisplay__", "volume_up", text="Pro Monitor")
+            self.assertTrue(res2["ok"])
+            self.assertTrue(any("-name=Pro Monitor" in c for c in calls))
+            self.assertFalse(any("-name=Monitor" in c for c in calls))
+
+            # Unreadable BetterDisplay volume/mute must fail closed without issuing any set call.
+            fail_calls: list[list[str]] = []
+
+            def unreadable_run(argv, **kwargs):
+                fail_calls.append(list(argv))
+                if "get" in argv:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="failed")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl3 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=unreadable_run)
+            for op in ("volume_up", "volume_down", "mute"):
+                with self.assertRaises(home_devices.DeviceError):
+                    ctrl3.execute_action("__local_betterdisplay__", op, text="Pro Monitor")
+            self.assertFalse(any("set" in c for c in fail_calls))
 
 
 if __name__ == "__main__":

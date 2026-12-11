@@ -66,8 +66,8 @@ public final class HomeVoiceClient {
     /// Synchronously performs bounded far-field wake suppression (`stand_down` ack <= 0.50s).
     /// Avoids calling `prewarm` on the daemon because leftover warm subprocesses can fail cleanup with PermissionError.
     @discardableResult
-    public func handoffAndPrewarm() -> Bool {
-        guard let standResp = sendRequest(["command": "stand_down"], timeoutSeconds: 0.50),
+    public func handoffAndPrewarm(writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil) -> Bool {
+        guard let standResp = sendRequest(["command": "stand_down"], timeoutSeconds: 0.50, writeGate: writeGate),
               (standResp["ok"] as? Bool) == true else {
             return false
         }
@@ -91,13 +91,16 @@ public final class HomeVoiceClient {
     }
 
     /// Suppresses far-field wake detection, independently of ongoing local requests.
-    public func standDown(completion: ((Bool) -> Void)? = nil) {
+    public func standDown(
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         controlQueue.async { [weak self] in
             guard let self else {
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
-            let resp = self.sendRequest(["command": "stand_down"], timeoutSeconds: 2.0)
+            let resp = self.sendRequest(["command": "stand_down"], timeoutSeconds: 2.0, writeGate: writeGate)
             let ok = (resp?["ok"] as? Bool) ?? false
             DispatchQueue.main.async { completion?(ok) }
         }
@@ -150,12 +153,15 @@ public final class HomeVoiceClient {
         }
     }
 
-    public func toggleFarFieldPause(completion: @escaping (Bool, Bool) -> Void) {
+    public func toggleFarFieldPause(
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
+        completion: @escaping (Bool, Bool) -> Void
+    ) {
         let capturedGen = stateLock.withLock { controlGeneration }
         controlQueue.async { [weak self] in
             guard let self,
                   self.stateLock.withLock({ self.controlGeneration == capturedGen }),
-                  let status = self.sendRequest(["command": "status"], timeoutSeconds: 2.0),
+                  let status = self.sendRequest(["command": "status"], timeoutSeconds: 2.0, writeGate: writeGate),
                   (status["ok"] as? Bool) == true,
                   let statusPaused = status["paused"] as? Bool,
                   self.stateLock.withLock({ self.controlGeneration == capturedGen }) else {
@@ -167,7 +173,7 @@ public final class HomeVoiceClient {
             }
             let currentlyPaused = statusPaused
             let cmd = currentlyPaused ? "resume" : "pause"
-            let res = self.sendRequest(["command": cmd], timeoutSeconds: 2.0)
+            let res = self.sendRequest(["command": cmd], timeoutSeconds: 2.0, writeGate: writeGate)
             let nowPaused = self.confirmedPauseState(res) ?? currentlyPaused
             let confirmed = nowPaused != currentlyPaused
             guard self.stateLock.withLock({ self.controlGeneration == capturedGen }) else { return }
@@ -240,7 +246,8 @@ public final class HomeVoiceClient {
 
     private func sendRequest(
         _ obj: [String: Any], timeoutSeconds: TimeInterval,
-        voiceToken: UInt64? = nil, delivery: HomeVoiceDelivery? = nil
+        voiceToken: UInt64? = nil, delivery: HomeVoiceDelivery? = nil,
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil
     ) -> [String: Any]? {
         guard verifySocketOwnership() else { return nil }
         guard var body = try? JSONSerialization.data(withJSONObject: obj, options: []) else {
@@ -300,6 +307,11 @@ public final class HomeVoiceClient {
                 if let voiceToken {
                     // The socket is nonblocking. Never hold the cancellation lock while waiting for readiness.
                     guard let written = askGate.send(voiceToken, remaining: remaining, delivery: delivery, write: {
+                        Darwin.send(fd, base.advanced(by: total), remaining, 0)
+                    }) else { return -1 }
+                    n = written
+                } else if let writeGate {
+                    guard let written = writeGate({
                         Darwin.send(fd, base.advanced(by: total), remaining, 0)
                     }) else { return -1 }
                     n = written

@@ -78,6 +78,7 @@ public final class GestureStateMachine {
 
     private var activePresses: [RemoteButton: ActivePress] = [:]
     private var lastReleaseAt: [RemoteButton: TimeInterval] = [:]
+    private var physicalPressed: [InputSourceKind: Set<RemoteButton>] = [:]
     private var suppressedUntilRelease: [InputSourceKind: Set<RemoteButton>] = [:]
     private var generation: UInt64 = 1
 
@@ -112,13 +113,17 @@ public final class GestureStateMachine {
     }
 
     /// Marks all currently held presses from a stopped input source as invalidated and suppressed
-    /// until an explicit release snapshot from that source arrives (even past the 10s ordinary timeout).
+    /// until an explicit release snapshot from that source arrives (whether disconnect happens
+    /// before or after the 10s ordinary stuck-key timeout).
     public func invalidateActivePresses(source: InputSourceKind) {
         generation &+= 1
         var suppressed = suppressedUntilRelease[source] ?? []
         for (button, press) in activePresses where press.source == source {
             activePresses[button]?.invalidated = true
             suppressed.insert(button)
+        }
+        if let heldPhysically = physicalPressed[source] {
+            suppressed.formUnion(heldPhysically)
         }
         if !suppressed.isEmpty {
             suppressedUntilRelease[source] = suppressed
@@ -133,9 +138,15 @@ public final class GestureStateMachine {
     ) -> [GestureEvent] {
         let now = eventTimestamp ?? clock()
         var events: [GestureEvent] = []
+        let ordinaryPressed = pressedButtons.subtracting([.mic])
+        if ordinaryPressed.isEmpty {
+            physicalPressed.removeValue(forKey: source)
+        } else {
+            physicalPressed[source] = ordinaryPressed
+        }
 
         if var suppressed = suppressedUntilRelease[source] {
-            suppressed = suppressed.intersection(pressedButtons)
+            suppressed = suppressed.intersection(ordinaryPressed)
             if suppressed.isEmpty {
                 suppressedUntilRelease.removeValue(forKey: source)
             } else {
