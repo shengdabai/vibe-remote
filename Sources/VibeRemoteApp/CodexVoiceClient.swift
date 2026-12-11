@@ -6,6 +6,7 @@ public final class CodexVoiceClient {
     private let queue = DispatchQueue(label: "com.viberemote.codexvoice", qos: .userInitiated)
     private let stateLock = NSLock()
     private let timeoutSeconds: TimeInterval = 120.0
+    private let maxOutputBytes: Int = 512 * 1024
     private var askGeneration: UInt64 = 0
     private var hasPendingAsk = false
     private var activeProcess: Process?
@@ -300,9 +301,36 @@ public final class CodexVoiceClient {
                 return
             }
 
+            let pipeGroup = DispatchGroup()
+            let outputLock = NSLock()
+            var stdoutData = Data()
+            let cap = self.maxOutputBytes
+            pipeGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let handle = outPipe.fileHandleForReading
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }
+                    outputLock.withLock {
+                        if stdoutData.count < cap {
+                            let remaining = cap - stdoutData.count
+                            stdoutData.append(chunk.prefix(remaining))
+                        }
+                    }
+                }
+                pipeGroup.leave()
+            }
+            pipeGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let handle = errPipe.fileHandleForReading
+                while !handle.availableData.isEmpty {}
+                pipeGroup.leave()
+            }
+
             if doneSema.wait(timeout: .now() + self.timeoutSeconds) == .timedOut {
                 process.terminate()
                 _ = doneSema.wait(timeout: .now() + 1.0)
+                _ = pipeGroup.wait(timeout: .now() + 1.0)
                 self.stateLock.withLock {
                     if self.activeProcess === process {
                         self.activeProcess = nil
@@ -312,6 +340,7 @@ public final class CodexVoiceClient {
                 return
             }
 
+            _ = pipeGroup.wait(timeout: .now() + 2.0)
             self.stateLock.withLock {
                 if self.activeProcess === process {
                     self.activeProcess = nil
@@ -322,7 +351,7 @@ public final class CodexVoiceClient {
                     && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
             }) else { return }
 
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let data = outputLock.withLock { stdoutData }
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             DispatchQueue.main.async {
                 completion(obj)

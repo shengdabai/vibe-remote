@@ -664,6 +664,56 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2.0)
     }
 
+    func testStopForOptOutRevokesActiveGenerationAndLargeCodexOutputDoesNotDeadlockPipe() throws {
+        let stdinPipe = Pipe()
+        let monitor = BTLEServerLogMonitor(
+            profileInstalled: { true },
+            makeLogProcess: {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", "read _"]
+                process.standardInput = stdinPipe
+                return process
+            }
+        )
+        let delegate = LogDelegate(onStop: {})
+        monitor.delegate = delegate
+        XCTAssertTrue(monitor.start(enrolledPeripheralUUID: UUID().uuidString))
+        guard let gen = monitor.activeGeneration else {
+            return XCTFail("Expected active log generation")
+        }
+        let revokedGen = monitor.stopForOptOut()
+        XCTAssertGreaterThanOrEqual(revokedGen, gen)
+        XCTAssertFalse(monitor.isActive(generation: gen))
+        XCTAssertNil(monitor.performIfActive(expectedGeneration: gen) { true })
+
+        // Verify CodexVoiceClient drains large stdout (>128 KiB) + large stderr (>128 KiB) concurrently without pipe deadlock.
+        let bigStubURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibe-big-codex-\(UUID().uuidString).py")
+        try """
+        import json, sys
+        sys.stderr.write("E" * 160000)
+        sys.stderr.flush()
+        print(json.dumps({"ok": True, "speech": "ok", "full_text": "X" * 180000}))
+        """
+            .write(to: bigStubURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: bigStubURL) }
+
+        let codex = CodexVoiceClient(scriptPathOverride: bigStubURL.path)
+        let done = expectation(description: "Large stdout+stderr Codex reply finishes without pipe deadlock")
+        var gotOK = false
+        codex.ask(text: "big reply", audible: false, logGeneration: nil) { ok, _ in
+            gotOK = ok
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertTrue(gotOK)
+
+        try? stdinPipe.fileHandleForWriting.close()
+        monitor.stop()
+        withExtendedLifetime(delegate) {}
+    }
+
     func testLogGateReturnsEffectsOutsideMonitorQueueSoReenteringActiveCheckCannotDeadlock() {
         let stdinPipe = Pipe()
         let monitor = BTLEServerLogMonitor(

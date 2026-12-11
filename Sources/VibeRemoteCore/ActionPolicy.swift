@@ -971,7 +971,7 @@ public final class ActionPolicyEngine {
         switch newMode {
         case .auto: msg = "💻+🏠 智能联动模式"
         case .homeVoice: msg = "🗣 问答／控机 · 按住 Mic 说话 · \(voiceStopHint)"
-        case .codingOnly: msg = "✍️ 只听写 · 按住 Mic 写入光标，不执行"
+        case .codingOnly: msg = "✍️ 只听写 · 按住 Mic 写入光标（非审批/选项态不发送）"
         }
         effects.append(.showToast(message: msg))
         effects.append(.updateHUD)

@@ -688,6 +688,36 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl5.execute_action("__local_betterdisplay__", "mute", text="Pro Monitor")
             self.assertFalse(any("set" in c for c in neg_calls))
 
+            # DDC read fallback must write directly via DDC (never stalling on set -volume) and never read unrelated mute/volume.
+            ddc_calls: list[list[str]] = []
+
+            def ddc_only_run(argv, **kwargs):
+                ddc_calls.append(list(argv))
+                if "get" in argv and "-volume" in argv:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no software volume")
+                if "get" in argv and "-ddc" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="40\n", stderr="")
+                if "set" in argv and "-volume=" in " ".join(argv):
+                    raise subprocess.TimeoutExpired(argv, 5.0)
+                if "set" in argv and "-ddc" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+                if "get" in argv and "-mute" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="off\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl6 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=ddc_only_run)
+            res6 = ctrl6.execute_action("__local_betterdisplay__", "volume_up", text="Pro Monitor")
+            self.assertTrue(res6["ok"])
+            self.assertEqual(res6["volume"], 48)
+            self.assertFalse(any("-mute" in c for c in ddc_calls))
+            self.assertFalse(any("set" in c and any(arg.startswith("-volume=") for arg in c) for c in ddc_calls))
+            self.assertTrue(any("set" in c and "-ddc" in c and "-value=48" in c for c in ddc_calls))
+
+            ddc_calls.clear()
+            res7 = ctrl6.execute_action("__local_betterdisplay__", "mute", text="Pro Monitor")
+            self.assertTrue(res7["ok"])
+            self.assertFalse(any("-volume" in c or "-ddc" in c for c in ddc_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

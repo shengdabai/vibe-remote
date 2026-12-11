@@ -687,9 +687,18 @@ public final class TextInjector {
         guard let mirrorApp = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.ScreenContinuity" }) else {
             return false
         }
+        func postGuarded(_ body: () -> Bool) -> Bool {
+            if let commitPost {
+                return commitPost(body)
+            }
+            return body()
+        }
         let pid = mirrorApp.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            mirrorApp.activate()
+            guard postGuarded({
+                mirrorApp.activate()
+                return true
+            }) else { return false }
             let deadline = Date().addingTimeInterval(0.25)
             while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid && Date() < deadline && shouldAbort?() != true {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
@@ -702,12 +711,6 @@ public final class TextInjector {
         }
         guard let center = mirrorWindowCenter(pid: pid) else {
             return false
-        }
-        func postGuarded(_ body: () -> Bool) -> Bool {
-            if let commitPost {
-                return commitPost(body)
-            }
-            return body()
         }
 
         let normalizedOp: String
@@ -738,7 +741,10 @@ public final class TextInjector {
         case "scroll_up", "scroll_down", "swipe_left", "swipe_right", "tap":
             guard shouldAbort?() != true, !isSecureInputActive() else { return false }
             let prevLoc = CGEvent(source: nil)?.location
-            CGWarpMouseCursorPosition(center)
+            guard postGuarded({
+                CGWarpMouseCursorPosition(center)
+                return true
+            }) else { return false }
             guard shouldAbort?() != true,
                   !isSecureInputActive(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
@@ -747,7 +753,13 @@ public final class TextInjector {
                 return false
             }
             if hypot(freshCenter.x - center.x, freshCenter.y - center.y) > 1.0 {
-                CGWarpMouseCursorPosition(freshCenter)
+                guard postGuarded({
+                    CGWarpMouseCursorPosition(freshCenter)
+                    return true
+                }) else {
+                    if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                    return false
+                }
             }
             var ok = false
             if normalizedOp == "tap" {
@@ -759,7 +771,13 @@ public final class TextInjector {
                     return false
                 }
                 if hypot(postCenter.x - freshCenter.x, postCenter.y - freshCenter.y) > 1.0 {
-                    CGWarpMouseCursorPosition(postCenter)
+                    guard postGuarded({
+                        CGWarpMouseCursorPosition(postCenter)
+                        return true
+                    }) else {
+                        if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                        return false
+                    }
                 }
                 guard shouldAbort?() != true, !isSecureInputActive() else {
                     if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
@@ -785,7 +803,13 @@ public final class TextInjector {
                     return false
                 }
                 if hypot(postCenter.x - freshCenter.x, postCenter.y - freshCenter.y) > 1.0 {
-                    CGWarpMouseCursorPosition(postCenter)
+                    guard postGuarded({
+                        CGWarpMouseCursorPosition(postCenter)
+                        return true
+                    }) else {
+                        if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                        return false
+                    }
                 }
                 guard shouldAbort?() != true, !isSecureInputActive() else {
                     if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }

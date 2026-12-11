@@ -43,11 +43,11 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 - 永不返回永久通配放行；超时、锁定、Secure Input 或断连直接交还原生弹窗。
 
 ### Layer B — 16 款交互式终端/编码窗口控制与显式语音模式
-支持 16 款白名单终端与编码应用（Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode）及可选本地家庭语音 Socket / 设备桥接（默认「只听写」，可编辑焦点就绪时只插入文字，焦点不可用时不执行指令；短按 Input 才切换到「问答／控机」）。按键注入与剪贴板粘贴统一采用 `.cghidEventTap`（按前校验前台 `bundleID`、`pid` 与 Secure Input），确保 Electron/Orca 等终端宿主稳定接收，并支持在辅助功能授权变化时自动检测刷新状态。
+支持 16 款白名单终端与编码应用（Ghostty、Terminal、iTerm2、Warp、WezTerm、Kitty、Cursor、Antigravity、Claude、ChatGPT / Codex、Gemini、Orca、Claudepot、VS Code、Zed、Xcode）及可选本地家庭语音 Socket / 设备桥接（默认「只听写」，非审批浮层且非选项导航状态下，可编辑焦点就绪时只插入文字、不自动发送，焦点不可用时不执行指令；审批浮层或选项导航模式下口令仍可发键/决策；短按 Input 才切换到「问答／控机」）。按键注入与剪贴板粘贴统一采用 `.cghidEventTap`（按前校验前台 `bundleID`、`pid` 与 Secure Input），确保 Electron/Orca 等终端宿主稳定接收，并支持在辅助功能授权变化时自动检测刷新状态。
 
 | 按键 | 短按 / 默认 | 长按 / 说明 |
 |---|---|---|
-| **Mic** | 按住说话，松开转写并插入草稿（永不自动发送） | 可在菜单栏切为点按免提切换；兼容批次 60s 安全停麦保留草稿 |
+| **Mic** | 非审批浮层、非选项导航状态下按住说话，松开转写并插入草稿（不自动发送）；审批浮层或选项导航模式下口令可发键/决策 | 可在菜单栏切为点按免提切换；兼容批次 60s 安全停麦保留草稿 |
 | **Up / Down** | 滚动视图（终端应用发 `Shift+PageUp`/`Shift+PageDown` 防误入备用屏历史；可连发） | HUD 打开或进入 TUI 模式时改为上下方向键（不连发） |
 | **Left / Right** | 设备面板切分组 / HUD 内部切换 / 家庭语音模式下切歌 | 不向未打开浮层的前台编码窗口泄漏 |
 | **OK** | 浮层/审批确认（家庭免锁默认短按即批准，安全限制模式下 `elevated`/`high-risk` 需长按 `>=0.8s`）；「只听写」草稿后或 TUI 选项模式下发单次 `Return`；本机「问答／控机」无浮层时播放／暂停；外部设备目标下发设备确认 | 审批浮层内：安全限制模式下 `elevated`/`high-risk` 需长按 `>=0.8s` 见绿条松开批准。无审批浮层时：在已授辅助功能权限、非安全焦点且 Layer B 获准的本机窗口内长按 `>=0.8s` 见绿条松开，优先激活可验证的焦点/默认按钮，否则发送 `Return`（该通用前台确认不随安全限制模式关闭；只听写空闲态短按拦截防误触） |

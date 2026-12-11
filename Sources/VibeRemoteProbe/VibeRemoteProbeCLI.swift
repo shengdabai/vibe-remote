@@ -63,6 +63,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var logReadFD: Int32 = -1
     private var logLineBuffer = LogNDJSONLineBuffer()
     private var logReaderInvalidated = false
+    private var logAcceptingButtons = true
+    private var expectedLeakTapMask: CGEventMask = 0
     private var shouldParticipateInATVV: Bool {
         !(inspectMode && source == .btleServerLog && saveWavPath == nil)
     }
@@ -182,12 +184,12 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             if !isStopped, !logRedacted, leakObservationActive, !leakObservationInterrupted,
                !Self.isSecureInputEnabled(),
                let tap = leakTap, CGEvent.tapIsEnabled(tap: tap),
+               Self.verifyTapMaskActive(expectedMask: expectedLeakTapMask),
                logProcess?.isRunning == true,
                finalProcessesAbsent == true {
-                CGEvent.tapEnable(tap: tap, enable: false)
-                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
-                // Drain all pending non-blocking pipe bytes and cancel the DispatchSource strictly on logStateQueue
-                // so no buffered <private> line, partial trailing line, or EOF can escape finalization.
+                // First freeze log button acceptance and drain/cancel the log reader while the OS event tap is STILL enabled,
+                // so every counted log button strictly precedes tap disable and its OS passthrough window is fully observed.
+                logAcceptingButtons = false
                 let activeGen = logGeneration
                 let readerStillValid = logStateQueue.sync { () -> Bool in
                     self.drainLogPipeLocked(activeGen: activeGen)
@@ -207,7 +209,10 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     )
                 }
                 while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
-                if readerStillValid, !isStopped, !logRedacted, !leakObservationInterrupted,
+                let tapMaskStillValid = CGEvent.tapIsEnabled(tap: tap) && Self.verifyTapMaskActive(expectedMask: expectedLeakTapMask)
+                CGEvent.tapEnable(tap: tap, enable: false)
+                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+                if readerStillValid, tapMaskStillValid, !isStopped, !logRedacted, !leakObservationInterrupted,
                    !Self.isSecureInputEnabled(), logProcess?.isRunning == true {
                     logPassthroughObservation.finish()
                 }
@@ -324,10 +329,12 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             "stream_mode": capabilities.streamMode.rawValue
         ] : NSNull()
 
+        let atvvObserved = shouldParticipateInATVV && (atvvReadyObserved || voiceSessionsSeen > 0)
         let summary: [String: Any] = [
             "inspect": true,
             "atvv_mode": shouldParticipateInATVV ? "active" : "passive_log_only",
-            "atvv_observed": atvvReadyObserved,
+            "atvv_ready": atvvReadyObserved,
+            "atvv_observed": atvvObserved,
             "iohid_matched": enrolledDeviceKey != nil,
             "iohid_seize_confirmed": iohidSeizeConfirmed,
             "location_id": fingerprint.hidLocationID ?? NSNull(),
@@ -341,8 +348,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             "leak_observer_active": leakObservationActive && !leakObservationInterrupted,
             "hid_reports_seen": hidReportsSeen,
             "buttons_seen": buttonsSeen.sorted(),
-            "voice_sessions_seen": atvvReadyObserved ? voiceSessionsSeen : NSNull(),
-            "captured_pcm_samples": atvvReadyObserved ? capturedPCM.count : NSNull(),
+            "voice_sessions_seen": atvvObserved ? voiceSessionsSeen : NSNull(),
+            "captured_pcm_samples": atvvObserved ? capturedPCM.count : NSNull(),
             "saved_wav": savedWavResolvedPath ?? NSNull()
         ]
         if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
@@ -451,6 +458,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             ? [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, 14]
             : [CGEventType.keyDown.rawValue, 14]
         let mask = observedTypes.reduce(CGEventMask(0)) { $0 | (1 << $1) }
+        expectedLeakTapMask = mask
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         if let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -484,11 +492,31 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
-            leakObservationActive = true
-            print("[probe] OS 透传监听已启动 (CGEventTap)")
+            if CGEvent.tapIsEnabled(tap: tap), Self.verifyTapMaskActive(expectedMask: mask) {
+                leakObservationActive = true
+                print("[probe] OS 透传监听已启动 (CGEventTap)")
+            } else {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                leakTap = nil
+                leakObservationActive = false
+                print("[probe] OS 透传监听事件掩码不完整（请确认已授予完整输入监控/辅助功能权限）")
+            }
         } else {
             leakObservationActive = false
             print("[probe] OS 透传监听不可用（需授予定向辅助功能/输入监控权限）")
+        }
+    }
+
+    private static func verifyTapMaskActive(expectedMask: CGEventMask) -> Bool {
+        guard expectedMask != 0 else { return false }
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return false }
+        var list = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+        var actualCount: UInt32 = 0
+        guard CGGetEventTapList(count, &list, &actualCount) == .success else { return false }
+        let ownPID = getpid()
+        return list.prefix(Int(actualCount)).contains { info in
+            info.tappingProcess == ownPID && info.enabled && (info.eventsOfInterest & expectedMask) == expectedMask
         }
     }
 
@@ -706,7 +734,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     }
                     if case .buttons(_, _, let pressed, _) = ev {
                         DispatchQueue.main.async {
-                            guard self.logGeneration == activeGen, !self.logRedacted, !self.isStopped else { return }
+                            guard self.logGeneration == activeGen, self.logAcceptingButtons, !self.logRedacted, !self.isStopped else { return }
                             self.recordButtonSnapshot(pressed)
                         }
                     }
@@ -918,6 +946,10 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         switch characteristic.uuid.uuidString.uppercased() {
         case ATVVProtocol.controlUUIDString:
             atvvControlSubscribed = true
+            if shouldParticipateInATVV, !capabilitiesReceived, let tx = txChar {
+                print("[probe] 控制通知已就绪，补发 ATVV GET_CAPS…")
+                peripheral.writeValue(ATVVProtocol.getCapabilitiesV10, for: tx, type: .withoutResponse)
+            }
         case ATVVProtocol.audioUUIDString:
             atvvAudioSubscribed = true
         default:

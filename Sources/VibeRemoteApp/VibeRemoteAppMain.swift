@@ -83,6 +83,9 @@ public final class VibeRemoteAppDelegate: NSObject,
         setupMenuBar()
 
         bleManager.delegate = self
+        bleManager.onBLELinkDownOnQueue = { [weak self] in
+            self?.logMonitor.stopForDisconnect()
+        }
         hidMonitor.delegate = self
         logMonitor.delegate = self
 
@@ -138,9 +141,26 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     private var logQualification: QualificationReport?
+    private var logProfileInstalled: Bool?
+    private var logProfileCheckGeneration: UInt64 = 0
     private var pendingNativeHIDRetry = false
     private var bleHasSessionLock = false
     private var pendingBLEStartRetry = false
+
+    private func scheduleAsyncLogProfileCheck() {
+        logProfileInstalled = nil
+        logProfileCheckGeneration &+= 1
+        let checkGen = logProfileCheckGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let installed = BTLEServerLogMonitor.isLoggingProfileInstalled()
+            DispatchQueue.main.async {
+                guard let self, self.logProfileCheckGeneration == checkGen else { return }
+                self.logProfileInstalled = installed
+                self.refreshLogMonitor()
+                self.rebuildMenu()
+            }
+        }
+    }
 
     private func startBLEManagerIfATVVLockAvailable() {
         if !bleHasSessionLock {
@@ -178,26 +198,30 @@ public final class VibeRemoteAppDelegate: NSObject,
     private func refreshLogMonitor() {
         guard let report = logQualification else { return }
         let os = ProcessInfo.processInfo.operatingSystemVersionString
-        if let live = bleManager.connectedFingerprint(),
+        if policy.logRecoveryLayerBOptIn,
+           let live = bleManager.connectedFingerprint(),
            report.matchesLogReplayEnvironment(osVersion: os, live: live),
            let uuid = live.peripheralUUID {
+            guard logProfileInstalled == true else {
+                policy.qualificationTier = .voiceOnly
+                return
+            }
             if !logMonitor.isRunning {
                 clearLogSourceHoldState()
-                _ = logMonitor.start(enrolledPeripheralUUID: uuid)
+                _ = logMonitor.start(enrolledPeripheralUUID: uuid, preverifiedProfileInstalled: true)
             }
             policy.qualificationTier = logMonitor.isRunning ? .logCompatibility : .voiceOnly
         } else {
-            if let stoppedGen = logMonitor.stopForDisconnect() {
-                cancelLogOriginatedWork(through: stoppedGen)
-            } else {
-                clearLogSourceHoldState()
-            }
+            _ = logMonitor.stopForDisconnect()
+            cancelLogOriginatedWork(through: logMonitor.lastStoppedGeneration)
             policy.qualificationTier = .voiceOnly
         }
     }
 
     private func loadQualificationIfPresent() {
         logQualification = nil
+        logProfileInstalled = nil
+        logProfileCheckGeneration &+= 1
         pendingNativeHIDRetry = false
         if logMonitor.isRunning {
             let stoppedGen = logMonitor.stop()
@@ -216,6 +240,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         if validation.tier == .logCompatibility {
             logQualification = report
             policy.qualificationTier = .voiceOnly
+            scheduleAsyncLogProfileCheck()
         } else {
             policy.qualificationTier = validation.tier
         }
@@ -457,6 +482,15 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     @objc private func toggleLogRecoveryOptIn() {
         policy.logRecoveryLayerBOptIn.toggle()
+        if !policy.logRecoveryLayerBOptIn {
+            let revokedGen = logMonitor.stopForOptOut()
+            cancelLogOriginatedWork(through: revokedGen)
+            if logQualification != nil {
+                policy.qualificationTier = .voiceOnly
+            }
+        } else {
+            refreshLogMonitor()
+        }
         rebuildMenu()
     }
 
@@ -1153,7 +1187,6 @@ public final class VibeRemoteAppDelegate: NSObject,
                 homeVoice.standDown(writeGate: makeLogWriteGate()) { [weak self] ok in
                     guard let self, isLogResultStillValid() else { return }
                     if case .approval = self.policy.overlay { return }
-                    guard self.policy.workMode != .codingOnly else { return }
                     if ok {
                         self.hud.refresh(policy: self.policy, toast: "🤫 已抑制远场唤醒")
                         self.rebuildMenu()

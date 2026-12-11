@@ -33,7 +33,7 @@ public final class BTLEServerLogMonitor {
     private let beforeReadabilityQueue: (() -> Void)?
 
     public convenience init() {
-        self.init(profileInstalled: Self.isLoggingProfileInstalled, makeLogProcess: Self.makeSystemLogProcess)
+        self.init(profileInstalled: { Self.isLoggingProfileInstalled() }, makeLogProcess: Self.makeSystemLogProcess)
     }
 
     init(
@@ -50,24 +50,41 @@ public final class BTLEServerLogMonitor {
         stop()
     }
 
-    public static func isLoggingProfileInstalled() -> Bool {
+    public static func isLoggingProfileInstalled(timeoutSeconds: TimeInterval = 3.0) -> Bool {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/system_profiler")
         proc.arguments = ["SPConfigurationProfileDataType", "-xml"]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
+        let doneSema = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in doneSema.signal() }
         do {
             try proc.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as Any? else {
-                return false
-            }
-            return plistContainsExactPayloadIdentifier(plist, target: expectedProfileIdentifier)
         } catch {
             return false
         }
+        let readGroup = DispatchGroup()
+        let dataLock = NSLock()
+        var output = Data()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let chunk = pipe.fileHandleForReading.readDataToEndOfFile()
+            dataLock.withLock { output = chunk }
+            readGroup.leave()
+        }
+        if doneSema.wait(timeout: .now() + max(0.5, timeoutSeconds)) == .timedOut {
+            proc.terminate()
+            _ = doneSema.wait(timeout: .now() + 0.5)
+            return false
+        }
+        _ = readGroup.wait(timeout: .now() + 1.0)
+        guard proc.terminationStatus == 0 else { return false }
+        let data = dataLock.withLock { output }
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as Any? else {
+            return false
+        }
+        return plistContainsExactPayloadIdentifier(plist, target: expectedProfileIdentifier)
     }
 
     private static func plistContainsExactPayloadIdentifier(_ node: Any, target: String) -> Bool {
@@ -103,8 +120,8 @@ public final class BTLEServerLogMonitor {
     }
 
     @discardableResult
-    public func start(enrolledPeripheralUUID: String) -> Bool {
-        guard profileInstalled() else { return false }
+    public func start(enrolledPeripheralUUID: String, preverifiedProfileInstalled: Bool = false) -> Bool {
+        guard preverifiedProfileInstalled || profileInstalled() else { return false }
         var started = false
         queue.sync {
             if _isRunning && hasProcessEndedLocked() {
@@ -166,6 +183,22 @@ public final class BTLEServerLogMonitor {
             guard _isRunning else { return nil }
             let unexpectedEnd = hasProcessEndedLocked()
             teardownLocked(notifyStop: unexpectedEnd)
+            return _lastStoppedGeneration
+        }
+    }
+
+    /// Disabling the Layer B log opt-in immediately revokes the active generation without clearing `<private>` / EOF latches.
+    @discardableResult
+    func stopForOptOut() -> UInt64 {
+        queue.sync {
+            if _isRunning {
+                let unexpectedEnd = hasProcessEndedLocked()
+                teardownLocked(notifyStop: unexpectedEnd)
+            } else {
+                let prev = generation
+                generation &+= 1
+                _lastStoppedGeneration = max(_lastStoppedGeneration, prev)
+            }
             return _lastStoppedGeneration
         }
     }

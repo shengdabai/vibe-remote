@@ -14,6 +14,9 @@ public protocol BluetoothATVVDelegate: AnyObject {
 
 public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     public weak var delegate: BluetoothATVVDelegate?
+    /// Invoked synchronously on `bleQueue` whenever the active BLE link drops, powers off, or stops,
+    /// so log-compatibility gates revoke immediately before main-thread state callbacks arrive.
+    public var onBLELinkDownOnQueue: (() -> Void)?
 
     private let bleQueue = DispatchQueue(label: "com.viberemote.ble")
     private var _targetPeripheralUUID: String?
@@ -142,6 +145,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         self.peripheral = nil
         self.resetConnectionStateLocked(status: "等待蓝牙连接")
         self.central?.stopScan()
+        self.onBLELinkDownOnQueue?()
         if releaseSessionLock {
             self.atvvSessionLock = nil
         }
@@ -234,8 +238,10 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
             notifyStateLocked("蓝牙已就绪，检索已配对遥控器…")
             connectOrScanLocked()
         case .unauthorized:
+            onBLELinkDownOnQueue?()
             notifyStateLocked("缺少蓝牙权限，请在系统设置授权")
         case .poweredOff:
+            onBLELinkDownOnQueue?()
             notifyStateLocked("蓝牙已关闭")
         default:
             notifyStateLocked("蓝牙初始化中…")
@@ -313,6 +319,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         guard self.peripheral?.identifier == peripheral.identifier else { return }
         Self.log("disconnected peripheral uuid=\(peripheral.identifier.uuidString) error=\(error?.localizedDescription ?? "none")")
         lifecycleGeneration &+= 1
+        onBLELinkDownOnQueue?()
         abortOrFinishVoiceOnLifecycleEndLocked(reason: "ble_disconnected")
         resetConnectionStateLocked(status: "遥控器已断开，等待重连…")
         notifyStateLocked("遥控器已断开，等待重连…")

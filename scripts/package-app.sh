@@ -2,13 +2,15 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRATCH_PATH="/tmp/vibe-remote-build"
-STAGE_DIR="/tmp/vibe-remote-stage"
+ROOT_HASH="$(printf '%s' "${ROOT_DIR}" | /usr/bin/shasum -a 256 | cut -c1-12)"
+SCRATCH_PATH="/tmp/vibe-remote-build-${ROOT_HASH}"
+STAGE_DIR="$(mktemp -d /tmp/vibe-remote-stage.XXXXXX)"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_DEST="${HOME}/Applications/VibeRemote.app"
 BUNDLE_ID="${VIBE_REMOTE_BUNDLE_ID:-com.viberemote.app}"
 CONFIG="release"
 STAGE_ONLY=0
+trap 'if [[ "${STAGE_ONLY}" != "1" ]]; then rm -rf "${STAGE_DIR}"; fi' EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,7 +35,6 @@ swift build --package-path "${ROOT_DIR}" --scratch-path "${SCRATCH_PATH}" -c "${
 BIN_DIR="$(swift build --package-path "${ROOT_DIR}" --scratch-path "${SCRATCH_PATH}" -c "${CONFIG}" --show-bin-path)"
 
 # Stage and sign outside iCloud Desktop so FileProvider does not inject com.apple.FinderInfo detritus
-rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/VibeRemote.app/Contents/MacOS" \
   "${STAGE_DIR}/VibeRemote.app/Contents/Resources/worker" \
   "${STAGE_DIR}/VibeRemote.app/Contents/Resources/integrations" \
@@ -132,6 +133,7 @@ codesign --verify --strict "${STAGE_DIR}/vibe-remote-probe"
 
 if [[ "$STAGE_ONLY" == 1 ]]; then
     echo "[package] Signed stage ready: ${STAGE_DIR}/VibeRemote.app"
+    echo "[package] Signed stage probe: ${STAGE_DIR}/vibe-remote-probe"
     exit 0
 fi
 
