@@ -350,7 +350,7 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertEqual(authHome?.destination, .homeVoice)
         policy.beginVoiceTranscription(sessionID: authHome!.sessionID)
         let homeTr = policy.handleCompletedTranscription(sessionID: authHome!.sessionID, rawText: "今天天气怎么样", targetAtStart: authHome!.target, focusGenerationAtStart: authHome!.focusGeneration)
-        XCTAssertTrue(homeTr.effects.contains(.homeVoiceAsk(text: "今天天气怎么样", audible: true)))
+        XCTAssertTrue(homeTr.effects.contains(.homeVoiceAsk(text: "今天天气怎么样")))
 
         // 2. Wake prefix ("Hey Assistant, ...") routes to Home Voice even when focused inside Ghostty!
         let ghostty = ghosttyTarget()
@@ -359,7 +359,7 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertEqual(authCoding?.destination, .codingDraft)
         policy.beginVoiceTranscription(sessionID: authCoding!.sessionID)
         let wakeRes = policy.handleCompletedTranscription(sessionID: authCoding!.sessionID, rawText: "Hey Assistant，暂停播放", targetAtStart: authCoding!.target, focusGenerationAtStart: authCoding!.focusGeneration)
-        XCTAssertTrue(wakeRes.effects.contains(.homeVoiceAsk(text: "暂停播放", audible: true)))
+        XCTAssertTrue(wakeRes.effects.contains(.homeVoiceAsk(text: "暂停播放")))
 
         // 2b. Identifiers & non-delimited phrases ("assistant_helper", "assistant.swift", "语音助手模块") MUST NOT trigger wake!
         for safeCodePhrase in ["assistant_helper", "assistant.swift", "语音助手模块"] {
@@ -407,10 +407,10 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertEqual(policy.overlay, .none)
         let longBackHome = policy.handleGesture(.longPressTriggered(button: .back, threshold: 0.80, source: .iohid, generation: 1))
         XCTAssertFalse(longBackHome.effects.contains(where: { if case .sendCtrlC = $0 { return true }; return false }))
-        XCTAssertTrue(policy.handleGesture(.shortPress(button: .right, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceAsk(text: "下一首", audible: false)))
-        XCTAssertTrue(policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceAsk(text: "暂停播放", audible: false)))
-        XCTAssertTrue(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceAsk(text: "音量调大一点", audible: false)))
-        XCTAssertTrue(policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceSmartMuteOrPause))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .right, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.localMedia(.next)))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.localMedia(.playPause)))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.localMedia(.volumeUp)))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.localMedia(.mute)))
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .power, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
         policy.powerButtonControlsDevice = false
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .power, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceToggleFarFieldPause))
@@ -418,8 +418,8 @@ final class GestureAndPolicyTests: XCTestCase {
         let longPower = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 1))
         XCTAssertTrue(longPower.effects.contains(.deviceControl(command: "tv:power", title: "电视电源开关")))
         let backHome = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 1, holdDuration: 0.1))
-        XCTAssertTrue(backHome.effects.contains(.homeVoiceStandDown))
-        XCTAssertEqual(policy.workMode, .auto)
+        XCTAssertTrue(backHome.effects.contains(.cancelPendingHomeVoice))
+        XCTAssertEqual(policy.workMode, .codingOnly)
 
         // 4. Physical Input long press driven through real GestureStateMachine opens tabbed .homeQuickActions
         for ev in fsm.applySnapshot([.input], source: .iohid) { _ = policy.handleGesture(ev) }
@@ -463,19 +463,34 @@ final class GestureAndPolicyTests: XCTestCase {
         } else {
             XCTFail("Expected Home Quick category")
         }
+        let okInDictation = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertNotEqual(policy.overlay, .none)
+        XCTAssertFalse(okInDictation.effects.contains(.homeVoiceAsk(text: "暂停播放")))
+        XCTAssertTrue(okInDictation.effects.contains(.showToast(message: "按 Back 关闭面板，再短按 Input 切到「问答／控机」")))
+
+        _ = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 1, holdDuration: 0.1))
+        _ = policy.handleGesture(.shortPress(button: .input, source: .iohid, generation: 1, holdDuration: 0.1))
+        XCTAssertEqual(policy.workMode, .homeVoice)
+        _ = policy.handleGesture(.longPressTriggered(button: .input, threshold: 0.8, source: .iohid, generation: 1))
+        for _ in 0..<3 {
+            _ = policy.handleGesture(.shortPress(button: .right, source: .iohid, generation: 1, holdDuration: 0.1))
+        }
         let okQuick = policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1))
         XCTAssertEqual(policy.overlay, .none)
-        XCTAssertTrue(okQuick.effects.contains(.homeVoiceAsk(text: "暂停播放", audible: true)))
+        XCTAssertTrue(okQuick.effects.contains(.homeVoiceAsk(text: "暂停播放")))
 
-        // 5. Coding-only mode ignores Home Voice media keys, cancels pending Home Voice, yet still opens Device Panel on long Input
+        // 5. Coding-only mode keeps fixed volume keys, cancels pending Home Voice, yet still opens Device Panel on long Input
         _ = policy.updateTarget(finder)
+        _ = policy.setWorkMode(.homeVoice)
         let pendingHome = policy.authorizeIncomingVoiceStream()!
         policy.beginVoiceTranscription(sessionID: pendingHome.sessionID)
         let switchRes = policy.setWorkMode(.codingOnly)
         XCTAssertTrue(switchRes.effects.contains(.stopVoiceCapture(cancel: true)))
         XCTAssertTrue(switchRes.effects.contains(.cancelPendingHomeVoice))
-        XCTAssertTrue(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects.isEmpty)
-        XCTAssertTrue(policy.handleGesture(.shortPress(button: .input, source: .iohid, generation: 1, holdDuration: 0.1)).effects.isEmpty)
+        XCTAssertEqual(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects, [.localMedia(.volumeUp)])
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .input, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.invalidateActiveGestures))
+        XCTAssertEqual(policy.workMode, .homeVoice)
+        _ = policy.setWorkMode(.codingOnly)
 
         policy.homeVoiceAvailable = false
         now += 0.10
@@ -783,7 +798,7 @@ final class GestureAndPolicyTests: XCTestCase {
             targetAtStart: sessionA.target,
             focusGenerationAtStart: sessionA.focusGeneration
         )
-        XCTAssertTrue(resultA.effects.contains(.homeVoiceAsk(text: "现在几点", audible: true)))
+        XCTAssertTrue(resultA.effects.contains(.homeVoiceAsk(text: "现在几点")))
         XCTAssertEqual(policy.activeVoiceSession?.sessionID, sessionB.sessionID)
 
         // Session B completes normally too
@@ -794,7 +809,7 @@ final class GestureAndPolicyTests: XCTestCase {
             targetAtStart: sessionB.target,
             focusGenerationAtStart: sessionB.focusGeneration
         )
-        XCTAssertTrue(resultB.effects.contains(.homeVoiceAsk(text: "音量调大一点", audible: true)))
+        XCTAssertTrue(resultB.effects.contains(.homeVoiceAsk(text: "音量调大一点")))
     }
 
     func testAnytimeLongPressOKDirectTerminalConfirmAndGuards() {
@@ -974,7 +989,7 @@ final class GestureAndPolicyTests: XCTestCase {
             targetAtStart: ghostty,
             focusGenerationAtStart: session.focusGeneration
         )
-        XCTAssertTrue(wakeRes.effects.contains(.homeVoiceAsk(text: "帮我总结今天改了什么", audible: true)))
+        XCTAssertTrue(wakeRes.effects.contains(.homeVoiceAsk(text: "帮我总结今天改了什么")))
     }
 
     func testMultiDeviceControlTargetRoutingLongBackEscapeAndStandaloneVolumeFallback() {
@@ -984,13 +999,12 @@ final class GestureAndPolicyTests: XCTestCase {
         policy.qualificationTier = .native
         policy.homeVoiceAvailable = false
         policy.deviceControlAvailable = true
-        policy.localComputerID = "local_mac"
 
         // 1. Standalone local Mac volume/mute fallback works even when HomeVoice daemon is offline
         let volUpLocal = policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1))
-        XCTAssertTrue(volUpLocal.effects.contains(.deviceControl(command: "local_mac:volume_up", title: "电脑音量 +")))
+        XCTAssertTrue(volUpLocal.effects.contains(.localMedia(.volumeUp)))
         let muteLocal = policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 1, holdDuration: 0.1))
-        XCTAssertTrue(muteLocal.effects.contains(.deviceControl(command: "local_mac:mute", title: "电脑静音")))
+        XCTAssertTrue(muteLocal.effects.contains(.localMedia(.mute)))
 
         // 2. Switching to Android phone target routes D-pad/OK/Back/Home/YouTube/Netflix/Vol/Power + repeat scroll
         let phone = RemoteControlTarget.device(id: "android_primary", name: "Primary Phone", kind: "android")
@@ -1098,7 +1112,7 @@ final class GestureAndPolicyTests: XCTestCase {
             targetAtStart: session.target,
             focusGenerationAtStart: session.focusGeneration
         )
-        XCTAssertTrue(res.effects.contains(.homeVoiceAsk(text: "输入：line1\nline2\n", audible: true)))
+        XCTAssertTrue(res.effects.contains(.homeVoiceAsk(text: "输入：line1\nline2\n")))
 
         let iphoneTarget = RemoteControlTarget.device(id: "iphone", name: "iPhone", kind: "iphone")
         XCTAssertNil(ActionPolicyEngine.resolveUnmatchedVoiceAIFallback(text: "输入示例文本", activeTarget: iphoneTarget))

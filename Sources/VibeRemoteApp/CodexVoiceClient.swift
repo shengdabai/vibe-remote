@@ -6,13 +6,27 @@ public final class CodexVoiceClient {
     private let queue = DispatchQueue(label: "com.viberemote.codexvoice", qos: .userInitiated)
     private let stateLock = NSLock()
     private let timeoutSeconds: TimeInterval = 120.0
+    private let maxOutputBytes: Int = 512 * 1024
     private var askGeneration: UInt64 = 0
+    private var hasPendingAsk = false
     private var activeProcess: Process?
     private var activeSayProcess: Process?
+    private var activeLogGeneration: UInt64?
+    private var cancelledLogGenerationFloor: UInt64 = 0
+    private let scriptPathOverride: String?
 
-    public init() {}
+    public convenience init() {
+        self.init(scriptPathOverride: nil)
+    }
+
+    init(scriptPathOverride: String?) {
+        self.scriptPathOverride = scriptPathOverride
+    }
 
     public func resolveScriptPath() -> String? {
+        if let scriptPathOverride {
+            return FileManager.default.fileExists(atPath: scriptPathOverride) ? scriptPathOverride : nil
+        }
         if let res = Bundle.main.resourceURL {
             let bundled = res.appendingPathComponent("worker/codex_voice.py").path
             if FileManager.default.isExecutableFile(atPath: bundled) || FileManager.default.fileExists(atPath: bundled) {
@@ -26,30 +40,49 @@ public final class CodexVoiceClient {
         return nil
     }
 
-    public func resolveCodexBinaryPath() -> String? {
-        let env = ProcessInfo.processInfo.environment
-        if let explicit = env["VIBE_REMOTE_CODEX_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty,
-           FileManager.default.isExecutableFile(atPath: explicit) {
-            return explicit
+    private static func workerPATH(environment: [String: String], home: String) -> String {
+        let inherited = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        return "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + inherited
+    }
+
+    static func resolveCodexBinaryPath(
+        environment: [String: String], home: String, isExecutable: ((String) -> Bool)? = nil
+    ) -> String? {
+        let executable = isExecutable ?? { path in
+            let fm = FileManager.default
+            var isDirectory: ObjCBool = false
+            return fm.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
+                && fm.isExecutableFile(atPath: path)
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "\(home)/.local/bin/codex",
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex",
-            "/usr/bin/codex",
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        if let explicit = environment["VIBE_REMOTE_CODEX_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            let expanded = explicit == "~" ? home : (explicit.hasPrefix("~/") ? home + String(explicit.dropFirst()) : explicit)
+            if executable(expanded) { return expanded }
+        }
+        let fixed = ["\(home)/.local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/usr/bin/codex"]
+        let inherited = workerPATH(environment: environment, home: home).components(separatedBy: ":").map {
+            ($0.isEmpty ? "." : $0) + "/codex"
+        }
+        return (fixed + inherited).first(where: executable)
+    }
+
+    public func resolveCodexBinaryPath() -> String? {
+        Self.resolveCodexBinaryPath(environment: ProcessInfo.processInfo.environment, home: NSHomeDirectory())
     }
 
     public var isAvailable: Bool {
         resolveCodexBinaryPath() != nil && resolveScriptPath() != nil
     }
 
+    public var hasActiveWork: Bool {
+        stateLock.withLock { hasPendingAsk || activeSayProcess?.isRunning == true }
+    }
+
     public func cancelPendingAsks() {
         let (proc, sayProc) = stateLock.withLock { () -> (Process?, Process?) in
             askGeneration &+= 1
+            hasPendingAsk = false
+            activeLogGeneration = nil
             let p = activeProcess
             let s = activeSayProcess
             activeProcess = nil
@@ -64,23 +97,72 @@ public final class CodexVoiceClient {
         }
     }
 
-    public func ask(text: String, audible: Bool, completion: @escaping @Sendable (Bool, String) -> Void) {
+    /// Cancels only log-originated Codex asks and TTS playback at or below `maxGeneration`, preserving independent ATVV asks.
+    public func cancelLogWork(through maxGeneration: UInt64) {
+        let (proc, sayProc) = stateLock.withLock { () -> (Process?, Process?) in
+            cancelledLogGenerationFloor = max(cancelledLogGenerationFloor, maxGeneration)
+            guard let activeLogGen = activeLogGeneration, activeLogGen <= cancelledLogGenerationFloor else {
+                return (nil, nil)
+            }
+            askGeneration &+= 1
+            hasPendingAsk = false
+            activeLogGeneration = nil
+            let p = activeProcess
+            let s = activeSayProcess
+            activeProcess = nil
+            activeSayProcess = nil
+            return (p, s)
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+        if let sayProc, sayProc.isRunning {
+            sayProc.terminate()
+        }
+    }
+
+    public func ask(
+        text: String,
+        audible: Bool,
+        logGeneration: UInt64? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
+        completion: @escaping @Sendable (Bool, String) -> Void
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count < 3000 else {
             DispatchQueue.main.async { completion(false, "指令为空或过长") }
             return
         }
-        let capturedGen = stateLock.withLock { () -> UInt64 in
+        let capturedGen: UInt64? = stateLock.withLock {
+            if let logGeneration, logGeneration <= cancelledLogGenerationFloor {
+                return nil
+            }
             askGeneration &+= 1
+            hasPendingAsk = true
+            activeLogGeneration = logGeneration
             if let oldSay = activeSayProcess, oldSay.isRunning {
                 oldSay.terminate()
                 activeSayProcess = nil
             }
             return askGeneration
         }
-        runWorker(args: ["ask", trimmed], capturedGen: capturedGen) { [weak self] data in
+        guard let capturedGen else {
+            DispatchQueue.main.async { completion(false, "语音请求已取消") }
+            return
+        }
+        runWorker(args: ["ask", trimmed], capturedGen: capturedGen, logGeneration: logGeneration, launchGate: launchGate) { [weak self] data in
             guard let self else { return }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
+            guard self.stateLock.withLock({
+                self.askGeneration == capturedGen
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
+            }) else { return }
+            defer {
+                self.stateLock.withLock {
+                    if self.askGeneration == capturedGen {
+                        self.hasPendingAsk = false
+                    }
+                }
+            }
             guard let data else {
                 completion(false, "Codex 服务未响应或执行超时")
                 return
@@ -88,7 +170,7 @@ public final class CodexVoiceClient {
             let ok = (data["ok"] as? Bool) ?? false
             let speech = (data["speech"] as? String) ?? ""
             if ok && audible && !speech.isEmpty {
-                self.speakSummaryIfEnabled(speech, capturedGen: capturedGen)
+                self.speakSummaryIfEnabled(speech, capturedGen: capturedGen, logGeneration: logGeneration, launchGate: launchGate)
             }
             completion(ok, speech)
         }
@@ -103,44 +185,66 @@ public final class CodexVoiceClient {
         }
     }
 
-    private func speakSummaryIfEnabled(_ speech: String, capturedGen: UInt64) {
+    private func speakSummaryIfEnabled(
+        _ speech: String,
+        capturedGen: UInt64,
+        logGeneration: UInt64?,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)?
+    ) {
         let env = ProcessInfo.processInfo.environment
         guard env["VIBE_REMOTE_CODEX_TTS"] != "0" else { return }
         let sayBin = "/usr/bin/say"
         guard FileManager.default.isExecutableFile(atPath: sayBin) else { return }
         let singleLine = String(speech.replacingOccurrences(of: "\n", with: " ").prefix(160))
         guard !singleLine.isEmpty else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: sayBin)
-            proc.arguments = [singleLine]
-            self.stateLock.withLock {
-                if let prev = self.activeSayProcess, prev.isRunning {
-                    prev.terminate()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: sayBin)
+        proc.arguments = [singleLine]
+        proc.terminationHandler = { [weak self] doneProc in
+            self?.stateLock.withLock {
+                if self?.activeSayProcess === doneProc {
+                    self?.activeSayProcess = nil
                 }
-                self.activeSayProcess = proc
             }
-            proc.terminationHandler = { [weak self] doneProc in
-                self?.stateLock.withLock {
-                    if self?.activeSayProcess === doneProc {
-                        self?.activeSayProcess = nil
+        }
+        stateLock.withLock {
+            guard askGeneration == capturedGen,
+                  logGeneration == nil || logGeneration! > cancelledLogGenerationFloor else { return }
+            if let prev = activeSayProcess, prev.isRunning { prev.terminate() }
+            if let launchGate {
+                let launched = launchGate {
+                    do {
+                        try proc.run()
+                        return true
+                    } catch {
+                        return false
                     }
                 }
+                activeSayProcess = launched ? proc : nil
+            } else {
+                do {
+                    try proc.run()
+                    activeSayProcess = proc
+                } catch {
+                    activeSayProcess = nil
+                }
             }
-            try? proc.run()
         }
     }
 
     private func runWorker(
         args: [String],
         capturedGen: UInt64,
+        logGeneration: UInt64? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable ([String: Any]?) -> Void
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
+            guard self.stateLock.withLock({
+                self.askGeneration == capturedGen
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
+            }) else { return }
             guard let scriptPath = self.resolveScriptPath() else {
                 DispatchQueue.main.async { completion(nil) }
                 return
@@ -150,8 +254,7 @@ public final class CodexVoiceClient {
             process.arguments = [scriptPath] + args
             var env = ProcessInfo.processInfo.environment
             let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + existingPath
+            env["PATH"] = Self.workerPATH(environment: env, home: home)
             env["PYTHONUNBUFFERED"] = "1"
             process.environment = env
 
@@ -163,28 +266,71 @@ public final class CodexVoiceClient {
             let doneSema = DispatchSemaphore(value: 0)
             process.terminationHandler = { _ in doneSema.signal() }
 
-            self.stateLock.withLock {
-                if let old = self.activeProcess, old.isRunning {
-                    old.terminate()
-                }
-                self.activeProcess = process
-            }
-
             do {
-                try process.run()
-            } catch {
-                self.stateLock.withLock {
-                    if self.activeProcess === process {
-                        self.activeProcess = nil
+                let started = try self.stateLock.withLock { () throws -> Bool in
+                    guard self.askGeneration == capturedGen,
+                          logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor else { return false }
+                    if let launchGate {
+                        var launchErr: Error?
+                        let ok = launchGate {
+                            do {
+                                try process.run()
+                                return true
+                            } catch {
+                                launchErr = error
+                                return false
+                            }
+                        }
+                        if let launchErr { throw launchErr }
+                        guard ok else { return false }
+                    } else {
+                        try process.run()
                     }
+                    self.activeProcess = process
+                    return true
                 }
+                guard started else {
+                    self.stateLock.withLock {
+                        if self.askGeneration == capturedGen { self.hasPendingAsk = false }
+                    }
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+            } catch {
                 DispatchQueue.main.async { completion(nil) }
                 return
+            }
+
+            let pipeGroup = DispatchGroup()
+            let outputLock = NSLock()
+            var stdoutData = Data()
+            let cap = self.maxOutputBytes
+            pipeGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let handle = outPipe.fileHandleForReading
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }
+                    outputLock.withLock {
+                        if stdoutData.count < cap {
+                            let remaining = cap - stdoutData.count
+                            stdoutData.append(chunk.prefix(remaining))
+                        }
+                    }
+                }
+                pipeGroup.leave()
+            }
+            pipeGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let handle = errPipe.fileHandleForReading
+                while !handle.availableData.isEmpty {}
+                pipeGroup.leave()
             }
 
             if doneSema.wait(timeout: .now() + self.timeoutSeconds) == .timedOut {
                 process.terminate()
                 _ = doneSema.wait(timeout: .now() + 1.0)
+                _ = pipeGroup.wait(timeout: .now() + 1.0)
                 self.stateLock.withLock {
                     if self.activeProcess === process {
                         self.activeProcess = nil
@@ -194,14 +340,18 @@ public final class CodexVoiceClient {
                 return
             }
 
+            _ = pipeGroup.wait(timeout: .now() + 2.0)
             self.stateLock.withLock {
                 if self.activeProcess === process {
                     self.activeProcess = nil
                 }
             }
-            guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
+            guard self.stateLock.withLock({
+                self.askGeneration == capturedGen
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
+            }) else { return }
 
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let data = outputLock.withLock { stdoutData }
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             DispatchQueue.main.async {
                 completion(obj)

@@ -9,6 +9,20 @@ public enum GestureEvent: Equatable, Sendable {
     case upAfterCancel(button: RemoteButton, source: InputSourceKind, generation: UInt64)
 }
 
+public extension GestureEvent {
+    var source: InputSourceKind {
+        switch self {
+        case .down(_, let source, _),
+             .shortPress(_, let source, _, _),
+             .longPressTriggered(_, _, let source, _),
+             .longPressReleased(_, _, let source, _),
+             .repeatTick(_, let source, _),
+             .upAfterCancel(_, let source, _):
+            return source
+        }
+    }
+}
+
 public struct GestureConfig: Equatable, Sendable {
     public var debounceSeconds: TimeInterval = 0.03
     public var longPressStandardSeconds: TimeInterval = 0.55
@@ -64,6 +78,8 @@ public final class GestureStateMachine {
 
     private var activePresses: [RemoteButton: ActivePress] = [:]
     private var lastReleaseAt: [RemoteButton: TimeInterval] = [:]
+    private var physicalPressed: [InputSourceKind: Set<RemoteButton>] = [:]
+    private var suppressedUntilRelease: [InputSourceKind: Set<RemoteButton>] = [:]
     private var generation: UInt64 = 1
 
     public init(
@@ -96,6 +112,24 @@ public final class GestureStateMachine {
         }
     }
 
+    /// Marks all currently held presses from a stopped input source as invalidated and suppressed
+    /// until an explicit release snapshot from that source arrives (whether disconnect happens
+    /// before or after the 10s ordinary stuck-key timeout).
+    public func invalidateActivePresses(source: InputSourceKind) {
+        generation &+= 1
+        var suppressed = suppressedUntilRelease[source] ?? []
+        for (button, press) in activePresses where press.source == source {
+            activePresses[button]?.invalidated = true
+            suppressed.insert(button)
+        }
+        if let heldPhysically = physicalPressed[source] {
+            suppressed.formUnion(heldPhysically)
+        }
+        if !suppressed.isEmpty {
+            suppressedUntilRelease[source] = suppressed
+        }
+    }
+
     /// Updates the full snapshot of currently pressed ordinary buttons from a HID/log frame.
     public func applySnapshot(
         _ pressedButtons: Set<RemoteButton>,
@@ -104,6 +138,21 @@ public final class GestureStateMachine {
     ) -> [GestureEvent] {
         let now = eventTimestamp ?? clock()
         var events: [GestureEvent] = []
+        let ordinaryPressed = pressedButtons.subtracting([.mic])
+        if ordinaryPressed.isEmpty {
+            physicalPressed.removeValue(forKey: source)
+        } else {
+            physicalPressed[source] = ordinaryPressed
+        }
+
+        if var suppressed = suppressedUntilRelease[source] {
+            suppressed = suppressed.intersection(ordinaryPressed)
+            if suppressed.isEmpty {
+                suppressedUntilRelease.removeValue(forKey: source)
+            } else {
+                suppressedUntilRelease[source] = suppressed
+            }
+        }
 
         for (button, press) in activePresses where button != .mic && !pressedButtons.contains(button) {
             if press.source == source {
@@ -111,7 +160,11 @@ public final class GestureStateMachine {
             }
         }
 
+        let stillSuppressed = suppressedUntilRelease[source] ?? []
         for button in pressedButtons.sorted(by: { $0.rawValue < $1.rawValue }) where button != .mic {
+            if stillSuppressed.contains(button) {
+                continue
+            }
             if activePresses[button] == nil {
                 if let lastUp = lastReleaseAt[button], (now - lastUp) < config.debounceSeconds {
                     continue

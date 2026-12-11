@@ -678,14 +678,27 @@ public final class TextInjector {
     }
 
     /// Sends low-latency native gestures/shortcuts to a running macOS iPhone Mirroring window (`com.apple.ScreenContinuity`).
-    public func executeIPhoneMirrorGesture(op: String, shouldAbort: (() -> Bool)? = nil) -> Bool {
+    public func executeIPhoneMirrorGesture(
+        op: String,
+        shouldAbort: (() -> Bool)? = nil,
+        commitPost: ((() -> Bool) -> Bool)? = nil
+    ) -> Bool {
         guard shouldAbort?() != true, !isSecureInputActive(), hasAccessibilityPermission(prompt: false) else { return false }
         guard let mirrorApp = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.ScreenContinuity" }) else {
             return false
         }
+        func postGuarded(_ body: () -> Bool) -> Bool {
+            if let commitPost {
+                return commitPost(body)
+            }
+            return body()
+        }
         let pid = mirrorApp.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            mirrorApp.activate()
+            guard postGuarded({
+                mirrorApp.activate()
+                return true
+            }) else { return false }
             let deadline = Date().addingTimeInterval(0.25)
             while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid && Date() < deadline && shouldAbort?() != true {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
@@ -712,23 +725,26 @@ public final class TextInjector {
         switch normalizedOp {
         case "home":
             guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_ANSI_1), flags: .maskCommand, targetPID: pid, useHIDTap: false)
+            return postGuarded { postKey(virtualKey: CGKeyCode(kVK_ANSI_1), flags: .maskCommand, targetPID: pid, useHIDTap: false) }
         case "recents", "app_switcher":
             guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_ANSI_2), flags: .maskCommand, targetPID: pid, useHIDTap: false)
+            return postGuarded { postKey(virtualKey: CGKeyCode(kVK_ANSI_2), flags: .maskCommand, targetPID: pid, useHIDTap: false) }
         case "spotlight":
             guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_ANSI_3), flags: .maskCommand, targetPID: pid, useHIDTap: false)
+            return postGuarded { postKey(virtualKey: CGKeyCode(kVK_ANSI_3), flags: .maskCommand, targetPID: pid, useHIDTap: false) }
         case "back":
             guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: pid, useHIDTap: false)
+            return postGuarded { postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: pid, useHIDTap: false) }
         case "ok":
             guard shouldAbort?() != true, !isSecureInputActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: pid, useHIDTap: false)
+            return postGuarded { postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: pid, useHIDTap: false) }
         case "scroll_up", "scroll_down", "swipe_left", "swipe_right", "tap":
             guard shouldAbort?() != true, !isSecureInputActive() else { return false }
             let prevLoc = CGEvent(source: nil)?.location
-            CGWarpMouseCursorPosition(center)
+            guard postGuarded({
+                CGWarpMouseCursorPosition(center)
+                return true
+            }) else { return false }
             guard shouldAbort?() != true,
                   !isSecureInputActive(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
@@ -737,7 +753,13 @@ public final class TextInjector {
                 return false
             }
             if hypot(freshCenter.x - center.x, freshCenter.y - center.y) > 1.0 {
-                CGWarpMouseCursorPosition(freshCenter)
+                guard postGuarded({
+                    CGWarpMouseCursorPosition(freshCenter)
+                    return true
+                }) else {
+                    if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                    return false
+                }
             }
             var ok = false
             if normalizedOp == "tap" {
@@ -749,7 +771,13 @@ public final class TextInjector {
                     return false
                 }
                 if hypot(postCenter.x - freshCenter.x, postCenter.y - freshCenter.y) > 1.0 {
-                    CGWarpMouseCursorPosition(postCenter)
+                    guard postGuarded({
+                        CGWarpMouseCursorPosition(postCenter)
+                        return true
+                    }) else {
+                        if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                        return false
+                    }
                 }
                 guard shouldAbort?() != true, !isSecureInputActive() else {
                     if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
@@ -760,9 +788,11 @@ public final class TextInjector {
                    let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: postCenter, mouseButton: .left) {
                     down.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
                     up.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                    ok = true
+                    ok = postGuarded {
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
+                        return true
+                    }
                 }
             } else {
                 guard shouldAbort?() != true,
@@ -773,7 +803,13 @@ public final class TextInjector {
                     return false
                 }
                 if hypot(postCenter.x - freshCenter.x, postCenter.y - freshCenter.y) > 1.0 {
-                    CGWarpMouseCursorPosition(postCenter)
+                    guard postGuarded({
+                        CGWarpMouseCursorPosition(postCenter)
+                        return true
+                    }) else {
+                        if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
+                        return false
+                    }
                 }
                 guard shouldAbort?() != true, !isSecureInputActive() else {
                     if let prevLoc { CGWarpMouseCursorPosition(prevLoc) }
@@ -784,8 +820,10 @@ public final class TextInjector {
                 if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: w1, wheel2: w2, wheel3: 0) {
                     ev.location = postCenter
                     ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
-                    ev.post(tap: .cghidEventTap)
-                    ok = true
+                    ok = postGuarded {
+                        ev.post(tap: .cghidEventTap)
+                        return true
+                    }
                 }
             }
             if let prevLoc {

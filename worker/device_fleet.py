@@ -1822,6 +1822,120 @@ class MacComputerBackend:
             return disp
         return None
 
+    def _run_stdout_only(self, argv: list[str], timeout: float = 5.0) -> tuple[int, str]:
+        try:
+            proc = self.run(argv, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return 124, ""
+        return int(proc.returncode), str(proc.stdout or "").strip()
+
+    @staticmethod
+    def _parse_strict_betterdisplay_volume(text: str, *, ddc_int_only: bool = False) -> int | None:
+        raw = (text or "").strip()
+        if not raw or "\n" in raw:
+            return None
+        if ddc_int_only:
+            if not re.fullmatch(r"\d{1,3}", raw):
+                return None
+            val = int(raw)
+            return val if 0 <= val <= 100 else None
+        if not re.fullmatch(r"\d{1,3}(?:\.\d+)?", raw):
+            return None
+        f = float(raw)
+        if f < 0.0:
+            return None
+        if f <= 1.0:
+            return max(0, min(100, int(round(f * 100))))
+        if f <= 100.0:
+            return max(0, min(100, int(round(f))))
+        return None
+
+    @staticmethod
+    def _parse_strict_betterdisplay_mute(text: str) -> bool | None:
+        raw = (text or "").strip().lower()
+        if raw in ("on", "true", "1"):
+            return True
+        if raw in ("off", "false", "0"):
+            return False
+        return None
+
+    @staticmethod
+    def _remaining_timeout(deadline: float, cap: float = 5.0) -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            raise FleetError("显示器控制超时")
+        return min(cap, max(0.2, rem))
+
+    def _get_betterdisplay_volume_only(self, disp: str, deadline: float) -> tuple[int | None, str | None]:
+        vc, vout = self._run_stdout_only(
+            [BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-volume"],
+            timeout=self._remaining_timeout(deadline),
+        )
+        vol_val: int | None = self._parse_strict_betterdisplay_volume(vout) if vc == 0 else None
+        if vol_val is not None:
+            return vol_val, "volume"
+        dc, dout = self._run_stdout_only(
+            [BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-ddc", "-vcp=audioSpeakerVolume"],
+            timeout=self._remaining_timeout(deadline),
+        )
+        if dc == 0:
+            ddc_val = self._parse_strict_betterdisplay_volume(dout, ddc_int_only=True)
+            if ddc_val is not None:
+                return ddc_val, "ddc"
+        return None, None
+
+    def _get_betterdisplay_mute_only(self, disp: str, deadline: float) -> bool | None:
+        mc, mout = self._run_stdout_only(
+            [BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-mute"],
+            timeout=self._remaining_timeout(deadline),
+        )
+        return self._parse_strict_betterdisplay_mute(mout) if mc == 0 else None
+
+    def execute_betterdisplay_volume(self, name: str, disp: str, op: str) -> dict[str, Any]:
+        """Directly adjust volume or mute via BetterDisplay without guessing unknown state or calling osascript."""
+        if not SAFE_DISPLAY_NAME_RE.fullmatch(disp):
+            raise FleetError("显示器名称非法")
+        deadline = time.monotonic() + 14.0
+        if op in ("volume_up", "volume_down"):
+            cur, source = self._get_betterdisplay_volume_only(disp, deadline)
+            if cur is None or source is None:
+                raise FleetError(f"无法读取 {disp} 当前音量，已取消调节")
+            lvl = max(0, min(100, cur + (8 if op == "volume_up" else -8)))
+            if source == "ddc":
+                c2, out2 = self._cmd(
+                    [BETTER_DISPLAY_BIN, "set", f"-name={disp}", "-ddc", "-vcp=audioSpeakerVolume", f"-value={lvl}"],
+                    timeout=self._remaining_timeout(deadline),
+                )
+                if c2 != 0 or "Failed" in out2:
+                    raise FleetError("显示器音量设置失败")
+            else:
+                c, out = self._cmd(
+                    [BETTER_DISPLAY_BIN, "set", f"-name={disp}", f"-volume={lvl / 100:.2f}"],
+                    timeout=self._remaining_timeout(deadline),
+                )
+                if c != 0 or "Failed" in out:
+                    c2, out2 = self._cmd(
+                        [BETTER_DISPLAY_BIN, "set", f"-name={disp}", "-ddc", "-vcp=audioSpeakerVolume", f"-value={lvl}"],
+                        timeout=self._remaining_timeout(deadline),
+                    )
+                    if c2 != 0 or "Failed" in out2:
+                        raise FleetError("显示器音量设置失败")
+            return {"ok": True, "speech": f"🔊 {name}（{disp}）音量 {lvl}%", "volume": lvl}
+        if op == "mute":
+            cur_muted = self._get_betterdisplay_mute_only(disp, deadline)
+            if cur_muted is None:
+                raise FleetError(f"无法读取 {disp} 当前静音状态，已取消切换")
+            target_muted = not cur_muted
+            nxt = "on" if target_muted else "off"
+            c, out = self._cmd(
+                [BETTER_DISPLAY_BIN, "set", f"-name={disp}", f"-mute={nxt}"],
+                timeout=self._remaining_timeout(deadline),
+            )
+            if c != 0 or "Failed" in out:
+                raise FleetError("切换显示器静音失败")
+            return {"ok": True, "speech": f"🔇 {name}（{disp}）{'已静音' if target_muted else '已取消静音'}"}
+        raise FleetError(f"不支持的显示器音量操作：{op}")
+
     def _get_volume(self, cfg: dict[str, Any]) -> tuple[int | None, bool, str]:
         """Return (volume_0_100, muted, provider_name)."""
         code, out = self._exec_target(

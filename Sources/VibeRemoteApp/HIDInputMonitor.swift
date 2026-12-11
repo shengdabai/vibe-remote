@@ -18,6 +18,7 @@ public final class HIDInputMonitor {
     public private(set) var isSeized: Bool = false
 
     private var manager: IOHIDManager?
+    private var observationLock: HIDObservationLock?
     private var deviceLayouts: [UInt: (layout: G9N9NReportLayout, locationID: Int?, seized: Bool)] = [:]
     private var isOpening: Bool = false
     private var openSeizeFailureStatus: IOReturn?
@@ -39,6 +40,8 @@ public final class HIDInputMonitor {
             // Never open or seize any HID remote until an enrolled native locationID is configured.
             return false
         }
+        guard let lock = HIDObservationLock.acquire() else { return false }
+        defer { withExtendedLifetime(lock) {} }
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         var match: [String: Any] = [
             kIOHIDVendorIDKey: G9N9NProtocol.vendorID,
@@ -95,6 +98,7 @@ public final class HIDInputMonitor {
         isSeizeRequested = (enrolledLocationID != nil)
         isSeized = hasConfirmedSeizedEnrolledDevice()
         manager = mgr
+        observationLock = lock
         return true
     }
 
@@ -106,6 +110,7 @@ public final class HIDInputMonitor {
         guard let mgr = manager else { return }
         teardownManager(mgr)
         manager = nil
+        observationLock = nil
         deviceLayouts.removeAll()
     }
 

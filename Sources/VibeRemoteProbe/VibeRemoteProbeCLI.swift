@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import CoreBluetooth
 import CoreGraphics
 import Darwin
@@ -44,6 +45,13 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var assembler = ATVVFrameAssembler(frameSize: 20, mode: .v1Headerless)
     private var capabilities: ATVVCapabilities = .defaultV10
     private var capabilitiesReceived = false
+    private var pendingDeferredCapabilities: ATVVCapabilities?
+    private var currentVoiceSessionUsedNegotiatedCaps = false
+    private var getCapsSent = false
+    private var atvvControlSubscribed = false
+    private var atvvAudioSubscribed = false
+    private var atvvReadyObserved = false
+    private var tapMaskVerificationFailed = false
     private var bleStateDescription: String = "unknown"
     private var capturedPCM: [Int16] = []
     private var bestVoicePCM: [Int16] = []
@@ -54,9 +62,20 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var savedWavResolvedPath: String?
     private var voiceStartedAt: CFAbsoluteTime = 0
     private var isStopped = false
+    private let logStateQueue = DispatchQueue(label: "vibe-remote-probe.log-state")
+    private var logReadSource: DispatchSourceRead?
+    private var logReadFD: Int32 = -1
+    private var logLineBuffer = LogNDJSONLineBuffer()
+    private var logReaderInvalidated = false
+    private var logAcceptingButtons = true
+    private var expectedLeakTapMask: CGEventMask = 0
+    private var shouldParticipateInATVV: Bool {
+        !(inspectMode && source == .btleServerLog && saveWavPath == nil)
+    }
     private var leakTap: CFMachPort?
     private var leakObservationActive = false
     private var leakObservationInterrupted = false
+    private var logPassthroughObservation = LogPassthroughObservation()
     private var activeButtonsForLeakCheck: Set<RemoteButton> = []
     private var lastButtonEventAt: TimeInterval = 0
 
@@ -83,20 +102,135 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runQualify() -> Int32 {
+        guard let lock = HIDObservationLock.acquire(),
+              let atvvLock = HIDObservationLock.acquireATVVSession() else {
+            print("[probe] 其他 VibeRemote 进程正在使用按键或语音会话，或无法取得独占锁。")
+            return 2
+        }
+        defer { withExtendedLifetime((lock, atvvLock)) {} }
         print("[probe] 开始 G9N9N 硬件能力验收 (source=\(source.rawValue), trials=\(buttonTrials)/键, voice>=\(Int(voiceSeconds))s, --no-output)")
         print("[probe] 请确保遥控器已在系统蓝牙配对，然后依次按全部 14 颗普通键各 \(buttonTrials) 次，并录制 ≥\(Int(voiceSeconds))s 语音...")
 
+        if source == .btleServerLog {
+            print("[probe] 日志模式验机前退出 VibeRemote，期间不要使用其他键盘或遥控器。")
+            guard !Self.isSecureInputEnabled() else {
+                print("[probe] 检测到系统安全输入（Secure Input）已激活，会遮蔽系统按键观测，日志验机不放行。")
+                return 2
+            }
+            guard Self.legacyHIDProcessesAbsent() else {
+                print("[probe] 检测到正在运行的 VibeRemote 或旧版探针，或无法确认进程状态，日志验机不放行。")
+                return 2
+            }
+        }
+        startOSLeakObserver()
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
         if source == .iohid {
             startIOHID()
         }
-        startOSLeakObserver()
 
         let deadline = Date().addingTimeInterval(max(180.0, voiceSeconds + 120.0))
+        var nextAppCheck = ProcessInfo.processInfo.systemUptime
         while !isStopped && Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+            if source == .btleServerLog {
+                if Self.isSecureInputEnabled() {
+                    print("[probe] 验机期间检测到系统安全输入（Secure Input）已激活，系统按键观测受遮蔽，已作废本轮。")
+                    leakObservationInterrupted = true
+                    stopAll()
+                    break
+                }
+                if ProcessInfo.processInfo.systemUptime >= nextAppCheck {
+                    guard Self.legacyHIDProcessesAbsent() else {
+                        print("[probe] 验机期间检测到 VibeRemote 或旧版探针运行，或无法核验进程，已停止。")
+                        stopAll()
+                        break
+                    }
+                    nextAppCheck = ProcessInfo.processInfo.systemUptime + 1
+                }
+            }
             if allButtonsCounted() && voiceMet() {
                 break
+            }
+        }
+
+        if source == .btleServerLog && !isStopped && allButtonsCounted() && voiceMet() {
+            // Freeze log button counting BEFORE the 1-second cooldown begins so every counted button
+            // has the full post-press OS passthrough observation window, while the log reader stays active
+            // during cooldown to catch EOF, <private>, or trailing unparsed bytes.
+            logAcceptingButtons = false
+            // Continue servicing the active tap after the last trial. This is not an attribution window.
+            let tail = ProcessInfo.processInfo.systemUptime + 1
+            while !isStopped && ProcessInfo.processInfo.systemUptime < tail {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                if Self.isSecureInputEnabled() {
+                    print("[probe] 验机收尾阶段检测到系统安全输入（Secure Input）已激活，已作废本轮。")
+                    leakObservationInterrupted = true
+                    stopAll()
+                    break
+                }
+            }
+            // Run final ps check off the main RunLoop so CGEventTap continues draining callbacks.
+            var finalProcessesAbsent: Bool?
+            if !isStopped {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let absent = Self.legacyHIDProcessesAbsent()
+                    DispatchQueue.main.async { finalProcessesAbsent = absent }
+                }
+                let psDeadline = ProcessInfo.processInfo.systemUptime + 5
+                while !isStopped && finalProcessesAbsent == nil && ProcessInfo.processInfo.systemUptime < psDeadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                    if Self.isSecureInputEnabled() {
+                        print("[probe] 验机最终核验期间检测到系统安全输入（Secure Input）已激活，已作废本轮。")
+                        leakObservationInterrupted = true
+                        stopAll()
+                        break
+                    }
+                }
+                // Drain any pending main-RunLoop tap events before finalizing the observation.
+                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+            }
+            if !isStopped, !logRedacted, leakObservationActive, !leakObservationInterrupted,
+               !Self.isSecureInputEnabled(),
+               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap),
+               logProcess?.isRunning == true,
+               finalProcessesAbsent == true {
+                let preFinalMaskOK = Self.verifyTapMaskActive(expectedMask: expectedLeakTapMask)
+                if !preFinalMaskOK {
+                    tapMaskVerificationFailed = true
+                    leakObservationInterrupted = true
+                    leakObservationActive = false
+                }
+                let activeGen = logGeneration
+                let readerStillValid = logStateQueue.sync { () -> Bool in
+                    self.drainLogPipeLocked(activeGen: activeGen)
+                    self.logReadSource?.cancel()
+                    self.logReadSource = nil
+                    let processRunning = self.logProcess?.isRunning == true
+                    var pipeQuiet = false
+                    if self.logReadFD >= 0 {
+                        var pfd = pollfd(fd: self.logReadFD, events: Int16(POLLIN), revents: 0)
+                        let pollRC = poll(&pfd, 1, 0)
+                        pipeQuiet = (pollRC == 0) && ((pfd.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0)
+                    }
+                    return self.logLineBuffer.canFinalize(
+                        readerInvalidated: self.logReaderInvalidated,
+                        processRunning: processRunning,
+                        pipeQuiet: pipeQuiet
+                    )
+                }
+                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+                let tapMaskStillValid = preFinalMaskOK && CGEvent.tapIsEnabled(tap: tap) && Self.verifyTapMaskActive(expectedMask: expectedLeakTapMask)
+                if !tapMaskStillValid {
+                    tapMaskVerificationFailed = true
+                    leakObservationInterrupted = true
+                    leakObservationActive = false
+                }
+                CGEvent.tapEnable(tap: tap, enable: false)
+                while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
+                if readerStillValid, tapMaskStillValid, !isStopped, !logRedacted, !leakObservationInterrupted,
+                   !Self.isSecureInputEnabled(), logProcess?.isRunning == true {
+                    logPassthroughObservation.finish()
+                }
             }
         }
 
@@ -104,7 +238,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             capturedPCM.append(contentsOf: rem.samples)
             currentVoiceSessionStats.measuredDurationSeconds += Double(rem.samples.count) / Double(max(1, currentSampleRate))
             isVoiceSessionActive = false
-            if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+            if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+               currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                 voiceStats = currentVoiceSessionStats
                 bestVoicePCM = capturedPCM
                 bestVoiceSampleRate = currentSampleRate
@@ -116,7 +251,9 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let iso = ISO8601DateFormatter().string(from: Date())
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         var notes = ["Generated by vibe-remote-probe (--no-output)"]
-        if !leakObservationActive || leakObservationInterrupted {
+        if tapMaskVerificationFailed {
+            notes.append("OS leak CGEventTap event mask verification failed (grant complete Input Monitoring / Accessibility)")
+        } else if !leakObservationActive || leakObservationInterrupted {
             notes.append("OS leak CGEventTap unavailable or interrupted (grant Input Monitoring / Accessibility to observe OS passthrough)")
         }
         var report = QualificationReport(
@@ -128,6 +265,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             maxDroppedFramesAllowed: 5,
             leakObservationVerified: leakObservationActive && !leakObservationInterrupted,
             seizeVerified: (source == .iohid) ? (iohidSeizeConfirmed && !iohidSeizeFailed) : false,
+            logPassthroughObservation: source == .btleServerLog ? logPassthroughObservation : nil,
             fingerprint: fingerprint,
             buttonTrials: buttonStats,
             voiceStats: voiceStats,
@@ -162,6 +300,19 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runInspect() -> Int32 {
+        var lock: HIDObservationLock?
+        var atvvLock: HIDObservationLock?
+        if source == .iohid || shouldParticipateInATVV {
+            guard let acquired = HIDObservationLock.acquire(),
+                  let acquiredATVV = HIDObservationLock.acquireATVVSession(),
+                  Self.legacyHIDProcessesAbsent() else {
+                print("[probe] 其他 VibeRemote 进程正在使用按键或语音会话，或无法取得独占锁。")
+                return 2
+            }
+            lock = acquired
+            atvvLock = acquiredATVV
+        }
+        defer { withExtendedLifetime((lock, atvvLock)) {} }
         print("[probe] 开始 G9N9N 硬件实时诊断 (seconds=\(Int(inspectSeconds)), source=\(source.rawValue), saveWav=\(saveWavPath ?? "nil"), --no-output)")
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
         if source == .iohid {
@@ -178,7 +329,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             capturedPCM.append(contentsOf: rem.samples)
             currentVoiceSessionStats.measuredDurationSeconds += Double(rem.samples.count) / Double(max(1, currentSampleRate))
             isVoiceSessionActive = false
-            if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+            if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+               currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                 voiceStats = currentVoiceSessionStats
                 bestVoicePCM = capturedPCM
                 bestVoiceSampleRate = currentSampleRate
@@ -196,8 +348,12 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             "stream_mode": capabilities.streamMode.rawValue
         ] : NSNull()
 
+        let atvvObserved = shouldParticipateInATVV && (atvvReadyObserved || voiceSessionsSeen > 0)
         let summary: [String: Any] = [
             "inspect": true,
+            "atvv_mode": shouldParticipateInATVV ? "active" : "passive_log_only",
+            "atvv_ready": atvvReadyObserved,
+            "atvv_observed": atvvObserved,
             "iohid_matched": enrolledDeviceKey != nil,
             "iohid_seize_confirmed": iohidSeizeConfirmed,
             "location_id": fingerprint.hidLocationID ?? NSNull(),
@@ -211,8 +367,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             "leak_observer_active": leakObservationActive && !leakObservationInterrupted,
             "hid_reports_seen": hidReportsSeen,
             "buttons_seen": buttonsSeen.sorted(),
-            "voice_sessions_seen": voiceSessionsSeen,
-            "captured_pcm_samples": capturedPCM.count,
+            "voice_sessions_seen": atvvObserved ? voiceSessionsSeen : NSNull(),
+            "captured_pcm_samples": atvvObserved ? capturedPCM.count : NSNull(),
             "saved_wav": savedWavResolvedPath ?? NSNull()
         ]
         if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
@@ -298,8 +454,30 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         voiceStats.frameCount > 0 && voiceStats.measuredDurationSeconds >= voiceSeconds
     }
 
+    private static func isSecureInputEnabled() -> Bool {
+        IsSecureEventInputEnabled()
+    }
+
+    private static func legacyHIDProcessesAbsent() -> Bool {
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/bin/ps")
+        probe.arguments = ["-A", "-o", "pid=", "-o", "comm="]
+        let pipe = Pipe()
+        probe.standardOutput = pipe
+        probe.standardError = FileHandle.nullDevice
+        do { try probe.run() } catch { return false }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        probe.waitUntilExit()
+        guard probe.terminationStatus == 0, let listing = String(data: data, encoding: .utf8) else { return false }
+        return !HIDObservationLock.hasLegacyHIDProcess(in: listing, excluding: getpid())
+    }
+
     private func startOSLeakObserver() {
-        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << 14) // keyDown + NSSystemDefined
+        let observedTypes = source == .btleServerLog
+            ? [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, 14]
+            : [CGEventType.keyDown.rawValue, 14]
+        let mask = observedTypes.reduce(CGEventMask(0)) { $0 | (1 << $1) }
+        expectedLeakTapMask = mask
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         if let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -313,6 +491,9 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     me.leakObservationInterrupted = true
                     me.leakObservationActive = false
                     return Unmanaged.passUnretained(event)
+                }
+                if me.source == .btleServerLog && (type == .keyDown || type == .keyUp || type == .flagsChanged || type.rawValue == 14) {
+                    me.logPassthroughObservation.recordSystemKey()
                 }
                 let now = ProcessInfo.processInfo.systemUptime
                 if (now - me.lastButtonEventAt) < 0.08, !me.activeButtonsForLeakCheck.isEmpty {
@@ -330,11 +511,32 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
-            leakObservationActive = true
-            print("[probe] OS 透传监听已启动 (CGEventTap)")
+            if CGEvent.tapIsEnabled(tap: tap), Self.verifyTapMaskActive(expectedMask: mask) {
+                leakObservationActive = true
+                print("[probe] OS 透传监听已启动 (CGEventTap)")
+            } else {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                leakTap = nil
+                tapMaskVerificationFailed = true
+                leakObservationActive = false
+                print("[probe] OS 透传监听事件掩码不完整（请确认已授予完整输入监控/辅助功能权限）")
+            }
         } else {
             leakObservationActive = false
             print("[probe] OS 透传监听不可用（需授予定向辅助功能/输入监控权限）")
+        }
+    }
+
+    private static func verifyTapMaskActive(expectedMask: CGEventMask) -> Bool {
+        guard expectedMask != 0 else { return false }
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return false }
+        var list = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+        var actualCount: UInt32 = 0
+        guard CGGetEventTapList(count, &list, &actualCount) == .success else { return false }
+        let ownPID = getpid()
+        return list.prefix(Int(actualCount)).contains { info in
+            info.tappingProcess == ownPID && info.enabled && (info.eventsOfInterest & expectedMask) == expectedMask
         }
     }
 
@@ -497,11 +699,80 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
-        var buf = Data()
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let chunk = h.availableData
-            guard let self else { return }
-            if chunk.isEmpty {
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            logStateQueue.sync {
+                logReaderInvalidated = true
+                logReadFD = -1
+            }
+            print("[probe] ERROR: 无法将 log stream 管道设为非阻塞，拒绝启动日志验机")
+            stopAll()
+            return
+        }
+        logStateQueue.sync {
+            logReaderInvalidated = false
+            logLineBuffer.reset()
+            logReadFD = fd
+            let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: logStateQueue)
+            src.setEventHandler { [weak self] in
+                self?.drainLogPipeLocked(activeGen: activeGen)
+            }
+            logReadSource = src
+            src.resume()
+        }
+        do {
+            try proc.run()
+            logProcess = proc
+        } catch {
+            logStateQueue.sync {
+                logReaderInvalidated = true
+                logReadSource?.cancel()
+                logReadSource = nil
+                logReadFD = -1
+            }
+            print("[probe] ERROR: 启动 log stream 失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func drainLogPipeLocked(activeGen: UInt64) {
+        guard logReadFD >= 0, !logReaderInvalidated, let p = logParser else { return }
+        var temp = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = Darwin.read(logReadFD, &temp, temp.count)
+            if n > 0 {
+                for ev in logLineBuffer.append(temp[0..<n], parser: p) {
+                    if case .redactedDetected = ev {
+                        logReaderInvalidated = true
+                        DispatchQueue.main.async {
+                            guard self.logGeneration == activeGen else { return }
+                            self.logRedacted = true
+                            print("[probe] ERROR: 检测到 <private>，请先安装并确认 .mobileconfig 描述文件生效")
+                            self.stopAll()
+                        }
+                        return
+                    }
+                    if case .buttons(_, _, let pressed, _) = ev {
+                        DispatchQueue.main.async {
+                            guard self.logGeneration == activeGen, self.logAcceptingButtons, !self.logRedacted, !self.isStopped else { return }
+                            self.recordButtonSnapshot(pressed)
+                        }
+                    }
+                }
+            } else if n == 0 {
+                logReaderInvalidated = true
+                DispatchQueue.main.async {
+                    if self.logGeneration == activeGen {
+                        self.stopAll()
+                    }
+                }
+                return
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                return
+            } else if errno == EINTR {
+                continue
+            } else {
+                logReaderInvalidated = true
                 DispatchQueue.main.async {
                     if self.logGeneration == activeGen {
                         self.stopAll()
@@ -509,31 +780,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 }
                 return
             }
-            buf.append(chunk)
-            while let nl = buf.firstIndex(of: 0x0A) {
-                let lineData = buf.subdata(in: 0..<nl)
-                buf.removeSubrange(0...nl)
-                guard let line = String(data: lineData, encoding: .utf8),
-                      let ev = p.ingestNDJSONLine(line) else { continue }
-                if case .redactedDetected = ev {
-                    DispatchQueue.main.async {
-                        guard self.logGeneration == activeGen else { return }
-                        self.logRedacted = true
-                        print("[probe] ERROR: 检测到 <private>，请先安装并确认 .mobileconfig 描述文件生效")
-                        self.stopAll()
-                    }
-                    return
-                }
-                if case .buttons(_, _, let pressed, _) = ev {
-                    DispatchQueue.main.async {
-                        guard self.logGeneration == activeGen, !self.logRedacted, !self.isStopped else { return }
-                        self.recordButtonSnapshot(pressed)
-                    }
-                }
-            }
         }
-        try? proc.run()
-        logProcess = proc
     }
 
     private func recordButtonSnapshot(_ pressed: Set<RemoteButton>) {
@@ -595,8 +842,10 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             teardownHIDManager(mgr)
             hidManager = nil
         }
-        if let pipe = logProcess?.standardOutput as? Pipe {
-            pipe.fileHandleForReading.readabilityHandler = nil
+        logStateQueue.sync {
+            logReadSource?.cancel()
+            logReadSource = nil
+            logReadFD = -1
         }
         logProcess?.terminate()
         logProcess = nil
@@ -656,6 +905,13 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         print("[probe] BLE 已连接: \(peripheral.name ?? "G9N9N") UUID=\(peripheral.identifier.uuidString)")
+        txChar = nil
+        capabilitiesReceived = false
+        pendingDeferredCapabilities = nil
+        getCapsSent = false
+        atvvControlSubscribed = false
+        atvvAudioSubscribed = false
+        atvvReadyObserved = false
         peripheral.discoverServices([
             CBUUID(string: ATVVProtocol.serviceUUIDString),
             CBUUID(string: ATVVProtocol.deviceInfoServiceUUIDString)
@@ -687,19 +943,49 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         for c in chars {
             switch c.uuid.uuidString.uppercased() {
             case ATVVProtocol.transmitUUIDString:
-                txChar = c
+                if shouldParticipateInATVV {
+                    txChar = c
+                }
             case ATVVProtocol.audioUUIDString, ATVVProtocol.controlUUIDString:
-                peripheral.setNotifyValue(true, for: c)
+                if shouldParticipateInATVV {
+                    peripheral.setNotifyValue(true, for: c)
+                }
             case ATVVProtocol.firmwareRevisionUUIDString, ATVVProtocol.hardwareRevisionUUIDString, ATVVProtocol.modelNumberUUIDString:
                 peripheral.readValue(for: c)
             default:
                 break
             }
         }
-        if service.uuid.uuidString.uppercased() == ATVVProtocol.serviceUUIDString, let tx = txChar {
-            print("[probe] 发送 ATVV GET_CAPS…")
-            peripheral.writeValue(ATVVProtocol.getCapabilitiesV10, for: tx, type: .withoutResponse)
+        if service.uuid.uuidString.uppercased() == ATVVProtocol.serviceUUIDString {
+            sendGetCapsOnceIfReady(on: peripheral)
         }
+    }
+
+    private func sendGetCapsOnceIfReady(on peripheral: CBPeripheral) {
+        guard shouldParticipateInATVV, atvvControlSubscribed, !getCapsSent, !capabilitiesReceived, let tx = txChar else { return }
+        getCapsSent = true
+        print("[probe] 控制通知已就绪，发送 ATVV GET_CAPS…")
+        peripheral.writeValue(ATVVProtocol.getCapabilitiesV10, for: tx, type: .withoutResponse)
+    }
+
+    private func refreshATVVReadyObserved() {
+        if shouldParticipateInATVV && capabilitiesReceived && atvvControlSubscribed && atvvAudioSubscribed {
+            atvvReadyObserved = true
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, characteristic.isNotifying else { return }
+        switch characteristic.uuid.uuidString.uppercased() {
+        case ATVVProtocol.controlUUIDString:
+            atvvControlSubscribed = true
+            sendGetCapsOnceIfReady(on: peripheral)
+        case ATVVProtocol.audioUUIDString:
+            atvvAudioSubscribed = true
+        default:
+            break
+        }
+        refreshATVVReadyObserved()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -720,11 +1006,21 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         } else if uuid == ATVVProtocol.controlUUIDString, let ev = ATVVControlEvent.parse(data) {
             switch ev {
             case .capabilities(let caps):
+                guard !capabilitiesReceived else {
+                    print("[probe] 忽略重复 ATVV 能力应答，保留当前解码状态")
+                    return
+                }
                 capabilities = caps
                 capabilitiesReceived = true
-                currentSampleRate = caps.sampleRate
-                assembler = ATVVFrameAssembler(frameSize: caps.frameSize, mode: caps.streamMode)
-                print("[probe] ATVV 能力协商完成: version=\(caps.versionString) mode=\(caps.streamMode.rawValue) frameSize=\(caps.frameSize) bytesPerChar=\(caps.bytesPerCharacteristic) sampleRate=\(caps.sampleRate)Hz codec=0x\(String(format: "%02X", caps.selectedCodec))")
+                refreshATVVReadyObserved()
+                if isVoiceSessionActive {
+                    pendingDeferredCapabilities = caps
+                    print("[probe] 录音中途收到首个 ATVV 能力应答，已暂存供下一段录音使用")
+                } else {
+                    currentSampleRate = caps.sampleRate
+                    assembler = ATVVFrameAssembler(frameSize: caps.frameSize, mode: caps.streamMode)
+                    print("[probe] ATVV 能力协商完成: version=\(caps.versionString) mode=\(caps.streamMode.rawValue) frameSize=\(caps.frameSize) bytesPerChar=\(caps.bytesPerCharacteristic) sampleRate=\(caps.sampleRate)Hz codec=0x\(String(format: "%02X", caps.selectedCodec))")
+                }
             case .startSearch:
                 if isVoiceSessionActive {
                     print("[probe] 忽略随附 START_SEARCH（HTT 语音流已激活）")
@@ -737,6 +1033,11 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     print("[probe] 忽略重复 AUDIO_START（当前语音流保持活跃）")
                     return
                 }
+                if let deferred = pendingDeferredCapabilities {
+                    pendingDeferredCapabilities = nil
+                    assembler = ATVVFrameAssembler(frameSize: deferred.frameSize, mode: deferred.streamMode)
+                }
+                currentVoiceSessionUsedNegotiatedCaps = capabilitiesReceived
                 voiceStartedAt = CFAbsoluteTimeGetCurrent()
                 isVoiceSessionActive = true
                 voiceSessionsSeen += 1
@@ -744,7 +1045,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 currentSampleRate = ATVVCapabilities.sampleRate(forVersion: capabilities.version, codec: codec)
                 assembler.reset()
                 capturedPCM.removeAll(keepingCapacity: true)
-                print("[probe] 语音流已开启 (sessionID=\(sessionID), reason=\(reason), codec=0x\(String(format: "%02X", codec)), sampleRate=\(currentSampleRate)Hz)")
+                print("[probe] 语音流已开启 (sessionID=\(sessionID), reason=\(reason), codec=0x\(String(format: "%02X", codec)), sampleRate=\(currentSampleRate)Hz, negotiated=\(currentVoiceSessionUsedNegotiatedCaps))")
             case .audioSync(_, let seq, let prev, let stepIdx):
                 guard isVoiceSessionActive else { return }
                 assembler.applySync(sequenceNumber: seq, prevSample: prev, stepIndex: stepIdx)
@@ -758,8 +1059,14 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 currentVoiceSessionStats.frameCount = assembler.decodedFrameCount
                 currentVoiceSessionStats.droppedFrames = assembler.totalDroppedFrames
                 currentVoiceSessionStats.stopReason = "remote_stop_\(r)"
+                if let deferred = pendingDeferredCapabilities {
+                    pendingDeferredCapabilities = nil
+                    currentSampleRate = deferred.sampleRate
+                    assembler = ATVVFrameAssembler(frameSize: deferred.frameSize, mode: deferred.streamMode)
+                }
                 var becameBest = false
-                if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+                if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+                   currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                     voiceStats = currentVoiceSessionStats
                     bestVoicePCM = capturedPCM
                     bestVoiceSampleRate = currentSampleRate
@@ -792,7 +1099,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             currentVoiceSessionStats.frameCount = assembler.decodedFrameCount
             currentVoiceSessionStats.droppedFrames = assembler.totalDroppedFrames
             currentVoiceSessionStats.measuredDurationSeconds += Double(frames.reduce(0) { $0 + $1.samples.count }) / Double(max(1, currentSampleRate))
-            if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+            if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+               currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                 voiceStats = currentVoiceSessionStats
                 bestVoicePCM = capturedPCM
                 bestVoiceSampleRate = currentSampleRate
@@ -930,6 +1238,7 @@ enum VibeRemoteProbeCLI {
         print("""
         Usage:
           vibe-remote-probe inspect --seconds 15 [--source <iohid|btle-log>] [--save-wav <path>]
+            (Note: `inspect --source btle-log` without `--save-wav` is passive log-only and does not observe ATVV voice.)
           vibe-remote-probe qualify --no-output --source <iohid|btle-log> [--button-trials 3] [--voice-seconds 5] [--save-wav <path>] --json <path>
           vibe-remote-probe validate <qualification-json-path>
           vibe-remote-probe replay-log <peripheral-uuid> <ndjson-file>

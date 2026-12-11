@@ -1488,6 +1488,39 @@ class HomeDevicesController:
             return {"id": tid, "name": str(cfg.get("name") or tid), "kind": "mac"}
         raise DeviceError(f"未知遥控目标：{target_id}")
 
+    def _handle_local_betterdisplay_volume(self, op: str, output_name: str | None = None) -> dict[str, Any]:
+        if op not in ("volume_up", "volume_down", "mute"):
+            raise DeviceError(f"不支持的本机 BetterDisplay 音量操作：{op}")
+        hint = (output_name or "").strip().lower()
+        if not hint:
+            raise DeviceError("无法识别当前音频输出名称，已取消 BetterDisplay 音量调节")
+        computers = self.config.get("computers") or {}
+        matches: list[tuple[str, str]] = []
+        for comp_id, cfg in computers.items():
+            if str(cfg.get("backend") or "local").lower() != "local":
+                continue
+            disp = self.mac_backend._bd_volume_display(cfg)
+            if not disp:
+                continue
+            aliases = [disp.lower()]
+            raw_aliases = cfg.get("volume_output_aliases")
+            if isinstance(raw_aliases, list):
+                for a in raw_aliases:
+                    s = str(a or "").strip().lower()
+                    if s:
+                        aliases.append(s)
+            if hint in aliases:
+                matches.append((str(cfg.get("name") or comp_id), disp))
+        if not matches:
+            raise DeviceError(f"当前音频输出「{output_name}」未精确匹配本机配置的 BetterDisplay 显示器（volume_display）")
+        if len(matches) > 1:
+            raise DeviceError(f"当前音频输出「{output_name}」命中多个本机 BetterDisplay 配置，请检查 devices.json")
+        chosen = matches[0]
+        try:
+            return self.mac_backend.execute_betterdisplay_volume(chosen[0], chosen[1], op)
+        except FleetError as exc:
+            raise DeviceError(exc.speech) from exc
+
     def execute_action(
         self,
         target: str,
@@ -1502,6 +1535,8 @@ class HomeDevicesController:
         field: str | None = None,
         submit: bool = False,
     ) -> dict[str, Any]:
+        if target == "__local_betterdisplay__":
+            return self._handle_local_betterdisplay_volume(op, output_name=text)
         if target == "control_target":
             if op != "switch":
                 raise DeviceError(f"不支持目标操作：{op}")

@@ -2,18 +2,25 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRATCH_PATH="/tmp/vibe-remote-build"
-STAGE_DIR="/tmp/vibe-remote-stage"
+ROOT_HASH="$(printf '%s' "${ROOT_DIR}" | /usr/bin/shasum -a 256 | cut -c1-12)"
+SCRATCH_PATH="/tmp/vibe-remote-build-${ROOT_HASH}"
+STAGE_DIR="$(mktemp -d /tmp/vibe-remote-stage.XXXXXX)"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_DEST="${HOME}/Applications/VibeRemote.app"
 BUNDLE_ID="${VIBE_REMOTE_BUNDLE_ID:-com.viberemote.app}"
 CONFIG="release"
+STAGE_ONLY=0
+trap 'if [[ "${STAGE_ONLY}" != "1" ]]; then rm -rf "${STAGE_DIR}"; fi' EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --configuration)
       CONFIG="$2"
       shift 2
+      ;;
+    --stage-only)
+      STAGE_ONLY=1
+      shift
       ;;
     *)
       echo "Unknown option: $1" >&2
@@ -28,7 +35,6 @@ swift build --package-path "${ROOT_DIR}" --scratch-path "${SCRATCH_PATH}" -c "${
 BIN_DIR="$(swift build --package-path "${ROOT_DIR}" --scratch-path "${SCRATCH_PATH}" -c "${CONFIG}" --show-bin-path)"
 
 # Stage and sign outside iCloud Desktop so FileProvider does not inject com.apple.FinderInfo detritus
-rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/VibeRemote.app/Contents/MacOS" \
   "${STAGE_DIR}/VibeRemote.app/Contents/Resources/worker" \
   "${STAGE_DIR}/VibeRemote.app/Contents/Resources/integrations" \
@@ -62,9 +68,9 @@ cat > "${STAGE_DIR}/VibeRemote.app/Contents/Info.plist" <<PLIST
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
@@ -124,6 +130,12 @@ codesign --force --deep --sign "${IDENTITY}" "${STAGE_DIR}/VibeRemote.app"
 codesign --verify --deep --strict "${STAGE_DIR}/VibeRemote.app"
 codesign --force --sign "${IDENTITY}" "${STAGE_DIR}/vibe-remote-probe"
 codesign --verify --strict "${STAGE_DIR}/vibe-remote-probe"
+
+if [[ "$STAGE_ONLY" == 1 ]]; then
+    echo "[package] Signed stage ready: ${STAGE_DIR}/VibeRemote.app"
+    echo "[package] Signed stage probe: ${STAGE_DIR}/vibe-remote-probe"
+    exit 0
+fi
 
 # Install app bundle to ~/Applications (outside iCloud Desktop) and standalone probe CLI to dist/
 mkdir -p "${HOME}/Applications"

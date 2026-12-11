@@ -16,6 +16,9 @@ public final class VibeRemoteAppDelegate: NSObject,
     private let asrClient = ASRWorkerClient()
     private let injector = TextInjector()
     private let ipcServer = ApprovalIPCServer()
+    // Delivery records a complete command frame sent to the separate home daemon.
+    private var remoteVoiceRequests: [UUID: HomeVoiceDelivery] = [:]
+    private var remoteVoiceLogGenerations: [UUID: UInt64] = [:]
     private let homeVoice = HomeVoiceClient()
     private let codexVoice = CodexVoiceClient()
     private let deviceControl = DeviceControlClient()
@@ -71,7 +74,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         policy.deviceControlAvailable = true
         policy.powerButtonControlsDevice = true
         let savedWorkModeRaw = UserDefaults.standard.string(forKey: Self.workModePrefKey)
-        let initialWorkMode = savedWorkModeRaw.flatMap(RemoteWorkMode.init(rawValue:)) ?? .auto
+        let initialWorkMode = RemoteWorkMode.explicitPreference(savedWorkModeRaw)
         policy.workMode = initialWorkMode
         lastPersistedWorkMode = initialWorkMode
         loadQualificationIfPresent()
@@ -80,11 +83,19 @@ public final class VibeRemoteAppDelegate: NSObject,
         setupMenuBar()
 
         bleManager.delegate = self
+        bleManager.onBLELinkDownOnQueue = { [weak self] in
+            guard let self else { return }
+            if let stoppedGen = self.logMonitor.stopForDisconnect() {
+                DispatchQueue.main.async { [weak self] in
+                    self?.cancelLogOriginatedWork(through: stoppedGen)
+                }
+            }
+        }
         hidMonitor.delegate = self
         logMonitor.delegate = self
 
         startNativeHIDMonitorIfQualified()
-        bleManager.start()
+        startBLEManagerIfATVVLockAvailable()
         asrClient.warmup()
         logEvent("startup tier=\(policy.qualificationTier.rawValue) workMode=\(policy.workMode.rawValue) aiBackend=\(shouldUseCodexAsDefaultAI ? "codex" : "homevoice") homeVoice=\(policy.homeVoiceAvailable) ax=\(policy.accessibilityTrusted)")
 
@@ -125,13 +136,135 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
         ipcServer.stop()
         codexVoice.cancelPendingAsks()
-        logMonitor.stop()
+        let stoppedGen = logMonitor.stop()
+        cancelLogOriginatedWork(through: stoppedGen)
         hidMonitor.stop()
-        bleManager.stop()
+        bleManager.stopSyncAndReleaseSessionLock()
+        bleHasSessionLock = false
+        pendingBLEStartRetry = false
         asrClient.stop()
     }
 
+    private var logQualification: QualificationReport?
+    private var logProfileCheckGeneration: UInt64 = 0
+    private var logOptInEpoch: UInt64 = 0
+    private var inFlightProfileCheckKey: (bleGen: UInt64, optInEpoch: UInt64)?
+    private var deniedProfileCheckKey: (bleGen: UInt64, optInEpoch: UInt64)?
+    private var pendingNativeHIDRetry = false
+    private var bleHasSessionLock = false
+    private var pendingBLEStartRetry = false
+
+    private func scheduleAsyncLogMonitorStart(bleGen: UInt64, uuid: String) {
+        let key = (bleGen: bleGen, optInEpoch: logOptInEpoch)
+        if let inflight = inFlightProfileCheckKey, inflight == key { return }
+        if let denied = deniedProfileCheckKey, denied == key { return }
+        inFlightProfileCheckKey = key
+        logProfileCheckGeneration &+= 1
+        let checkGen = logProfileCheckGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let installed = BTLEServerLogMonitor.isLoggingProfileInstalled()
+            DispatchQueue.main.async {
+                guard let self, self.logProfileCheckGeneration == checkGen else { return }
+                self.inFlightProfileCheckKey = nil
+                guard self.policy.logRecoveryLayerBOptIn,
+                      let report = self.logQualification else {
+                    self.policy.qualificationTier = .voiceOnly
+                    self.rebuildMenu()
+                    return
+                }
+                guard installed else {
+                    self.deniedProfileCheckKey = key
+                    self.policy.qualificationTier = .voiceOnly
+                    self.rebuildMenu()
+                    return
+                }
+                let os = ProcessInfo.processInfo.operatingSystemVersionString
+                let started = self.bleManager.performIfConnected(expectedGeneration: bleGen) { live in
+                    guard report.matchesLogReplayEnvironment(osVersion: os, live: live),
+                          live.peripheralUUID == uuid else {
+                        return false
+                    }
+                    if !self.logMonitor.isRunning {
+                        return self.logMonitor.start(enrolledPeripheralUUID: uuid, preverifiedProfileInstalled: true)
+                    }
+                    return true
+                }
+                if started {
+                    self.clearLogSourceHoldState()
+                    self.policy.qualificationTier = self.logMonitor.isRunning ? .logCompatibility : .voiceOnly
+                } else {
+                    self.policy.qualificationTier = .voiceOnly
+                }
+                self.rebuildMenu()
+            }
+        }
+    }
+
+    private func startBLEManagerIfATVVLockAvailable() {
+        if !bleHasSessionLock {
+            guard let lock = HIDObservationLock.acquireATVVSession() else {
+                pendingBLEStartRetry = true
+                statusText = "等待探针释放蓝牙语音会话锁…"
+                return
+            }
+            bleHasSessionLock = true
+            pendingBLEStartRetry = false
+            bleManager.start(sessionLock: lock)
+            return
+        }
+        pendingBLEStartRetry = false
+        bleManager.start()
+    }
+
+    private func cancelLogOriginatedWork(through maxGeneration: UInt64) {
+        clearLogSourceHoldState()
+        guard maxGeneration > 0 else { return }
+        deviceControl.cancelLogWork(through: maxGeneration)
+        codexVoice.cancelLogWork(through: maxGeneration)
+        let logVoiceIDs = remoteVoiceLogGenerations.compactMap { (id, gen) -> UUID? in
+            gen <= maxGeneration ? id : nil
+        }
+        for id in logVoiceIDs {
+            remoteVoiceRequests.removeValue(forKey: id)
+            remoteVoiceLogGenerations.removeValue(forKey: id)
+        }
+        if !logVoiceIDs.isEmpty {
+            homeVoice.cancelLogWork(through: maxGeneration)
+        }
+    }
+
+    private func refreshLogMonitor() {
+        guard let report = logQualification else { return }
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        if policy.logRecoveryLayerBOptIn,
+           let (live, bleGen) = bleManager.connectedFingerprintWithGeneration(),
+           report.matchesLogReplayEnvironment(osVersion: os, live: live),
+           let uuid = live.peripheralUUID {
+            if logMonitor.isRunning {
+                policy.qualificationTier = .logCompatibility
+                return
+            }
+            policy.qualificationTier = .voiceOnly
+            scheduleAsyncLogMonitorStart(bleGen: bleGen, uuid: uuid)
+        } else {
+            logProfileCheckGeneration &+= 1
+            inFlightProfileCheckKey = nil
+            _ = logMonitor.stopForDisconnect()
+            cancelLogOriginatedWork(through: logMonitor.lastStoppedGeneration)
+            policy.qualificationTier = .voiceOnly
+        }
+    }
+
     private func loadQualificationIfPresent() {
+        logQualification = nil
+        logProfileCheckGeneration &+= 1
+        inFlightProfileCheckKey = nil
+        deniedProfileCheckKey = nil
+        pendingNativeHIDRetry = false
+        if logMonitor.isRunning {
+            let stoppedGen = logMonitor.stop()
+            cancelLogOriginatedWork(through: stoppedGen)
+        }
         let url = URL(fileURLWithPath: lastQualificationPath)
         guard let data = try? Data(contentsOf: url),
               let report = try? JSONDecoder().decode(QualificationReport.self, from: data) else {
@@ -142,7 +275,12 @@ public final class VibeRemoteAppDelegate: NSObject,
             return
         }
         let validation = QualificationReport.validate(report)
-        policy.qualificationTier = validation.tier
+        if validation.tier == .logCompatibility {
+            logQualification = report
+            policy.qualificationTier = .voiceOnly
+        } else {
+            policy.qualificationTier = validation.tier
+        }
         if validation.passedFullQualification {
             enrolledPeripheralUUID = report.fingerprint.peripheralUUID
             hidMonitor.enrolledLocationID = (validation.tier == .native) ? report.fingerprint.hidLocationID : nil
@@ -152,6 +290,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             hidMonitor.enrolledLocationID = nil
             bleManager.configure(targetPeripheralUUID: enrolledPeripheralUUID)
         }
+        refreshLogMonitor()
     }
 
     private func startNativeHIDMonitorIfQualified() {
@@ -159,7 +298,37 @@ public final class VibeRemoteAppDelegate: NSObject,
         if !hidMonitor.start() || !hidMonitor.isSeizeRequested {
             hidMonitor.stop()
             policy.qualificationTier = .voiceOnly
+            pendingNativeHIDRetry = (hidMonitor.enrolledLocationID != nil)
             hud.refresh(policy: policy, toast: "未能独占接管 HID，已降级为仅语音模式")
+        } else {
+            pendingNativeHIDRetry = !hidMonitor.isSeized
+        }
+    }
+
+    private func retryNativeHIDMonitorIfPending() {
+        guard pendingNativeHIDRetry, hidMonitor.enrolledLocationID != nil else {
+            return
+        }
+        if hidMonitor.isSeizeRequested {
+            if hidMonitor.isSeized {
+                pendingNativeHIDRetry = false
+                policy.qualificationTier = .native
+                hud.refresh(policy: policy, toast: "✓ 原生 HID 独占接管已恢复")
+                rebuildMenu()
+            }
+            return
+        }
+        guard policy.qualificationTier == .voiceOnly else { return }
+        if hidMonitor.start() && hidMonitor.isSeizeRequested {
+            // Keep .voiceOnly until the enrolled device is actually confirmed seized in hidDidMatchDevice.
+            if hidMonitor.isSeized {
+                pendingNativeHIDRetry = false
+                policy.qualificationTier = .native
+                hud.refresh(policy: policy, toast: "✓ 原生 HID 独占接管已恢复")
+                rebuildMenu()
+            }
+        } else {
+            hidMonitor.stop()
         }
     }
 
@@ -181,7 +350,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         menu.addItem(NSMenuItem(title: "HID 接管：\(hidDesc)", action: nil, keyEquivalent: ""))
         policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
         let aiEngineTitle = shouldUseCodexAsDefaultAI
-            ? "AI 引擎：Codex CLI（已找到 ✓）"
+            ? "AI 引擎：Codex CLI（\(codexVoice.isAvailable ? "已找到 ✓" : "未找到")）"
             : "AI 引擎：家庭语音助理（\(policy.homeVoiceAvailable ? "已连接 ✓" : "未运行")）"
         menu.addItem(NSMenuItem(title: aiEngineTitle, action: nil, keyEquivalent: ""))
         let axOK = injector.hasAccessibilityPermission(prompt: false)
@@ -200,13 +369,16 @@ public final class VibeRemoteAppDelegate: NSObject,
 
         let workTitle: String
         switch policy.workMode {
-        case .auto: workTitle = "联动模式：💻+🏠 智能联动（点击切随时控机）"
-        case .homeVoice: workTitle = "联动模式：🏠 随时控机（家庭语音 · 点击切仅编程）"
-        case .codingOnly: workTitle = "联动模式：💻 仅编程（点击切智能联动）"
+        case .auto, .codingOnly: workTitle = "语音：✍️ 只听写（点击切换问答／控机）"
+        case .homeVoice: workTitle = "语音：🗣 问答／控机（点击切换只听写）"
         }
         let workItem = NSMenuItem(title: workTitle, action: #selector(cycleWorkMode), keyEquivalent: "")
         workItem.target = self
         menu.addItem(workItem)
+        let stopVoice = NSMenuItem(title: "停止当前语音", action: #selector(stopVoiceFromMenu), keyEquivalent: "")
+        stopVoice.target = self
+        menu.addItem(stopVoice)
+
 
         let targetMenuItem = NSMenuItem(title: "🎯 遥控目标：\(policy.activeControlTarget.displayName)", action: nil, keyEquivalent: "")
         let targetSubmenu = NSMenu()
@@ -287,9 +459,9 @@ public final class VibeRemoteAppDelegate: NSObject,
         } else if case .device(_, _, let devKind) = policy.activeControlTarget {
             statusItem?.button?.title = (devKind == "mac") ? "💻" : "📱"
         } else if policy.workMode == .homeVoice {
-            statusItem?.button?.title = "🏠"
+            statusItem?.button?.title = "🗣"
         } else {
-            statusItem?.button?.title = "🎙"
+            statusItem?.button?.title = "✍️"
         }
     }
 
@@ -328,13 +500,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     @objc private func cycleWorkMode() {
-        let nextMode: RemoteWorkMode
-        switch policy.workMode {
-        case .auto: nextMode = .homeVoice
-        case .homeVoice: nextMode = .codingOnly
-        case .codingOnly: nextMode = .auto
-        }
-        applyEffects(policy.setWorkMode(nextMode).effects)
+        applyEffects(policy.setWorkMode(policy.workMode.otherExplicitMode).effects)
     }
 
     @objc private func selectControlTarget(_ sender: NSMenuItem) {
@@ -353,6 +519,19 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     @objc private func toggleLogRecoveryOptIn() {
         policy.logRecoveryLayerBOptIn.toggle()
+        logOptInEpoch &+= 1
+        inFlightProfileCheckKey = nil
+        deniedProfileCheckKey = nil
+        if !policy.logRecoveryLayerBOptIn {
+            logProfileCheckGeneration &+= 1
+            let revokedGen = logMonitor.stopForOptOut()
+            cancelLogOriginatedWork(through: revokedGen)
+            if logQualification != nil {
+                policy.qualificationTier = .voiceOnly
+            }
+        } else {
+            refreshLogMonitor()
+        }
         rebuildMenu()
     }
 
@@ -388,16 +567,22 @@ public final class VibeRemoteAppDelegate: NSObject,
         rebuildMenu()
     }
 
+    @objc private func stopVoiceFromMenu() {
+        policy.hasInFlightRemoteVoice = !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork
+        guard policy.canInterruptVoice else {
+            hud.refresh(policy: policy, toast: "当前没有进行中的语音请求")
+            return
+        }
+        applyEffects(policy.interruptVoice().effects)
+    }
+
     @objc private func showStatusFromMenu() {
         showStatusHUD(prefix: "VibeRemote 运行中")
     }
 
     private var shouldUseCodexAsDefaultAI: Bool {
         let override = ProcessInfo.processInfo.environment["VIBE_REMOTE_AI_BACKEND"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if override == "homevoice" {
-            return false
-        }
-        return codexVoice.isAvailable
+        return override != "homevoice"
     }
 
     @objc private func resetCodexVoiceHistory() {
@@ -431,15 +616,16 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     @objc private func reloadQualification() {
         hidMonitor.stop()
-        logMonitor.stop()
-        bleManager.stop()
+        let stoppedGen = logMonitor.stop()
+        cancelLogOriginatedWork(through: stoppedGen)
+        bleManager.stop(releaseSessionLock: false)
         let resetRes = policy.invalidateInputStateOnEnrollmentChange()
         applyEffects(resetRes.effects)
         batteryLevel = nil
         statusText = "正在重新读取验收报告…"
         loadQualificationIfPresent()
         startNativeHIDMonitorIfQualified()
-        bleManager.start()
+        startBLEManagerIfATVVLockAvailable()
         rebuildMenu()
     }
 
@@ -489,14 +675,34 @@ public final class VibeRemoteAppDelegate: NSObject,
         if tickCount % 10 == 0 {
             syncForegroundTarget()
         }
+        if tickCount % 40 == 0 {
+            retryNativeHIDMonitorIfPending()
+            if pendingBLEStartRetry {
+                startBLEManagerIfATVVLockAvailable()
+            }
+        }
         // Always expire stale modes BEFORE routing gesture ticks
         let policyRes = policy.tick()
         applyEffects(policyRes.effects)
         syncGestureRepeatEnabled()
+        let logTier = policy.qualificationTier == .logCompatibility
+        let logGeneration = logTier ? logMonitor.activeGeneration : nil
+        if logTier && logGeneration == nil { clearLogSourceHoldState() }
         let gestureEvents = gestureFSM.tick()
+        let gate = makeLogGestureGate()
+        var logInvalidated = false
         for ev in gestureEvents {
-            let res = policy.handleGesture(ev)
-            applyEffects(res.effects)
+            syncInFlightRemoteVoiceState()
+            if ev.source == .btleServerLog {
+                if logInvalidated { continue }
+                guard let effects = gate.dispatch(ev, isLogTier: logTier, expectedGeneration: logGeneration, commit: evaluateGestureWithPin) else {
+                    logInvalidated = true
+                    continue
+                }
+                commitGestureEffects(effects, logGeneration: logGeneration)
+                continue
+            }
+            handleGestureWithPin(ev)
         }
         if case .approval(let req) = policy.overlay {
             let rem = max(0, Int(ceil(req.expiresAt - ProcessInfo.processInfo.systemUptime)))
@@ -506,11 +712,49 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
     }
 
-    private func applyEffects(_ effects: [PolicyEffect]) {
+    private func applyEffects(_ effects: [PolicyEffect], logGeneration: UInt64? = nil) {
         var latestToast: String?
         var shouldUpdateHUD = false
         var suppressedOptimisticToastPrefix: String?
         var suppressVoiceOptionToast = false
+        func logStillActive() -> Bool {
+            guard let logGeneration else { return true }
+            if policy.qualificationTier == .logCompatibility && logMonitor.isActive(generation: logGeneration) {
+                return true
+            }
+            clearLogSourceHoldState()
+            return false
+        }
+        func runLogGated(_ body: () -> Void) -> Bool {
+            guard let logGeneration else {
+                body()
+                return true
+            }
+            guard policy.qualificationTier == .logCompatibility,
+                  logMonitor.performIfActive(expectedGeneration: logGeneration, body) != nil else {
+                clearLogSourceHoldState()
+                return false
+            }
+            return true
+        }
+        func makeLogLaunchGate() -> (@Sendable (@escaping () -> Bool) -> Bool)? {
+            guard let logGeneration else { return nil }
+            let monitor = self.logMonitor
+            return { launch in
+                monitor.performIfActive(expectedGeneration: logGeneration, launch) ?? false
+            }
+        }
+        func makeLogWriteGate() -> (@Sendable (@escaping () -> Int) -> Int?)? {
+            guard let logGeneration else { return nil }
+            let monitor = self.logMonitor
+            return { write in
+                monitor.performIfActive(expectedGeneration: logGeneration, write)
+            }
+        }
+        func isLogResultStillValid() -> Bool {
+            guard let logGeneration else { return true }
+            return self.policy.qualificationTier == .logCompatibility && self.logMonitor.isActive(generation: logGeneration)
+        }
         for eff in effects {
             switch eff {
             case .invalidateActiveGestures:
@@ -595,31 +839,40 @@ public final class VibeRemoteAppDelegate: NSObject,
                     }
                 }
             case .insertDraft(let token, let text, let target):
+                guard logStillActive() else { break }
                 let profile = policy.catalog[target.bundleID]
                 guard target.isEditableTextFocus || target.isTerminalInput else {
                     let confirm = policy.confirmDraftInserted(token: token, verifiedAXInsertion: false, pastedUnconfirmed: false)
-                    applyEffects(confirm.effects)
+                    applyEffects(confirm.effects, logGeneration: logGeneration)
                     continue
                 }
-                let outcome = injector.insertDraft(
-                    text,
-                    expectedTarget: target,
-                    profile: profile,
-                    pinKey: activeVoiceSessionIDForInsert,
-                    saveDraftPinKey: token
-                )
+                var outcome: DraftInsertionOutcome = .failed
+                guard runLogGated({
+                    outcome = injector.insertDraft(
+                        text,
+                        expectedTarget: target,
+                        profile: profile,
+                        pinKey: activeVoiceSessionIDForInsert,
+                        saveDraftPinKey: token
+                    )
+                }) else { break }
                 let confirm = policy.confirmDraftInserted(
                     token: token,
                     verifiedAXInsertion: outcome == .confirmedAX,
                     pastedUnconfirmed: outcome == .pastedUnconfirmed
                 )
-                applyEffects(confirm.effects)
+                applyEffects(confirm.effects, logGeneration: logGeneration)
             case .sendConfirmReturn(let target):
+                guard logStillActive() else { break }
                 let pinKey = activeVoiceSessionIDForInsert ?? "direct-ok"
                 let pinOK = injector.verifyPinnedElement(forKey: pinKey, expectedTarget: target, consume: true)
                 // In option mode the confirmation must also land on the control the mode began on.
                 let optionKey = optionModePinned ? Self.optionPinKey : nil
-                let ok = pinOK && injector.execute(eff, catalog: policy.catalog, pinnedKey: optionKey)
+                var ok = false
+                if !runLogGated({ ok = pinOK && injector.execute(eff, catalog: policy.catalog, pinnedKey: optionKey) }) {
+                    injector.unpinElement(forKey: pinKey)
+                    break
+                }
                 logEvent("sendConfirmReturn target=\(target.bundleID) pid=\(target.pid) pinOK=\(pinOK) ok=\(ok)")
                 let name = policy.catalog[target.bundleID]?.displayName ?? (target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName)
                 latestToast = ok
@@ -627,9 +880,11 @@ public final class VibeRemoteAppDelegate: NSObject,
                     : "⚠️ 目标控件已变化或无法绑定，已取消批准确认"
                 shouldUpdateHUD = true
             case .sendReturn(let target):
+                guard logStillActive() else { break }
                 let name = policy.catalog[target.bundleID]?.displayName ?? (target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName)
                 if let draftTok = policy.consumeLastCommittedDraftToken() {
-                    let ok = injector.executeDraftReturn(target: target, draftToken: draftTok)
+                    var ok = false
+                    guard runLogGated({ ok = injector.executeDraftReturn(target: target, draftToken: draftTok) }) else { break }
                     logEvent("sendDraftReturn target=\(target.bundleID) ok=\(ok)")
                     latestToast = ok
                         ? "⏎ 已发送 → \(name)"
@@ -638,8 +893,11 @@ public final class VibeRemoteAppDelegate: NSObject,
                 } else {
                     let pinOK = !optionModePinned
                         || injector.verifyPinnedElement(forKey: Self.optionPinKey, expectedTarget: target, consume: false)
-                    let ok = pinOK && injector.execute(eff, catalog: policy.catalog,
+                    var ok = false
+                    guard runLogGated({
+                        ok = pinOK && injector.execute(eff, catalog: policy.catalog,
                                                        pinnedKey: optionModePinned ? Self.optionPinKey : nil)
+                    }) else { break }
                     logEvent("sendReturn target=\(target.bundleID) optionPinOK=\(pinOK) ok=\(ok)")
                     latestToast = ok
                         ? "⏎ 已确认 → \(name)"
@@ -647,7 +905,9 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                 }
             case .sendCtrlC(let target):
-                let ok = injector.execute(eff, catalog: policy.catalog)
+                guard logStillActive() else { break }
+                var ok = false
+                guard runLogGated({ ok = injector.execute(eff, catalog: policy.catalog) }) else { break }
                 logEvent("sendCtrlC target=\(target.bundleID) pid=\(target.pid) ok=\(ok)")
                 if !ok {
                     suppressedOptimisticToastPrefix = "⌃C 中断"
@@ -655,6 +915,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                 }
             case .sendEscape(let target), .arrowKey(_, let target), .navKey(_, let target):
+                guard logStillActive() else { break }
                 if let voiceSID = activeVoiceSessionIDForInsert,
                    !injector.verifyPinnedElement(forKey: voiceSID, expectedTarget: target, consume: false) {
                     logEvent("voice option skipped due to pinned AX element mismatch target=\(target.bundleID)")
@@ -671,8 +932,11 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                     continue
                 }
-                let sent = injector.execute(eff, catalog: policy.catalog,
+                var sent = false
+                guard runLogGated({
+                    sent = injector.execute(eff, catalog: policy.catalog,
                                             pinnedKey: optionModePinned ? Self.optionPinKey : nil)
+                }) else { break }
                 if !sent {
                     // Report the real result: the toast that follows must not claim the key went out.
                     logEvent("option key not sent target=\(target.bundleID) pid=\(target.pid)")
@@ -681,36 +945,67 @@ public final class VibeRemoteAppDelegate: NSObject,
                     shouldUpdateHUD = true
                 }
             case .scroll, .switchApp:
-                _ = injector.execute(eff, catalog: policy.catalog)
+                guard logStillActive() else { break }
+                _ = runLogGated { _ = injector.execute(eff, catalog: policy.catalog) }
             case .cancelPendingHomeVoice:
+                remoteVoiceRequests.removeAll()
+                remoteVoiceLogGenerations.removeAll()
                 homeVoice.cancelPendingAsks()
                 codexVoice.cancelPendingAsks()
+            case .interruptRemoteVoice(let resetASR):
+                if resetASR { asrClient.stop() }
+                homeVoice.cancelPendingAsks(voiceOnly: true)
+                let wasHomeBackend = remoteVoiceRequests.values.contains { $0.wasSent }
+                remoteVoiceRequests.removeAll()
+                remoteVoiceLogGenerations.removeAll()
+                codexVoice.cancelPendingAsks()
+                deviceControl.invalidateVoiceWork()
+                latestToast = wasHomeBackend
+                    ? "⚠️ 已丢弃本机回复；家庭语音服务不支持停止正在执行的指令"
+                    : "⏹ 已请求停止语音；已经完成的动作不会撤销"
+                shouldUpdateHUD = true
             case .cancelPendingDeviceControl:
                 deviceControl.invalidatePendingWork()
             case .deviceControl(let command, let title):
+                guard logStillActive() else { break }
                 let capturedGen = policy.targetGeneration
                 if command.hasPrefix("iphone:") {
                     let op = String(command.dropFirst("iphone:".count))
                     let fastOps = Set(["up", "down", "left", "right", "scroll_up", "scroll_down", "swipe_left", "swipe_right", "tap", "ok", "home", "recents", "spotlight", "back"])
                     if fastOps.contains(op) {
-                        let ok = injector.executeIPhoneMirrorGesture(op: op) { [weak self] in
-                            guard let self else { return true }
-                            return !self.policy.armed
-                                || self.policy.secureInputActive
-                                || self.policy.targetGeneration != capturedGen
-                                || self.policy.overlay != .none
-                        }
+                        let ok = injector.executeIPhoneMirrorGesture(
+                            op: op,
+                            shouldAbort: { [weak self] in
+                                guard let self else { return true }
+                                if let logGeneration,
+                                   (self.policy.qualificationTier != .logCompatibility || !self.logMonitor.isActive(generation: logGeneration)) {
+                                    return true
+                                }
+                                return !self.policy.armed
+                                    || self.policy.secureInputActive
+                                    || self.policy.targetGeneration != capturedGen
+                                    || self.policy.overlay != .none
+                            },
+                            commitPost: logGeneration.map { gen in
+                                { [weak self] post in
+                                    guard let self, self.policy.qualificationTier == .logCompatibility else { return false }
+                                    return self.logMonitor.performIfActive(expectedGeneration: gen, post) ?? false
+                                }
+                            }
+                        )
                         logEvent("deviceControl fast_iphone op=\(op) ok=\(ok)")
-                        guard policy.targetGeneration == capturedGen, policy.armed, policy.overlay == .none else { break }
+                        guard policy.targetGeneration == capturedGen, policy.armed, policy.overlay == .none, logStillActive() else { break }
                         latestToast = ok ? "📱 \(title)" : "⚠️ 请先打开并将 iPhone 镜像窗口置于前台（未被遮挡）"
                         shouldUpdateHUD = true
                         break
                     }
                 }
-                deviceControl.executeCommand(command) { [weak self] result in
+                let launchGate = makeLogLaunchGate()
+                // Never hold logMonitor.queue while enqueueing on DeviceControlClient (keeps lock order strictly stateLock -> logMonitor.queue).
+                deviceControl.executeCommand(command, logGeneration: logGeneration, launchGate: launchGate) { [weak self] result in
                     guard let self else { return }
                     let safeCmd = Self.redactedCommandLabel(command)
-                    guard self.policy.targetGeneration == capturedGen, self.policy.armed else {
+                    guard self.policy.targetGeneration == capturedGen, self.policy.armed, isLogResultStillValid() else {
                         if result.speech.contains("剪贴板恢复失败") {
                             self.logEvent("deviceControl clipboard_restore_failed cmd=\(safeCmd)")
                             if self.policy.overlay == .none {
@@ -723,8 +1018,11 @@ public final class VibeRemoteAppDelegate: NSObject,
                     }
                     self.logEvent("deviceControl cmd=\(safeCmd) ok=\(result.ok) speechLen=\(result.speech.count)")
                     if let nextTarget = result.switchTarget {
-                        let res = self.policy.setControlTarget(nextTarget)
-                        self.applyEffects(res.effects)
+                        var switchEffects: [PolicyEffect] = []
+                        guard runLogGated({
+                            switchEffects = self.policy.setControlTarget(nextTarget).effects
+                        }) else { return }
+                        self.applyEffects(switchEffects, logGeneration: logGeneration)
                         self.rebuildMenu()
                         return
                     }
@@ -733,19 +1031,59 @@ public final class VibeRemoteAppDelegate: NSObject,
                     self.hud.refresh(policy: self.policy, toast: msg)
                 }
             case .homeVoicePrewarm:
-                if policy.homeVoiceAvailable && !homeVoice.handoffAndPrewarm() && !policy.deviceControlAvailable {
-                    bleManager.closeVoiceFromHost(cancel: true)
-                    if let s = policy.activeVoiceSession {
-                        policy.cancelActiveVoiceAuthorization(sessionID: s.sessionID)
+                guard logStillActive() else { break }
+                if policy.homeVoiceAvailable {
+                    let prewarmed = homeVoice.handoffAndPrewarm(writeGate: makeLogWriteGate())
+                    guard logStillActive() else { break }
+                    if !prewarmed && !policy.deviceControlAvailable {
+                        bleManager.closeVoiceFromHost(cancel: true)
+                        if let s = policy.activeVoiceSession {
+                            policy.cancelActiveVoiceAuthorization(sessionID: s.sessionID)
+                        }
+                        latestToast = "⚠️ 家庭语音助理未响应，已取消本次录音"
+                        shouldUpdateHUD = true
                     }
-                    latestToast = "⚠️ 家庭语音助理未响应，已取消本次录音"
-                    shouldUpdateHUD = true
                 }
-            case .homeVoiceAsk(let text, let audible):
+            case .localMedia(let key):
+                guard logStillActive(),
+                      policy.armed, !policy.secureInputActive, policy.currentTarget?.isSecureField != true,
+                      policy.overlay == .none, policy.activeControlTarget == .localMac else { break }
+                let route = LocalMediaKeys.route(
+                    for: key,
+                    output: LocalMediaKeys.currentAudioOutputStatus(),
+                    deviceControlAvailable: policy.deviceControlAvailable
+                )
+                switch route {
+                case .localBetterDisplay(let command, let title):
+                    let capturedGen = policy.targetGeneration
+                    let launchGate = makeLogLaunchGate()
+                    deviceControl.executeCommand(command, logGeneration: logGeneration, launchGate: launchGate) { [weak self] result in
+                        guard let self else { return }
+                        guard self.policy.targetGeneration == capturedGen, self.policy.armed, isLogResultStillValid() else { return }
+                        if case .approval = self.policy.overlay { return }
+                        let msg = result.ok ? result.speech : "⚠️ \(result.speech.isEmpty ? title + "失败" : result.speech)"
+                        self.hud.refresh(policy: self.policy, toast: msg)
+                    }
+                case .systemMediaKey(let mediaKey):
+                    var sent = false
+                    if !runLogGated({ sent = LocalMediaKeys.send(mediaKey) }) { break }
+                    if !sent {
+                        latestToast = "⚠️ 未发送系统媒体键，请检查辅助功能权限"
+                        shouldUpdateHUD = true
+                    }
+                }
+            case .homeVoiceAsk(let text):
+                guard logStillActive() else { break }
+                if !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork {
+                    latestToast = "已有语音指令在处理 · \(policy.voiceStopHint)"
+                    shouldUpdateHUD = true
+                    break
+                }
                 if policy.activeControlTarget == .localMac,
                    let dictateText = ActionPolicyEngine.extractDictateCommand(from: text) {
                     let sanitized = TextSanitizer.sanitizeForDesktopComposer(dictateText, allowMultiline: true)
-                    let outcome = injector.insertTextIntoCurrentFocus(sanitized)
+                    var outcome: DraftInsertionOutcome = .failed
+                    guard runLogGated({ outcome = injector.insertTextIntoCurrentFocus(sanitized) }) else { break }
                     let ok = (outcome == .confirmedAX || outcome == .pastedUnconfirmed)
                     lastVoiceEvent = "dictate_any:\(ok ? "ok" : "fail")"
                     logEvent("dictateAny ok=\(ok) len=\(sanitized.count)")
@@ -756,9 +1094,26 @@ public final class VibeRemoteAppDelegate: NSObject,
                     break
                 }
                 let capturedGen = policy.targetGeneration
-                deviceControl.tryVoiceCommand(text, activeTarget: policy.activeControlTarget.id) { [weak self] devRes in
+                let voiceID = UUID()
+                let delivery = HomeVoiceDelivery()
+                let voiceLaunchGate = makeLogLaunchGate()
+                let voiceWriteGate = makeLogWriteGate()
+                guard runLogGated({
+                    remoteVoiceRequests[voiceID] = delivery
+                    if let logGeneration {
+                        remoteVoiceLogGenerations[voiceID] = logGeneration
+                    }
+                    latestToast = "正在匹配语音指令 · \(policy.voiceStopHint)"
+                    shouldUpdateHUD = true
+                }) else { break }
+                deviceControl.tryVoiceCommand(text, activeTarget: policy.activeControlTarget.id, logGeneration: logGeneration, launchGate: voiceLaunchGate) { [weak self] devRes in
                     guard let self else { return }
-                    guard self.policy.targetGeneration == capturedGen, self.policy.armed, self.policy.workMode != .codingOnly else {
+                    var handedOff = false
+                    defer {
+                        if !handedOff { self.finishRemoteVoice(voiceID) }
+                    }
+                    guard self.remoteVoiceRequests[voiceID] != nil, self.policy.targetGeneration == capturedGen,
+                          self.policy.armed, self.policy.workMode != .codingOnly, isLogResultStillValid() else {
                         if devRes.speech.contains("剪贴板恢复失败") {
                             self.logEvent("deviceVoice clipboard_restore_failed")
                             if self.policy.overlay == .none {
@@ -780,8 +1135,11 @@ public final class VibeRemoteAppDelegate: NSObject,
                         self.lastVoiceEvent = "device_voice:\(devRes.ok ? "ok" : "fail")"
                         self.logEvent("deviceVoice ok=\(devRes.ok) speechLen=\(devRes.speech.count)")
                         if let nextTarget = devRes.switchTarget {
-                            let res = self.policy.setControlTarget(nextTarget)
-                            self.applyEffects(res.effects)
+                            var switchEffects: [PolicyEffect] = []
+                            guard runLogGated({
+                                switchEffects = self.policy.setControlTarget(nextTarget).effects
+                            }) else { return }
+                            self.applyEffects(switchEffects, logGeneration: logGeneration)
                             self.rebuildMenu()
                             return
                         }
@@ -808,10 +1166,18 @@ public final class VibeRemoteAppDelegate: NSObject,
                     }
                     if self.shouldUseCodexAsDefaultAI {
                         if case .approval = self.policy.overlay { return }
+                        guard self.codexVoice.isAvailable else {
+                            self.hud.refresh(policy: self.policy, toast: "⚠️ 本机 Codex 不可用，本次指令未转交其他服务")
+                            self.rebuildMenu()
+                            return
+                        }
                         self.hud.refresh(policy: self.policy, toast: "🤖 Codex 处理中：\(String(aiPrompt.prefix(36)))")
-                        self.codexVoice.ask(text: aiPrompt, audible: audible) { [weak self] ok, speech in
+                        handedOff = true
+                        self.codexVoice.ask(text: aiPrompt, audible: true, logGeneration: logGeneration, launchGate: voiceLaunchGate) { [weak self] ok, speech in
                             guard let self else { return }
-                            guard self.policy.targetGeneration == capturedGen, self.policy.armed, self.policy.workMode != .codingOnly else { return }
+                            self.finishRemoteVoice(voiceID)
+                            guard self.policy.targetGeneration == capturedGen, self.policy.armed,
+                                  self.policy.workMode != .codingOnly, isLogResultStillValid() else { return }
                             self.lastVoiceEvent = "codex:\(ok ? "ok" : "fail")"
                             self.logEvent("codexVoice ok=\(ok) speech=\(String(speech.prefix(60)))")
                             if case .approval = self.policy.overlay { return }
@@ -832,9 +1198,12 @@ public final class VibeRemoteAppDelegate: NSObject,
                         self.rebuildMenu()
                         return
                     }
-                    self.homeVoice.ask(text: aiPrompt, audible: audible) { [weak self] ok, speech in
+                    handedOff = true
+                    self.homeVoice.ask(text: aiPrompt, audible: true, delivery: delivery, logGeneration: logGeneration, writeGate: voiceWriteGate) { [weak self] ok, speech in
                         guard let self else { return }
-                        guard self.policy.targetGeneration == capturedGen, self.policy.armed, self.policy.workMode != .codingOnly else { return }
+                        self.finishRemoteVoice(voiceID)
+                        guard self.policy.targetGeneration == capturedGen, self.policy.armed,
+                              self.policy.workMode != .codingOnly, isLogResultStillValid() else { return }
                         self.lastVoiceEvent = "home_voice:\(ok ? "ok" : "fail")"
                         self.logEvent("homeVoiceAsk ok=\(ok) speech=\(String(speech.prefix(60)))")
                         if case .approval = self.policy.overlay { return }
@@ -855,10 +1224,10 @@ public final class VibeRemoteAppDelegate: NSObject,
                     }
                 }
             case .homeVoiceStandDown:
-                homeVoice.standDown { [weak self] ok in
-                    guard let self else { return }
+                guard logStillActive() else { break }
+                homeVoice.standDown(writeGate: makeLogWriteGate()) { [weak self] ok in
+                    guard let self, isLogResultStillValid() else { return }
                     if case .approval = self.policy.overlay { return }
-                    guard self.policy.workMode != .codingOnly else { return }
                     if ok {
                         self.hud.refresh(policy: self.policy, toast: "🤫 已抑制远场唤醒")
                         self.rebuildMenu()
@@ -868,22 +1237,15 @@ public final class VibeRemoteAppDelegate: NSObject,
                     }
                 }
             case .homeVoiceToggleFarFieldPause:
-                homeVoice.toggleFarFieldPause { [weak self] ok, paused in
-                    guard let self else { return }
+                guard logStillActive() else { break }
+                homeVoice.toggleFarFieldPause(writeGate: makeLogWriteGate()) { [weak self] ok, paused in
+                    guard let self, isLogResultStillValid() else { return }
                     if case .approval = self.policy.overlay { return }
-                    guard self.policy.workMode != .codingOnly else { return }
                     let msg = ok ? (paused ? "🤫 已暂停桌面远场监听" : "🎤 已恢复桌面远场监听") : "⚠️ 家庭语音助理未运行"
                     self.hud.refresh(policy: self.policy, toast: msg)
                     self.rebuildMenu()
                 }
-            case .homeVoiceSmartMuteOrPause:
-                homeVoice.smartMuteOrPause { [weak self] label in
-                    guard let self else { return }
-                    if case .approval = self.policy.overlay { return }
-                    guard self.policy.workMode != .codingOnly else { return }
-                    self.hud.refresh(policy: self.policy, toast: label)
-                    self.rebuildMenu()
-                }
+
             }
         }
         persistWorkModeIfNeeded()
@@ -918,9 +1280,9 @@ public final class VibeRemoteAppDelegate: NSObject,
             case .homeVoiceUnavailable:
                 message = "⚠️ 家庭语音助理未运行，请先启动 家庭语音助理.app"
             case .accessibilityRequired:
-                message = "⚠️ 智能/编程模式需辅助功能权限；按 Input 切🏠随时控机，或在菜单栏授权"
+                message = "⚠️ 听写需辅助功能权限，可在菜单栏授权"
             case .codingFocusUnresolved:
-                message = "请先聚焦允许的编码输入框"
+                message = "✍️ 只听写：请先点进可编辑输入框，本次未执行指令"
             }
             lastVoiceEvent = "rejected:\(reason.rawValue)"
             logEvent("voice start rejected reason=\(reason.rawValue) workMode=\(policy.workMode.rawValue) ax=\(policy.accessibilityTrusted) target=\(policy.currentTarget?.bundleID ?? "none")")
@@ -949,13 +1311,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     public func bluetoothDidUpdateState(statusText: String, fingerprint: DeviceFingerprint, battery: Int?) {
         self.statusText = statusText
         if let battery { self.batteryLevel = battery }
-        if let peripheralUUID = fingerprint.peripheralUUID,
-           let expectedUUID = enrolledPeripheralUUID,
-           peripheralUUID == expectedUUID,
-           policy.qualificationTier == .logCompatibility,
-           !logMonitor.isRunning {
-            _ = logMonitor.start(enrolledPeripheralUUID: peripheralUUID)
-        }
+        refreshLogMonitor()
         rebuildMenu()
     }
 
@@ -981,12 +1337,14 @@ public final class VibeRemoteAppDelegate: NSObject,
             if policy.workMode == .auto && !policy.accessibilityTrusted && policy.currentTarget.flatMap({ policy.catalog[$0.bundleID] }) != nil {
                 startToast = "🔴 正在听指令（光标听写请在菜单栏授权辅助功能）"
             } else {
-                startToast = "🔴 请按住语音键说话，松开执行"
+                startToast = "🔴 问答／控机 · 松开处理 · \(policy.voiceStopHint)"
             }
         case .codingDraft:
             injector.pinFocusedElement(forKey: session.sessionID, expectedTarget: session.target)
             let name = policy.currentTarget.map { policy.catalog[$0.bundleID]?.displayName ?? ($0.appDisplayName.isEmpty ? $0.bundleID : $0.appDisplayName) } ?? "当前输入框"
-            startToast = "🔴 正在听写 → \(name)（松开完成）"
+            startToast = session.tuiArrowModeAtStart
+                ? "🔴 选项／审批 · 识别到的选项口令会发键"
+                : "🔴 正在听写 → \(name)（松开写入，不发送）"
         }
         hud.refresh(policy: policy, toast: startToast)
         rebuildMenu()
@@ -1017,15 +1375,24 @@ public final class VibeRemoteAppDelegate: NSObject,
                 focusGenerationAtStart: session.focusGeneration
             )
             lastVoiceEvent = "too_short:\(pcm16Samples.count)"
-            hud.refresh(policy: policy, toast: "语音太短（请按住语音键说话，松开再执行）")
+            hud.refresh(policy: policy, toast: "语音太短，请按住 Mic 说完整句再松开")
             rebuildMenu()
             return
         }
-        hud.refresh(policy: policy, toast: "正在本地转写…")
+        let transcribing = switch session.destination {
+        case .codingDraft: session.tuiArrowModeAtStart ? "选项／审批 · 正在转写" : "只听写 · 正在转写"
+        case .homeVoice: "问答／控机 · 正在转写 · \(policy.voiceStopHint)"
+        case .approvalDecision, .tuiOptionDecision: "审批／选项 · 正在转写"
+        }
+        hud.refresh(policy: policy, toast: transcribing)
         rebuildMenu()
         asrClient.transcribe(pcm16Samples: pcm16Samples, sampleRate: sampleRate) { [weak self] resp in
             guard let self else { return }
             self.syncForegroundTarget()
+            guard self.policy.pendingTranscriptionSessions[session.sessionID] != nil else {
+                self.injector.unpinElement(forKey: session.sessionID)
+                return
+            }
             if resp.ok, let text = resp.text {
                 self.lastVoiceEvent = "asr_ok:\(text.count)chars"
                 self.logEvent("asr ok len=\(text.count) latencyMs=\(resp.latencyMs ?? 0)")
@@ -1162,12 +1529,20 @@ public final class VibeRemoteAppDelegate: NSObject,
     public func hidDidMatchDevice(name: String, hidVersion: Int?, locationID: Int?, descriptor: Data?) {
         activeSource = .iohid
         logEvent("HID matched device=\(name) locationID=\(locationID.map(String.init) ?? "nil") seized=\(hidMonitor.isSeized)")
+        if pendingNativeHIDRetry && hidMonitor.isSeized {
+            pendingNativeHIDRetry = false
+            policy.qualificationTier = .native
+            hud.refresh(policy: policy, toast: "✓ 原生 HID 独占接管已恢复")
+        }
         rebuildMenu()
     }
 
     public func hidDidFailExclusiveSeize(status: IOReturn) {
         logEvent("HID exclusive seize failed status=\(status)")
         hidMonitor.stop()
+        if hidMonitor.enrolledLocationID != nil {
+            pendingNativeHIDRetry = true
+        }
         if policy.qualificationTier == .native {
             policy.qualificationTier = .voiceOnly
             let (withdrawnIDs, withdrawRes) = policy.withdrawAllPendingApprovals()
@@ -1200,7 +1575,17 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
     }
 
-    private func handleGestureWithPin(_ ev: GestureEvent) {
+    private func finishRemoteVoice(_ id: UUID) {
+        remoteVoiceRequests.removeValue(forKey: id)
+        remoteVoiceLogGenerations.removeValue(forKey: id)
+    }
+
+    /// Reads Codex worker lock OUTSIDE `logMonitor.queue` so lock order stays strictly `codex.stateLock -> logMonitor.queue`.
+    private func syncInFlightRemoteVoiceState() {
+        policy.hasInFlightRemoteVoice = !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork
+    }
+
+    private func evaluateGestureWithPin(_ ev: GestureEvent) -> [PolicyEffect] {
         let wasOptionMode = policy.tuiArrowMode
         let res = policy.handleGesture(ev)
         if !wasOptionMode && policy.tuiArrowMode {
@@ -1217,35 +1602,79 @@ public final class VibeRemoteAppDelegate: NSObject,
             } else {
                 injector.unpinElement(forKey: "direct-ok")
             }
-            applyEffects(res.effects)
-            return
+            return res.effects
         }
-        applyEffects(res.effects)
+        return res.effects
+    }
+
+    private func commitGestureEffects(_ effects: [PolicyEffect], logGeneration: UInt64? = nil) {
+        applyEffects(effects, logGeneration: logGeneration)
         if !policy.hasActiveDirectConfirmHold {
             injector.unpinElement(forKey: "direct-ok")
         }
     }
 
+    private func handleGestureWithPin(_ ev: GestureEvent) {
+        syncInFlightRemoteVoiceState()
+        let effects = evaluateGestureWithPin(ev)
+        commitGestureEffects(effects)
+    }
+
+    private func clearLogSourceHoldState() {
+        let hadHold = policy.hasActiveDirectConfirmHold
+        gestureFSM.invalidateActivePresses(source: .btleServerLog)
+        policy.clearHeldBindings(for: .btleServerLog)
+        if !policy.hasActiveDirectConfirmHold {
+            injector.unpinElement(forKey: "direct-ok")
+            if hadHold {
+                hud.refresh(policy: policy)
+            }
+        }
+    }
+
+    private func makeLogGestureGate() -> LogGestureGate {
+        LogGestureGate(monitor: logMonitor) { [weak self] in
+            self?.clearLogSourceHoldState()
+        }
+    }
+
     public func logMonitorDidDecodeButtons(_ buttons: Set<RemoteButton>, peripheralUUID: String) {
-        guard policy.qualificationTier == .logCompatibility else { return }
+        guard policy.qualificationTier == .logCompatibility,
+              let generation = logMonitor.activeGeneration else {
+            clearLogSourceHoldState()
+            return
+        }
         syncForegroundTarget()
         let tickRes = policy.tick()
         applyEffects(tickRes.effects)
         syncGestureRepeatEnabled()
         let events = gestureFSM.applySnapshot(buttons, source: .btleServerLog, eventTimestamp: ProcessInfo.processInfo.systemUptime)
+        let gate = makeLogGestureGate()
         for ev in events {
-            handleGestureWithPin(ev)
+            syncInFlightRemoteVoiceState()
+            guard let effects = gate.dispatch(ev, isLogTier: policy.qualificationTier == .logCompatibility, expectedGeneration: generation, commit: evaluateGestureWithPin) else {
+                break
+            }
+            commitGestureEffects(effects, logGeneration: generation)
         }
     }
 
     public func logMonitorDidPauseRedacted() {
-        gestureFSM.invalidateActiveGestures()
+        guard logQualification != nil else { return }
+        logQualification = nil
+        policy.qualificationTier = .voiceOnly
+        cancelLogOriginatedWork(through: logMonitor.lastStoppedGeneration)
         hud.refresh(policy: policy, toast: "蓝牙日志仍含 <private>，已安全暂停日志按键恢复")
+        rebuildMenu()
     }
 
     public func logMonitorDidStopUnexpectedly() {
-        gestureFSM.invalidateActiveGestures()
+        guard logQualification != nil else { return }
+        logQualification = nil
+        policy.qualificationTier = .voiceOnly
+        cancelLogOriginatedWork(through: logMonitor.lastStoppedGeneration)
         hud.refresh(policy: policy, toast: "蓝牙日志监听意外中断，已退回语音模式")
+        rebuildMenu()
     }
 
     // MARK: - ApprovalIPCServerDelegate

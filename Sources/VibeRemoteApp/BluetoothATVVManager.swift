@@ -14,6 +14,9 @@ public protocol BluetoothATVVDelegate: AnyObject {
 
 public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     public weak var delegate: BluetoothATVVDelegate?
+    /// Invoked synchronously on `bleQueue` whenever the active BLE link drops, powers off, or stops,
+    /// so log-compatibility gates revoke immediately before main-thread state callbacks arrive.
+    public var onBLELinkDownOnQueue: (() -> Void)?
 
     private let bleQueue = DispatchQueue(label: "com.viberemote.ble")
     private var _targetPeripheralUUID: String?
@@ -22,6 +25,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
 
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
+    private var atvvSessionLock: HIDObservationLock?
     private var lifecycleGeneration: UInt64 = 0
 
     private var txChar: CBCharacteristic?
@@ -87,6 +91,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
                 self.peripheral = nil
                 self.resetConnectionStateLocked(status: "等待蓝牙连接")
                 self.central?.stopScan()
+                self.onBLELinkDownOnQueue?()
                 if self.started && self.central?.state == .poweredOn {
                     self.connectOrScanLocked()
                 }
@@ -94,9 +99,12 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         }
     }
 
-    public func start() {
+    public func start(sessionLock: HIDObservationLock? = nil) {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            if let sessionLock {
+                self.atvvSessionLock = sessionLock
+            }
             self.started = true
             self.lifecycleGeneration &+= 1
             if self.central == nil {
@@ -111,21 +119,36 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         }
     }
 
-    public func stop() {
+    public func stop(releaseSessionLock: Bool = true) {
         bleQueue.async { [weak self] in
             guard let self else { return }
-            self.started = false
-            self.lifecycleGeneration &+= 1
-            self.reconnectWorkItem?.cancel()
-            self.reconnectWorkItem = nil
-            self.abortOrFinishVoiceOnLifecycleEndLocked(reason: "stopped")
-            if let p = self.peripheral {
-                p.delegate = nil
-                self.central?.cancelPeripheralConnection(p)
-            }
-            self.peripheral = nil
-            self.resetConnectionStateLocked(status: "等待蓝牙连接")
-            self.central?.stopScan()
+            self.stopLocked(releaseSessionLock: releaseSessionLock)
+        }
+    }
+
+    /// Synchronously stops CoreBluetooth teardown on `bleQueue` before releasing the cooperative ATVV flock.
+    public func stopSyncAndReleaseSessionLock() {
+        bleQueue.sync {
+            self.stopLocked(releaseSessionLock: true)
+        }
+    }
+
+    private func stopLocked(releaseSessionLock: Bool) {
+        self.started = false
+        self.lifecycleGeneration &+= 1
+        self.reconnectWorkItem?.cancel()
+        self.reconnectWorkItem = nil
+        self.abortOrFinishVoiceOnLifecycleEndLocked(reason: "stopped")
+        if let p = self.peripheral {
+            p.delegate = nil
+            self.central?.cancelPeripheralConnection(p)
+        }
+        self.peripheral = nil
+        self.resetConnectionStateLocked(status: "等待蓝牙连接")
+        self.central?.stopScan()
+        self.onBLELinkDownOnQueue?()
+        if releaseSessionLock {
+            self.atvvSessionLock = nil
         }
     }
 
@@ -161,6 +184,31 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         capabilitiesReceived = false
         atvvReady = false
         lastStatusText = status
+    }
+
+    func connectedFingerprint() -> DeviceFingerprint? {
+        bleQueue.sync {
+            guard started, central?.state == .poweredOn, peripheral?.state == .connected else { return nil }
+            return fingerprint
+        }
+    }
+
+    func connectedFingerprintWithGeneration() -> (fingerprint: DeviceFingerprint, generation: UInt64)? {
+        bleQueue.sync {
+            guard started, central?.state == .poweredOn, peripheral?.state == .connected else { return nil }
+            return (fingerprint, lifecycleGeneration)
+        }
+    }
+
+    /// Runs `body` atomically on `bleQueue` only if the BLE link is still connected at `expectedGeneration`.
+    func performIfConnected(expectedGeneration: UInt64, _ body: (DeviceFingerprint) -> Bool) -> Bool {
+        bleQueue.sync {
+            guard started, central?.state == .poweredOn, peripheral?.state == .connected,
+                  lifecycleGeneration == expectedGeneration else {
+                return false
+            }
+            return body(fingerprint)
+        }
     }
 
     public func diagnosticSnapshot() -> [String: Any] {
@@ -209,12 +257,30 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
             notifyStateLocked("蓝牙已就绪，检索已配对遥控器…")
             connectOrScanLocked()
         case .unauthorized:
-            notifyStateLocked("缺少蓝牙权限，请在系统设置授权")
+            handleCentralUnavailableLocked(reason: "ble_unauthorized", status: "缺少蓝牙权限，请在系统设置授权")
         case .poweredOff:
-            notifyStateLocked("蓝牙已关闭")
+            handleCentralUnavailableLocked(reason: "ble_powered_off", status: "蓝牙已关闭")
+        case .resetting:
+            handleCentralUnavailableLocked(reason: "ble_resetting", status: "蓝牙服务正在重置…")
         default:
             notifyStateLocked("蓝牙初始化中…")
         }
+    }
+
+    private func handleCentralUnavailableLocked(reason: String, status: String) {
+        lifecycleGeneration &+= 1
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        onBLELinkDownOnQueue?()
+        abortOrFinishVoiceOnLifecycleEndLocked(reason: reason)
+        if let p = peripheral {
+            p.delegate = nil
+        }
+        peripheral = nil
+        fingerprint = DeviceFingerprint()
+        lastBattery = nil
+        resetConnectionStateLocked(status: status)
+        notifyStateLocked(status)
     }
 
     private func connectOrScanLocked() {
@@ -288,6 +354,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         guard self.peripheral?.identifier == peripheral.identifier else { return }
         Self.log("disconnected peripheral uuid=\(peripheral.identifier.uuidString) error=\(error?.localizedDescription ?? "none")")
         lifecycleGeneration &+= 1
+        onBLELinkDownOnQueue?()
         abortOrFinishVoiceOnLifecycleEndLocked(reason: "ble_disconnected")
         resetConnectionStateLocked(status: "遥控器已断开，等待重连…")
         notifyStateLocked("遥控器已断开，等待重连…")
@@ -379,6 +446,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
             }
         case Self.fwUUID:
             fingerprint.firmwareRevision = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .controlCharacters)
+            notifyStateLocked(lastStatusText)
         case Self.hwUUID:
             fingerprint.hardwareRevision = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .controlCharacters)
         case Self.modelUUID:

@@ -581,6 +581,143 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertNotIn(("local_mac", "app_input_text", {"app": "Notes", "text": "hello"}), on_phone)
             self.assertIn(("__probe__", "input_text", {"text": "hello"}), on_phone)
 
+    def test_reserved_local_betterdisplay_ignores_ssh_and_osascript_and_checks_display_match(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = json.loads(json.dumps(home_devices.DEFAULT_CONFIG))
+            # Colliding SSH computer and phone named "local_mac" must NEVER intercept __local_betterdisplay__.
+            cfg["computers"]["local_mac"] = {
+                "name": "Remote SSH",
+                "backend": "ssh",
+                "ssh_host": "10.0.0.99",
+                "host_key_alias": "remote.local",
+                "volume_display": "Wrong Display",
+            }
+            cfg["phones"]["local_mac"] = {"name": "Fake Phone", "backend": "android_adb"}
+            cfg["computers"]["my_local"] = {
+                "name": "Local Mac",
+                "backend": "local",
+                "volume_display": "Mi Monitor",
+            }
+            cfg_path = Path(td) / "devices.json"
+            state_path = Path(td) / "state.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            os.chmod(cfg_path, 0o600)
+
+            calls: list[list[str]] = []
+
+            def fake_run(argv, **kwargs):
+                calls.append(list(argv))
+                if argv[0].endswith("osascript"):
+                    # Even if osascript returns a readable number, __local_betterdisplay__ must NOT call osascript.
+                    return subprocess.CompletedProcess(argv, 0, stdout="42|false\n", stderr="")
+                if "get" in argv and "-volume" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="0.50\n", stderr="")
+                if "get" in argv and "-mute" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="off\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=fake_run)
+            res = ctrl.execute_action("__local_betterdisplay__", "volume_up", text="Mi Monitor")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["volume"], 58)
+            self.assertTrue(any("betterdisplay" in c[0].lower() and "-name=Mi Monitor" in c for c in calls))
+            self.assertFalse(any("osascript" in c[0] or "ssh" in c[0] for c in calls))
+
+            # Mismatched HDMI output or missing output name must refuse rather than change another display.
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("__local_betterdisplay__", "mute", text="Other HDMI Monitor")
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("__local_betterdisplay__", "volume_up", text="")
+
+            # Exact display matching: "Pro Monitor" must NOT match an earlier "Monitor" candidate.
+            cfg["computers"]["my_local"]["volume_display"] = "Monitor"
+            cfg["computers"]["my_pro"] = {"name": "Pro Mac", "backend": "local", "volume_display": "Pro Monitor"}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            calls.clear()
+            ctrl2 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=fake_run)
+            res2 = ctrl2.execute_action("__local_betterdisplay__", "volume_up", text="Pro Monitor")
+            self.assertTrue(res2["ok"])
+            self.assertTrue(any("-name=Pro Monitor" in c for c in calls))
+            self.assertFalse(any("-name=Monitor" in c for c in calls))
+
+            # Unreadable BetterDisplay volume/mute must fail closed without issuing any set call.
+            fail_calls: list[list[str]] = []
+
+            def unreadable_run(argv, **kwargs):
+                fail_calls.append(list(argv))
+                if "get" in argv:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="failed")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl3 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=unreadable_run)
+            for op in ("volume_up", "volume_down", "mute"):
+                with self.assertRaises(home_devices.DeviceError):
+                    ctrl3.execute_action("__local_betterdisplay__", op, text="Pro Monitor")
+            self.assertFalse(any("set" in c for c in fail_calls))
+
+            # Exit code 0 with diagnostic text or negated mute text must ALSO be treated as unreadable (no set call).
+            diag_calls: list[list[str]] = []
+
+            def diag_zero_exit_run(argv, **kwargs):
+                diag_calls.append(list(argv))
+                if "get" in argv and "-volume" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Display 2: volume unavailable\n")
+                if "get" in argv and "-ddc" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="VCP 62: not supported\n", stderr="")
+                if "get" in argv and "-mute" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="Mute is not supported on this display\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl4 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=diag_zero_exit_run)
+            for op in ("volume_up", "volume_down", "mute"):
+                with self.assertRaises(home_devices.DeviceError):
+                    ctrl4.execute_action("__local_betterdisplay__", op, text="Pro Monitor")
+            self.assertFalse(any("set" in c for c in diag_calls))
+
+            # Negated phrase "not on" with exit code 0 must NOT parse as muted=True.
+            neg_calls: list[list[str]] = []
+
+            def negated_mute_run(argv, **kwargs):
+                neg_calls.append(list(argv))
+                if "get" in argv and "-mute" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="not on\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl5 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=negated_mute_run)
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl5.execute_action("__local_betterdisplay__", "mute", text="Pro Monitor")
+            self.assertFalse(any("set" in c for c in neg_calls))
+
+            # DDC read fallback must write directly via DDC (never stalling on set -volume) and never read unrelated mute/volume.
+            ddc_calls: list[list[str]] = []
+
+            def ddc_only_run(argv, **kwargs):
+                ddc_calls.append(list(argv))
+                if "get" in argv and "-volume" in argv:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no software volume")
+                if "get" in argv and "-ddc" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="40\n", stderr="")
+                if "set" in argv and "-volume=" in " ".join(argv):
+                    raise subprocess.TimeoutExpired(argv, 5.0)
+                if "set" in argv and "-ddc" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+                if "get" in argv and "-mute" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="off\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl6 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=ddc_only_run)
+            res6 = ctrl6.execute_action("__local_betterdisplay__", "volume_up", text="Pro Monitor")
+            self.assertTrue(res6["ok"])
+            self.assertEqual(res6["volume"], 48)
+            self.assertFalse(any("-mute" in c for c in ddc_calls))
+            self.assertFalse(any("set" in c and any(arg.startswith("-volume=") for arg in c) for c in ddc_calls))
+            self.assertTrue(any("set" in c and "-ddc" in c and "-value=48" in c for c in ddc_calls))
+
+            ddc_calls.clear()
+            res7 = ctrl6.execute_action("__local_betterdisplay__", "mute", text="Pro Monitor")
+            self.assertTrue(res7["ok"])
+            self.assertFalse(any("-volume" in c or "-ddc" in c for c in ddc_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

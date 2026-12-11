@@ -282,6 +282,21 @@ public struct QualificationValidationResult: Equatable, Sendable {
     public let failures: [String]
 }
 
+/// Independent whole-run observation for the log fallback. Any OS key during the controlled
+/// trial is treated as possible pass-through, irrespective of when the BLE log arrives.
+public struct LogPassthroughObservation: Codable, Equatable, Sendable {
+    private let methodVersion: Int
+    public private(set) var systemKeyEvents = 0
+    public private(set) var completed = false
+
+    enum CodingKeys: String, CodingKey { case methodVersion, systemKeyEvents, completed }
+
+    public init() { methodVersion = 4 }
+    public mutating func recordSystemKey() { systemKeyEvents += 1 }
+    public mutating func finish() { completed = true }
+    public var allowsReplay: Bool { methodVersion == 4 && completed && systemKeyEvents == 0 }
+}
+
 public struct QualificationReport: Codable, Equatable, Sendable {
     public var timestampISO8601: String
     public var osVersion: String
@@ -290,6 +305,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
     public var requiredVoiceSeconds: Double
     public var maxDroppedFramesAllowed: Int
     public var leakObservationVerified: Bool
+    public var logPassthroughObservation: LogPassthroughObservation?
     public var seizeVerified: Bool
     public var fingerprint: DeviceFingerprint
     public var buttonTrials: [String: ButtonTrialStats]
@@ -305,6 +321,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         case requiredVoiceSeconds
         case maxDroppedFramesAllowed
         case leakObservationVerified
+        case logPassthroughObservation
         case seizeVerified
         case fingerprint
         case buttonTrials
@@ -322,6 +339,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         maxDroppedFramesAllowed: Int = 5,
         leakObservationVerified: Bool = false,
         seizeVerified: Bool = false,
+        logPassthroughObservation: LogPassthroughObservation? = nil,
         fingerprint: DeviceFingerprint,
         buttonTrials: [String: ButtonTrialStats],
         voiceStats: VoiceProbeStats,
@@ -336,6 +354,7 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         self.maxDroppedFramesAllowed = maxDroppedFramesAllowed
         self.leakObservationVerified = leakObservationVerified
         self.seizeVerified = seizeVerified
+        self.logPassthroughObservation = logPassthroughObservation
         self.fingerprint = fingerprint
         self.buttonTrials = buttonTrials
         self.voiceStats = voiceStats
@@ -353,11 +372,22 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         self.maxDroppedFramesAllowed = try container.decode(Int.self, forKey: .maxDroppedFramesAllowed)
         self.leakObservationVerified = try container.decode(Bool.self, forKey: .leakObservationVerified)
         self.seizeVerified = try container.decodeIfPresent(Bool.self, forKey: .seizeVerified) ?? false
+        self.logPassthroughObservation = try container.decodeIfPresent(LogPassthroughObservation.self, forKey: .logPassthroughObservation)
         self.fingerprint = try container.decode(DeviceFingerprint.self, forKey: .fingerprint)
         self.buttonTrials = try container.decode([String: ButtonTrialStats].self, forKey: .buttonTrials)
         self.voiceStats = try container.decode(VoiceProbeStats.self, forKey: .voiceStats)
         self.tier = try container.decode(QualificationTier.self, forKey: .tier)
         self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
+    }
+
+    /// A signed-app restart, OS update, or remote reconnect does not prove old replay evidence
+    /// still applies. A fresh live firmware read is required before enabling the log monitor.
+    public func matchesLogReplayEnvironment(osVersion: String, live: DeviceFingerprint) -> Bool {
+        guard source == .btleServerLog, self.osVersion == osVersion,
+              let enrolled = fingerprint.peripheralUUID, !enrolled.isEmpty,
+              live.peripheralUUID?.uppercased() == enrolled.uppercased(),
+              let firmware = fingerprint.firmwareRevision, !firmware.isEmpty else { return false }
+        return live.firmwareRevision == firmware
     }
 
     /// Recomputes and validates qualification tier from raw metrics, never trusting a caller-supplied `tier` string.
@@ -384,8 +414,15 @@ public struct QualificationReport: Codable, Equatable, Sendable {
             failures.append("os_leak_observation_unverified")
         }
 
+        let logFirmwareAvailable = report.source != .btleServerLog ||
+            !(report.fingerprint.firmwareRevision?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+        if !logFirmwareAvailable { failures.append("log_firmware_revision_missing_requalify") }
+        let replayEvidenceOK = logFirmwareAvailable && (report.source == .iohid || (
+            report.source == .btleServerLog && report.logPassthroughObservation?.allowsReplay == true
+        ))
+        if !replayEvidenceOK { failures.append("log_passthrough_audit_required_or_system_keys_observed") }
         let minTrials = max(3, report.requiredButtonTrials)
-        var allButtonsPassed = report.leakObservationVerified && seizeOK && report.requiredButtonTrials >= 3 && report.requiredVoiceSeconds >= 5.0
+        var allButtonsPassed = replayEvidenceOK && report.leakObservationVerified && seizeOK && report.requiredButtonTrials >= 3 && report.requiredVoiceSeconds >= 5.0
         for btn in RemoteButton.ordinaryButtons {
             guard let stat = report.buttonTrials[btn.rawValue] else {
                 allButtonsPassed = false
@@ -434,5 +471,37 @@ public struct QualificationReport: Codable, Equatable, Sendable {
             passedFullQualification: (computedTier == .native || computedTier == .logCompatibility),
             failures: failures
         )
+    }
+}
+
+/// Buffers NDJSON chunks for `vibe-remote-probe` and tracks unparsed trailing bytes
+/// so qualification never finalizes while a partial line (such as a split `<private>` record) remains unparsed.
+public struct LogNDJSONLineBuffer {
+    private var buffer = Data()
+
+    public init() {}
+
+    public var hasTrailingBytes: Bool { !buffer.isEmpty }
+
+    public mutating func reset() {
+        buffer.removeAll()
+    }
+
+    public mutating func append<S: Sequence>(_ bytes: S, parser: BTLEServerLogParser) -> [BTLEServerLogEvent] where S.Element == UInt8 {
+        buffer.append(contentsOf: bytes)
+        var events: [BTLEServerLogEvent] = []
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer.subdata(in: 0..<nl)
+            buffer.removeSubrange(0...nl)
+            if let line = String(data: lineData, encoding: .utf8),
+               let ev = parser.ingestNDJSONLine(line) {
+                events.append(ev)
+            }
+        }
+        return events
+    }
+
+    public func canFinalize(readerInvalidated: Bool, processRunning: Bool, pipeQuiet: Bool) -> Bool {
+        !readerInvalidated && !hasTrailingBytes && processRunning && pipeQuiet
     }
 }

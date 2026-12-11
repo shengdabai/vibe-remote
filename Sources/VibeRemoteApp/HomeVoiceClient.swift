@@ -1,6 +1,74 @@
 import Darwin
 import Foundation
 
+final class HomeVoiceDelivery {
+    private let lock = NSLock()
+    private var sent = false
+
+    var wasSent: Bool { lock.withLock { sent } }
+    fileprivate func markSent() { lock.withLock { sent = true } }
+}
+
+final class HomeVoiceWriteGate {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var activeLogGeneration: UInt64?
+    private var cancelledLogGenerationFloor: UInt64 = 0
+
+    func snapshot() -> UInt64 {
+        lock.withLock {
+            activeLogGeneration = nil
+            return generation
+        }
+    }
+
+    func snapshotForLog(_ logGeneration: UInt64?) -> UInt64? {
+        lock.withLock {
+            if let logGeneration, logGeneration <= cancelledLogGenerationFloor {
+                return nil
+            }
+            activeLogGeneration = logGeneration
+            return generation
+        }
+    }
+
+    func isCurrent(_ token: UInt64, logGeneration: UInt64? = nil) -> Bool {
+        lock.withLock {
+            generation == token && (logGeneration == nil || logGeneration! > cancelledLogGenerationFloor)
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            generation &+= 1
+            activeLogGeneration = nil
+        }
+    }
+
+    func cancelLogWork(through maxGeneration: UInt64) {
+        lock.withLock {
+            cancelledLogGenerationFloor = max(cancelledLogGenerationFloor, maxGeneration)
+            if let active = activeLogGeneration, active <= cancelledLogGenerationFloor {
+                generation &+= 1
+                activeLogGeneration = nil
+            }
+        }
+    }
+
+    func send(
+        _ token: UInt64, logGeneration: UInt64? = nil, remaining: Int, delivery: HomeVoiceDelivery?,
+        write: () -> Int?
+    ) -> Int? {
+        lock.withLock {
+            guard generation == token,
+                  logGeneration == nil || logGeneration! > cancelledLogGenerationFloor else { return nil }
+            guard let written = write() else { return nil }
+            if written == remaining { delivery?.markSent() }
+            return written
+        }
+    }
+}
+
 /// Client for a local Home Voice Assistant daemon (`~/.local/share/home-voice/run/assistant.sock`, overridable via `VIBE_REMOTE_HOME_VOICE_SOCK`).
 /// Enforces owner-only directory/socket permissions and peer UID checks; orders control vs. ask lanes off main thread.
 public final class HomeVoiceClient {
@@ -8,9 +76,8 @@ public final class HomeVoiceClient {
     private let controlQueue = DispatchQueue(label: "com.viberemote.homevoice.control", qos: .userInitiated)
     private let askQueue = DispatchQueue(label: "com.viberemote.homevoice.ask", qos: .userInitiated)
     private let stateLock = NSLock()
-    private var musicPausedToggle = false
-    private var askGeneration: UInt64 = 0
-    private var farFieldToggleSeq: UInt64 = 0
+    private let askGate = HomeVoiceWriteGate()
+    private var controlGeneration: UInt64 = 0
 
     public init(socketPath: String = HomeVoiceClient.defaultSocketPath()) {
         self.socketPath = socketPath
@@ -30,17 +97,21 @@ public final class HomeVoiceClient {
     }
 
     /// Increments generation immediately so queued or in-flight asks/toggles drop stale HUD mutations.
-    public func cancelPendingAsks() {
-        stateLock.withLock {
-            askGeneration &+= 1
-        }
+    public func cancelPendingAsks(voiceOnly: Bool = false) {
+        askGate.cancel()
+        if !voiceOnly { stateLock.withLock { controlGeneration &+= 1 } }
+    }
+
+    /// Cancels only log-originated local waiting/pending asks at or below `maxGeneration`, preserving independent ATVV asks.
+    public func cancelLogWork(through maxGeneration: UInt64) {
+        askGate.cancelLogWork(through: maxGeneration)
     }
 
     /// Synchronously performs bounded far-field wake suppression (`stand_down` ack <= 0.50s).
     /// Avoids calling `prewarm` on the daemon because leftover warm subprocesses can fail cleanup with PermissionError.
     @discardableResult
-    public func handoffAndPrewarm() -> Bool {
-        guard let standResp = sendRequest(["command": "stand_down"], timeoutSeconds: 0.50),
+    public func handoffAndPrewarm(writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil) -> Bool {
+        guard let standResp = sendRequest(["command": "stand_down"], timeoutSeconds: 0.50, writeGate: writeGate),
               (standResp["ok"] as? Bool) == true else {
             return false
         }
@@ -63,35 +134,44 @@ public final class HomeVoiceClient {
         }
     }
 
-    /// Runs immediately on the control lane without waiting behind long-running `ask` calls, cancelling queued asks.
-    public func standDown(completion: ((Bool) -> Void)? = nil) {
-        stateLock.withLock {
-            askGeneration &+= 1
-        }
+    /// Suppresses far-field wake detection, independently of ongoing local requests.
+    public func standDown(
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         controlQueue.async { [weak self] in
             guard let self else {
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
-            let resp = self.sendRequest(["command": "stand_down"], timeoutSeconds: 2.0)
+            let resp = self.sendRequest(["command": "stand_down"], timeoutSeconds: 2.0, writeGate: writeGate)
             let ok = (resp?["ok"] as? Bool) ?? false
             DispatchQueue.main.async { completion?(ok) }
         }
     }
 
-    public func ask(text: String, audible: Bool, completion: ((Bool, String) -> Void)? = nil) {
+    func ask(
+        text: String,
+        audible: Bool,
+        delivery: HomeVoiceDelivery? = nil,
+        logGeneration: UInt64? = nil,
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
+        completion: ((Bool, String) -> Void)? = nil
+    ) {
+        guard let capturedGen = askGate.snapshotForLog(logGeneration) else {
+            return
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count < 3000 else {
             DispatchQueue.main.async { completion?(false, "指令为空或过长") }
             return
         }
-        let capturedGen = stateLock.withLock { askGeneration }
         askQueue.async { [weak self] in
             guard let self else {
                 DispatchQueue.main.async { completion?(false, "服务不可用") }
                 return
             }
-            guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else {
+            guard self.askGate.isCurrent(capturedGen, logGeneration: logGeneration) else {
                 return
             }
             let payload: [String: Any] = [
@@ -100,42 +180,21 @@ public final class HomeVoiceClient {
                 "audible": audible,
                 "channel": "local"
             ]
-            var resp = self.sendRequest(payload, timeoutSeconds: 60.0)
-            if let firstResp = resp,
-               (firstResp["ok"] as? Bool) != true,
-               self.stateLock.withLock({ self.askGeneration }) == capturedGen,
-               let status = self.sendRequest(["command": "status"], timeoutSeconds: 1.5),
-               (status["ok"] as? Bool) == true,
-               (status["paused"] as? Bool) == true,
-               (status["working"] as? Bool) == false {
-                let toggleSeqBefore = self.stateLock.withLock { self.farFieldToggleSeq }
-                if self.stateLock.withLock({ self.askGeneration }) == capturedGen,
-                   let resumeResp = self.sendRequest(["command": "resume"], timeoutSeconds: 2.0),
-                   (resumeResp["ok"] as? Bool) == true {
-                    defer {
-                        if self.stateLock.withLock({ self.farFieldToggleSeq == toggleSeqBefore }) {
-                            _ = self.sendRequest(["command": "pause"], timeoutSeconds: 2.0)
-                        }
-                    }
-                    if self.stateLock.withLock({ self.askGeneration }) == capturedGen {
-                        resp = self.sendRequest(payload, timeoutSeconds: 60.0)
-                    }
-                }
-            }
-            if let currentResp = resp,
-               (currentResp["ok"] as? Bool) != true,
-               ((currentResp["error_type"] as? String) == "PermissionError" ||
-                ((currentResp["speech"] as? String)?.contains("这次请求没有完成") == true)),
-               self.stateLock.withLock({ self.askGeneration }) == capturedGen {
-                resp = self.sendRequest(payload, timeoutSeconds: 60.0)
-            }
-            guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else {
-                return
-            }
+            // An ask never changes far-field microphone state and is never automatically retried.
+            let resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, logGeneration: logGeneration, delivery: delivery, writeGate: writeGate)
+            guard self.askGate.isCurrent(capturedGen, logGeneration: logGeneration) else { return }
+
             let ok = (resp?["ok"] as? Bool) ?? false
-            let speech = (resp?["speech"] as? String) ?? ""
+            let reply = ["speech", "error", "error_type"].lazy.compactMap { key -> String? in
+                let message = (resp?[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return message.isEmpty ? nil : message
+            }.first
+            let paused = resp != nil && !ok && reply == nil && self.pausedStatus(voiceToken: capturedGen) == true
+            let speech = paused
+                ? "远场麦克风保持暂停。若需使用家庭语音服务，请先手动恢复监听。"
+                : (reply ?? "")
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.stateLock.withLock({ self.askGeneration }) == capturedGen else {
+                guard let self, self.askGate.isCurrent(capturedGen) else {
                     return
                 }
                 if resp == nil {
@@ -147,80 +206,33 @@ public final class HomeVoiceClient {
         }
     }
 
-    public func toggleFarFieldPause(completion: @escaping (Bool, Bool) -> Void) {
-        let capturedGen = stateLock.withLock { askGeneration }
+    public func toggleFarFieldPause(
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
+        completion: @escaping (Bool, Bool) -> Void
+    ) {
+        let capturedGen = stateLock.withLock { controlGeneration }
         controlQueue.async { [weak self] in
             guard let self,
-                  self.stateLock.withLock({ self.askGeneration }) == capturedGen,
-                  let status = self.sendRequest(["command": "status"], timeoutSeconds: 2.0),
+                  self.stateLock.withLock({ self.controlGeneration == capturedGen }),
+                  let status = self.sendRequest(["command": "status"], timeoutSeconds: 2.0, writeGate: writeGate),
                   (status["ok"] as? Bool) == true,
-                  self.stateLock.withLock({ self.askGeneration }) == capturedGen else {
+                  let statusPaused = status["paused"] as? Bool,
+                  self.stateLock.withLock({ self.controlGeneration == capturedGen }) else {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
+                    guard let self, self.stateLock.withLock({ self.controlGeneration == capturedGen }) else { return }
                     completion(false, false)
                 }
                 return
             }
-            let currentlyPaused = (status["paused"] as? Bool) ?? false
+            let currentlyPaused = statusPaused
             let cmd = currentlyPaused ? "resume" : "pause"
-            self.stateLock.withLock {
-                self.farFieldToggleSeq &+= 1
-            }
-            let res = self.sendRequest(["command": cmd], timeoutSeconds: 2.0)
-            guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
-            let ok = (res?["ok"] as? Bool) ?? false
-            let nowPaused = (res?["paused"] as? Bool) ?? !currentlyPaused
+            let res = self.sendRequest(["command": cmd], timeoutSeconds: 2.0, writeGate: writeGate)
+            let nowPaused = self.confirmedPauseState(res) ?? currentlyPaused
+            let confirmed = nowPaused != currentlyPaused
+            guard self.stateLock.withLock({ self.controlGeneration == capturedGen }) else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
-                completion(ok, nowPaused)
-            }
-        }
-    }
-
-    public func smartMuteOrPause(completion: @escaping (String) -> Void) {
-        let capturedGen = stateLock.withLock { askGeneration }
-        controlQueue.async { [weak self] in
-            guard let self, self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
-            if let status = self.sendRequest(["command": "status"], timeoutSeconds: 2.0) {
-                guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
-                let working = (status["working"] as? Bool) ?? false
-                let state = (status["state"] as? String) ?? "idle"
-                if working || (state != "idle" && state != "paused") {
-                    let postGen: UInt64? = self.stateLock.withLock {
-                        guard self.askGeneration == capturedGen else { return nil }
-                        self.askGeneration &+= 1
-                        return self.askGeneration
-                    }
-                    guard let postGen else { return }
-                    let sd = self.sendRequest(["command": "stand_down"], timeoutSeconds: 2.0)
-                    guard self.stateLock.withLock({ self.askGeneration }) == postGen else { return }
-                    let ok = (sd?["ok"] as? Bool) ?? false
-                    let msg: String
-                    if working {
-                        msg = ok ? "🤫 家庭助理处理中（已抑制新唤醒）" : "⚠️ 家庭助理无响应"
-                    } else {
-                        msg = ok ? "🤫 已发送远场抑制" : "⚠️ 远场抑制失败"
-                    }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.stateLock.withLock({ self.askGeneration }) == postGen else { return }
-                        completion(msg)
-                    }
-                    return
-                }
-            }
-            guard self.stateLock.withLock({ self.askGeneration }) == capturedGen else { return }
-            let nextPaused: Bool = self.stateLock.withLock {
-                self.musicPausedToggle.toggle()
-                return self.musicPausedToggle
-            }
-            let cmd = nextPaused ? "暂停播放" : "继续播放"
-            let label = nextPaused ? "⏸ 已暂停播放" : "▶ 已继续播放"
-            self.ask(text: cmd, audible: false) { ok, speech in
-                if ok {
-                    completion(label)
-                } else {
-                    completion(speech.isEmpty ? "⚠️ 播放控制失败" : "⚠️ \(speech)")
-                }
+                guard let self, self.stateLock.withLock({ self.controlGeneration == capturedGen }) else { return }
+                completion(confirmed, nowPaused)
             }
         }
     }
@@ -249,11 +261,25 @@ public final class HomeVoiceClient {
         return true
     }
 
-    private func waitSocketReady(fd: Int32, events: Int16, deadline: TimeInterval) -> Bool {
+    private func pausedStatus(voiceToken: UInt64? = nil) -> Bool? {
+        guard let status = sendRequest(["command": "status"], timeoutSeconds: 1.5, voiceToken: voiceToken),
+              (status["ok"] as? Bool) == true else { return nil }
+        return status["paused"] as? Bool
+    }
+
+    // Called only by the manual Power path; older daemons may omit the state in the reply.
+    private func confirmedPauseState(_ response: [String: Any]?) -> Bool? {
+        guard (response?["ok"] as? Bool) == true else { return nil }
+        return (response?["paused"] as? Bool) ?? pausedStatus()
+    }
+
+    private func waitSocketReady(fd: Int32, events: Int16, deadline: TimeInterval, voiceToken: UInt64?, logGeneration: UInt64? = nil) -> Bool {
         while true {
+            if let voiceToken, !askGate.isCurrent(voiceToken, logGeneration: logGeneration) { return false }
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { return false }
-            let remMs = Int32(max(1, min(Int(Int32.max), Int((remaining * 1000.0).rounded()))))
+            let pollLimit = voiceToken == nil ? Int(Int32.max) : 100
+            let remMs = Int32(max(1, min(pollLimit, Int((remaining * 1000.0).rounded()))))
             var pfd = pollfd(fd: fd, events: events, revents: 0)
             let rc = Darwin.poll(&pfd, 1, remMs)
             if rc > 0 {
@@ -265,14 +291,17 @@ public final class HomeVoiceClient {
                 }
                 return (pfd.revents & events) != 0 && (pfd.revents & Int16(POLLHUP)) == 0
             }
-            if rc < 0 && errno == EINTR {
-                continue
-            }
+            if rc == 0 && voiceToken != nil { continue }
+            if rc < 0 && errno == EINTR { continue }
             return false
         }
     }
 
-    private func sendRequest(_ obj: [String: Any], timeoutSeconds: TimeInterval) -> [String: Any]? {
+    private func sendRequest(
+        _ obj: [String: Any], timeoutSeconds: TimeInterval,
+        voiceToken: UInt64? = nil, logGeneration: UInt64? = nil, delivery: HomeVoiceDelivery? = nil,
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil
+    ) -> [String: Any]? {
         guard verifySocketOwnership() else { return nil }
         guard var body = try? JSONSerialization.data(withJSONObject: obj, options: []) else {
             return nil
@@ -307,7 +336,7 @@ public final class HomeVoiceClient {
         }
         if connectRC != 0 {
             guard errno == EINPROGRESS || errno == EALREADY else { return nil }
-            guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline) else { return nil }
+            guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline, voiceToken: voiceToken, logGeneration: logGeneration) else { return nil }
             var soErr: Int32 = 0
             var errLen = socklen_t(MemoryLayout<Int32>.size)
             guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) == 0, soErr == 0 else {
@@ -325,11 +354,32 @@ public final class HomeVoiceClient {
             guard let base = raw.baseAddress else { return -1 }
             var total = 0
             while total < body.count {
-                guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline) else { return -1 }
-                let n = Darwin.send(fd, base.advanced(by: total), body.count - total, 0)
+                guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline, voiceToken: voiceToken, logGeneration: logGeneration) else { return -1 }
+                let remaining = body.count - total
+                var sendErrno: Int32 = 0
+                let performSend: () -> Int = {
+                    let rc = Darwin.send(fd, base.advanced(by: total), remaining, 0)
+                    sendErrno = rc < 0 ? errno : 0
+                    return rc
+                }
+                let written: Int?
+                if let voiceToken {
+                    // The socket is nonblocking. Never hold the cancellation lock while waiting for readiness.
+                    written = askGate.send(voiceToken, logGeneration: logGeneration, remaining: remaining, delivery: delivery, write: {
+                        if let writeGate {
+                            return writeGate(performSend)
+                        }
+                        return performSend()
+                    })
+                } else if let writeGate {
+                    written = writeGate(performSend)
+                } else {
+                    written = performSend()
+                }
+                guard let n = written else { return -1 }
                 if n > 0 {
                     total += n
-                } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                } else if n < 0 && (sendErrno == EAGAIN || sendErrno == EWOULDBLOCK || sendErrno == EINTR) {
                     continue
                 } else {
                     return -1
@@ -342,7 +392,7 @@ public final class HomeVoiceClient {
         var respData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         while respData.count < 131_072 {
-            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline) else { return nil }
+            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline, voiceToken: voiceToken, logGeneration: logGeneration) else { return nil }
             let n = Darwin.recv(fd, &buf, buf.count, 0)
             if n > 0 {
                 respData.append(buf, count: n)

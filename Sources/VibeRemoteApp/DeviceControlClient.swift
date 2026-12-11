@@ -30,17 +30,58 @@ public final class DeviceControlClient {
     private let timeoutSeconds: TimeInterval = 22.0
     private let maxOutputBytes: Int = 262_144
     private var generation: UInt64 = 1
-    private var activeProcesses: [Process] = []
+    private var voiceGeneration: UInt64 = 1
+    private var activeProcesses: [(process: Process, isVoice: Bool, logGeneration: UInt64?)] = []
+    private var cancelledLogGenerationFloor: UInt64 = 0
+    private let scriptPathOverride: String?
 
-    public init() {}
+    public convenience init() {
+        self.init(scriptPathOverride: nil)
+    }
+
+    init(scriptPathOverride: String?) {
+        self.scriptPathOverride = scriptPathOverride
+    }
 
     /// Cancels queued work and terminates any in-flight subprocess when safety/target context changes.
     public func invalidatePendingWork() {
         stateLock.lock()
         generation &+= 1
-        let running = activeProcesses
+        let running = activeProcesses.map(\.process)
         activeProcesses.removeAll()
         stateLock.unlock()
+        terminate(running)
+    }
+
+    /// Cancels only log-originated device work at or below `maxGeneration` without touching independent BLE ATVV voice requests.
+    public func cancelLogWork(through maxGeneration: UInt64) {
+        let running = stateLock.withLock { () -> [Process] in
+            cancelledLogGenerationFloor = max(cancelledLogGenerationFloor, maxGeneration)
+            let floor = cancelledLogGenerationFloor
+            let matching = activeProcesses.filter { entry in
+                if let g = entry.logGeneration { return g <= floor }
+                return false
+            }
+            activeProcesses.removeAll { entry in
+                if let g = entry.logGeneration { return g <= floor }
+                return false
+            }
+            return matching.map(\.process)
+        }
+        terminate(running)
+    }
+
+    public func invalidateVoiceWork() {
+        let running = stateLock.withLock {
+            voiceGeneration &+= 1
+            let voice = activeProcesses.filter(\.isVoice)
+            activeProcesses.removeAll(where: \.isVoice)
+            return voice.map(\.process)
+        }
+        terminate(running)
+    }
+
+    private func terminate(_ running: [Process]) {
         for proc in running where proc.isRunning {
             proc.terminate()
             let pid = proc.processIdentifier
@@ -53,6 +94,9 @@ public final class DeviceControlClient {
     }
 
     public func resolveScriptPath() -> String? {
+        if let scriptPathOverride {
+            return FileManager.default.fileExists(atPath: scriptPathOverride) ? scriptPathOverride : nil
+        }
         if let res = Bundle.main.resourceURL {
             let bundled = res.appendingPathComponent("worker/home_devices.py").path
             if FileManager.default.isExecutableFile(atPath: bundled) || FileManager.default.fileExists(atPath: bundled) {
@@ -69,7 +113,12 @@ public final class DeviceControlClient {
     }
 
     /// Executes an explicit colon-separated command such as `"tv:on"`, `"ac_aux:cool:26"`, `"android_primary:open_app:WeChat"`, or `"remote_mac:brightness:50"`.
-    public func executeCommand(_ command: String, completion: @escaping @Sendable (DeviceControlResult) -> Void) {
+    public func executeCommand(
+        _ command: String,
+        logGeneration: UInt64? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
+        completion: @escaping @Sendable (DeviceControlResult) -> Void
+    ) {
         let parts = command.split(separator: ":", maxSplits: 2).map(String.init)
         guard parts.count >= 2 else {
             DispatchQueue.main.async {
@@ -87,7 +136,7 @@ public final class DeviceControlClient {
                 args.append(contentsOf: ["--value", extra])
             } else if op == "open_app" || op == "shortcut" || op == "run_shortcut" {
                 args.append(contentsOf: ["--app", extra])
-            } else if op == "input_text" {
+            } else if op == "input_text" || target == "__local_betterdisplay__" {
                 args.append("--text-stdin")
                 stdinData = extra.data(using: .utf8)
             } else if target == "control_target" {
@@ -96,7 +145,7 @@ public final class DeviceControlClient {
                 args.append(contentsOf: ["--temp", extra])
             }
         }
-        runWorker(args: args, stdinData: stdinData) { data, errorReason in
+        runWorker(args: args, stdinData: stdinData, logGeneration: logGeneration, launchGate: launchGate) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -116,6 +165,8 @@ public final class DeviceControlClient {
     public func tryVoiceCommand(
         _ text: String,
         activeTarget: String? = nil,
+        logGeneration: UInt64? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable (DeviceControlResult) -> Void
     ) {
         let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
@@ -129,7 +180,7 @@ public final class DeviceControlClient {
         if let activeTarget, !activeTarget.isEmpty, activeTarget != "local" {
             args.append(contentsOf: ["--active-target", activeTarget])
         }
-        runWorker(args: args, stdinData: trimmed.data(using: .utf8)) { data, errorReason in
+        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true, logGeneration: logGeneration, launchGate: launchGate) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -180,22 +231,31 @@ public final class DeviceControlClient {
         return .device(id: id, name: name, kind: kind)
     }
 
-    private func currentGeneration() -> UInt64 {
-        stateLock.lock()
-        let gen = generation
-        stateLock.unlock()
-        return gen
+    private struct Generation: Equatable {
+        let general: UInt64
+        let voice: UInt64?
+    }
+
+    // The caller holds stateLock.
+    private func generationForWork(isVoice: Bool) -> Generation {
+        Generation(general: generation, voice: isVoice ? voiceGeneration : nil)
     }
 
     private func runWorker(
         args: [String],
         stdinData: Data? = nil,
+        isVoice: Bool = false,
+        logGeneration: UInt64? = nil,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable ([String: Any]?, String?) -> Void
     ) {
-        let capturedGen = currentGeneration()
+        let capturedGen = stateLock.withLock { generationForWork(isVoice: isVoice) }
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.currentGeneration() == capturedGen else {
+            guard self.stateLock.withLock({
+                self.generationForWork(isVoice: isVoice) == capturedGen
+                    && (logGeneration == nil || logGeneration! > self.cancelledLogGenerationFloor)
+            }) else {
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
             }
@@ -225,26 +285,47 @@ public final class DeviceControlClient {
             process.terminationHandler = { _ in doneSema.signal() }
 
             self.stateLock.lock()
-            if self.generation != capturedGen {
+            if self.generationForWork(isVoice: isVoice) != capturedGen
+                || (logGeneration != nil && logGeneration! <= self.cancelledLogGenerationFloor) {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
             }
-            do {
-                try process.run()
-            } catch {
+            var launchError: Error?
+            let launched: Bool
+            if let launchGate {
+                launched = launchGate {
+                    do {
+                        try process.run()
+                        return true
+                    } catch {
+                        launchError = error
+                        return false
+                    }
+                }
+            } else {
+                do {
+                    try process.run()
+                    launched = true
+                } catch {
+                    launchError = error
+                    launched = false
+                }
+            }
+            guard launched else {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
-                DispatchQueue.main.async { completion(nil, "设备控制器启动失败") }
+                let msg = (launchError != nil) ? "设备控制器启动失败" : "设备操作已取消"
+                DispatchQueue.main.async { completion(nil, msg) }
                 return
             }
-            self.activeProcesses.append(process)
+            self.activeProcesses.append((process, isVoice, logGeneration))
             self.stateLock.unlock()
 
             defer {
                 self.stateLock.lock()
-                self.activeProcesses.removeAll { $0 === process }
+                self.activeProcesses.removeAll { $0.process === process }
                 self.stateLock.unlock()
             }
 
@@ -314,7 +395,7 @@ public final class DeviceControlClient {
             let errData = errBox.get()
             let clipboardRestoreFailed = String(decoding: errData, as: UTF8.self).contains("VR_CLIPBOARD_RESTORE_FAILED")
 
-            guard self.currentGeneration() == capturedGen else {
+            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }) else {
                 let msg = clipboardRestoreFailed ? "设备操作已取消，且剪贴板恢复失败" : "设备操作已取消"
                 DispatchQueue.main.async { completion(nil, msg) }
                 return

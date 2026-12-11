@@ -309,6 +309,14 @@ public enum RemoteWorkMode: String, Codable, Sendable {
     case auto
     case homeVoice
     case codingOnly
+
+    public static func explicitPreference(_ saved: String?) -> Self {
+        saved == Self.homeVoice.rawValue ? .homeVoice : .codingOnly
+    }
+
+    public var otherExplicitMode: Self {
+        self == .homeVoice ? .codingOnly : .homeVoice
+    }
 }
 
 public enum VoiceSessionDestination: String, Codable, Sendable {
@@ -572,6 +580,10 @@ public struct VoiceSessionAuthorization: Equatable, Sendable {
     }
 }
 
+public enum LocalMediaKey: Equatable, Sendable {
+    case volumeUp, volumeDown, mute, playPause, next, previous
+}
+
 public enum PolicyEffect: Equatable, Sendable {
     case invalidateActiveGestures
     case startVoiceCapture(sessionID: String, target: TargetSnapshot)
@@ -589,11 +601,12 @@ public enum PolicyEffect: Equatable, Sendable {
     case resolveApprovalWithMessage(requestID: String, decision: ApprovalDecision, message: String)
     case passthroughApproval(requestID: String)
     case homeVoicePrewarm
-    case homeVoiceAsk(text: String, audible: Bool)
+    case homeVoiceAsk(text: String)
+    case localMedia(LocalMediaKey)
     case homeVoiceStandDown
     case homeVoiceToggleFarFieldPause
-    case homeVoiceSmartMuteOrPause
     case cancelPendingHomeVoice
+    case interruptRemoteVoice(resetASR: Bool)
     case cancelPendingDeviceControl
     case deviceControl(command: String, title: String)
     case showToast(message: String)
@@ -645,11 +658,11 @@ public final class ActionPolicyEngine {
     )
 
     public var catalog: [String: AppSurfaceProfile]
+    public var hasInFlightRemoteVoice = false
     public var micMode: MicInputMode = .holdToTalk
     public var workMode: RemoteWorkMode = .auto
     public var homeVoiceAvailable: Bool = true
     public var deviceControlAvailable: Bool = true
-    public var localComputerID: String = "local_mac"
     public var powerButtonControlsDevice: Bool = true
     public var accessibilityTrusted: Bool = true
     public private(set) var preToolUseApprovalEnabled: Bool = true
@@ -689,12 +702,12 @@ public final class ActionPolicyEngine {
     public private(set) var pendingApprovalQueue: [ApprovalRequest] = []
 
     private let clock: () -> TimeInterval
-    private var homeMusicPausedToggle: Bool = false
 
     // Layer A button-down binding: an OK or Back press must originate AFTER the current request was displayed.
     private var boundApprovalDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64, elevatedThresholdMet: Bool)?
     private var boundApprovalBackDown: (requestID: String, source: InputSourceKind, gestureGen: UInt64)?
     private var boundDirectConfirmDown: (target: TargetSnapshot, source: InputSourceKind, gestureGen: UInt64, appGen: UInt64, thresholdMet: Bool)?
+    private var boundMuteVoiceStop: (source: InputSourceKind, gestureGen: UInt64)?
     private var tuiArrowBoundTarget: (bundleID: String, pid: Int32, windowID: UInt32?, boundElement: TargetSnapshot?)?
 
     private func setTuiArrowMode(_ enabled: Bool, expiresAt: TimeInterval? = nil, boundTarget: TargetSnapshot? = nil, bindElement: Bool = false) {
@@ -740,6 +753,22 @@ public final class ActionPolicyEngine {
         boundDirectConfirmDown != nil
     }
 
+    /// Clears button-hold confirmation bindings originating from a stopped input source.
+    public func clearHeldBindings(for source: InputSourceKind) {
+        if boundDirectConfirmDown?.source == source {
+            boundDirectConfirmDown = nil
+        }
+        if boundApprovalDown?.source == source {
+            boundApprovalDown = nil
+        }
+        if boundApprovalBackDown?.source == source {
+            boundApprovalBackDown = nil
+        }
+        if boundMuteVoiceStop?.source == source {
+            boundMuteVoiceStop = nil
+        }
+    }
+
     public var isApprovalHoldReady: Bool {
         (boundApprovalDown?.elevatedThresholdMet == true) || (boundDirectConfirmDown?.thresholdMet == true)
     }
@@ -783,6 +812,7 @@ public final class ActionPolicyEngine {
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         boundDirectConfirmDown = nil
+        boundMuteVoiceStop = nil
         pendingApprovalQueue.removeAll()
         overlay = .none
         focusGeneration &+= 1
@@ -817,6 +847,7 @@ public final class ActionPolicyEngine {
         boundDirectConfirmDown = nil
         boundApprovalDown = nil
         boundApprovalBackDown = nil
+        boundMuteVoiceStop = nil
         pendingApprovalQueue.removeAll()
         overlay = .none
         focusGeneration &+= 1
@@ -921,10 +952,9 @@ public final class ActionPolicyEngine {
     public func setWorkMode(_ newMode: RemoteWorkMode) -> PolicyResult {
         workMode = newMode
         targetGeneration &+= 1
-        var effects: [PolicyEffect] = [.invalidateActiveGestures, .cancelPendingDeviceControl]
+        var effects: [PolicyEffect] = [.invalidateActiveGestures, .cancelPendingDeviceControl, .cancelPendingHomeVoice]
         if newMode == .codingOnly {
             activeControlTarget = .localMac
-            effects.append(.cancelPendingHomeVoice)
         }
         setTuiArrowMode(false)
         stagedDraft = nil
@@ -940,8 +970,8 @@ public final class ActionPolicyEngine {
         let msg: String
         switch newMode {
         case .auto: msg = "💻+🏠 智能联动模式"
-        case .homeVoice: msg = "🏠 家庭语音模式（↑↓音量 ←→切歌 OK暂停）"
-        case .codingOnly: msg = "💻 仅编程模式"
+        case .homeVoice: msg = "🗣 问答／控机 · 按住 Mic 说话 · \(voiceStopHint)"
+        case .codingOnly: msg = "✍️ 只听写 · 按住 Mic 写入光标（非审批/选项态不发送）"
         }
         effects.append(.showToast(message: msg))
         effects.append(.updateHUD)
@@ -952,9 +982,9 @@ public final class ActionPolicyEngine {
         activeControlTarget = target
         targetGeneration &+= 1
         if case .device = target, workMode == .codingOnly {
-            workMode = .auto
+            workMode = .homeVoice
         }
-        var effects: [PolicyEffect] = [.cancelPendingDeviceControl, .invalidateActiveGestures]
+        var effects: [PolicyEffect] = [.cancelPendingDeviceControl, .cancelPendingHomeVoice, .invalidateActiveGestures]
         _ = cancelAllVoiceSessions(into: &effects)
         setTuiArrowMode(false)
         stagedDraft = nil
@@ -971,7 +1001,7 @@ public final class ActionPolicyEngine {
         case .localMac:
             msg = "💻 已切回本机电脑遥控"
         case .device(_, let name, _):
-            msg = "🎯 已接管 \(name)（长按 Back 退回电脑）"
+            msg = "🎯 已接管 \(name) · 问答／控机（长按 Back 退回电脑）"
         }
         effects.append(.showToast(message: msg))
         effects.append(.updateHUD)
@@ -1095,6 +1125,7 @@ public final class ActionPolicyEngine {
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         boundDirectConfirmDown = nil
+        boundMuteVoiceStop = nil
         targetGeneration &+= 1
         overlay = .approval(request)
         var effects: [PolicyEffect] = [.invalidateActiveGestures, .cancelPendingHomeVoice, .cancelPendingDeviceControl]
@@ -1125,6 +1156,7 @@ public final class ActionPolicyEngine {
         boundApprovalDown = nil
         boundApprovalBackDown = nil
         boundDirectConfirmDown = nil
+        boundMuteVoiceStop = nil
         _ = cancelAllVoiceSessions(into: &effects)
         effects.append(.updateHUD)
         return PolicyResult(effects: effects)
@@ -1415,18 +1447,13 @@ public final class ActionPolicyEngine {
             guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return PolicyResult(effects: [.showToast(message: "未检测到有效语音指令")])
             }
-            let toastSummary = cleaned.replacingOccurrences(of: "\n", with: " ")
-            return PolicyResult(effects: [
-                .homeVoiceAsk(text: cleaned, audible: true),
-                .showToast(message: "🏠 \(toastSummary)"),
-                .updateHUD
-            ])
+            return PolicyResult(effects: [.homeVoiceAsk(text: cleaned), .updateHUD])
         }
 
         if workMode != .codingOnly && (homeVoiceAvailable || deviceControlAvailable),
            let wakeCommand = Self.extractHomeVoiceWakeCommand(from: rawText) {
             return PolicyResult(effects: [
-                .homeVoiceAsk(text: wakeCommand, audible: true),
+                .homeVoiceAsk(text: wakeCommand),
                 .showToast(message: "🏠 \(wakeCommand)"),
                 .updateHUD
             ])
@@ -1668,6 +1695,8 @@ public final class ActionPolicyEngine {
                 boundDirectConfirmDown = nil
             } else if button == .back {
                 boundApprovalBackDown = nil
+            } else if button == .mute {
+                boundMuteVoiceStop = nil
             }
             if button == .mic && micMode == .holdToTalk && isRecording {
                 isRecording = false
@@ -1686,6 +1715,14 @@ public final class ActionPolicyEngine {
     private func handleDown(button: RemoteButton, source: InputSourceKind, generation: UInt64) -> PolicyResult {
         if button == .mic {
             return handleMicDown()
+        }
+        if button == .mute {
+            if isLayerBAllowed(source: source) && canInterruptVoice {
+                boundMuteVoiceStop = (source, generation)
+            } else {
+                boundMuteVoiceStop = nil
+            }
+            return PolicyResult()
         }
         if case .approval(let req) = overlay {
             boundDirectConfirmDown = nil
@@ -1735,6 +1772,20 @@ public final class ActionPolicyEngine {
             return PolicyResult()
         }
 
+        // Cancellation never sends keystrokes or answers an approval, even over a modal.
+        if button == .mute {
+            let hadStopIntent = (boundMuteVoiceStop?.source == source && boundMuteVoiceStop?.gestureGen == generation)
+            boundMuteVoiceStop = nil
+            if isLayerBAllowed(source: source) {
+                if canInterruptVoice {
+                    return interruptVoice()
+                }
+                if hadStopIntent {
+                    return PolicyResult(effects: [.showToast(message: "语音已结束"), .updateHUD])
+                }
+            }
+        }
+
         guard armed, !secureInputActive, currentTarget?.isSecureField != true else {
             return PolicyResult(effects: [.showToast(message: "遥控器已锁定或处于安全输入框")])
         }
@@ -1766,7 +1817,7 @@ public final class ActionPolicyEngine {
         if workMode != .codingOnly, case .device(let devID, let devName, let devKind) = activeControlTarget, deviceControlAvailable {
             switch button {
             case .input:
-                return setControlTarget(.localMac)
+                return setWorkMode(.codingOnly)
             case .up:
                 return PolicyResult(effects: [.deviceControl(command: "\(devID):up", title: "\(devName) 上")])
             case .down:
@@ -1806,51 +1857,22 @@ public final class ActionPolicyEngine {
             }
         }
 
-        // Home-voice-capable seized keys active only outside .codingOnly mode
-        if workMode != .codingOnly {
-            switch button {
-            case .input:
-                return setWorkMode(workMode == .homeVoice ? .auto : .homeVoice)
+        if button == .input {
+            return setWorkMode(workMode.otherExplicitMode)
+        }
 
-            case .volumeUp:
-                if homeVoiceAvailable {
-                    return PolicyResult(effects: [.homeVoiceAsk(text: "音量调大一点", audible: false), .showToast(message: "🔊 音量 +")])
-                }
-                if deviceControlAvailable {
-                    return PolicyResult(effects: [.deviceControl(command: "\(localComputerID):volume_up", title: "电脑音量 +")])
-                }
-                return PolicyResult()
-
-            case .volumeDown:
-                if homeVoiceAvailable {
-                    return PolicyResult(effects: [.homeVoiceAsk(text: "音量调小一点", audible: false), .showToast(message: "🔉 音量 -")])
-                }
-                if deviceControlAvailable {
-                    return PolicyResult(effects: [.deviceControl(command: "\(localComputerID):volume_down", title: "电脑音量 -")])
-                }
-                return PolicyResult()
-
-            case .mute:
-                if homeVoiceAvailable {
-                    return PolicyResult(effects: [.homeVoiceSmartMuteOrPause])
-                }
-                if deviceControlAvailable {
-                    return PolicyResult(effects: [.deviceControl(command: "\(localComputerID):mute", title: "电脑静音")])
-                }
-                return PolicyResult()
-
-            case .power:
-                if deviceControlAvailable && powerButtonControlsDevice {
-                    return PolicyResult(effects: [.deviceControl(command: "power:toggle", title: "电源开关")])
-                }
-                guard homeVoiceAvailable else { return PolicyResult() }
-                return PolicyResult(effects: [.homeVoiceToggleFarFieldPause])
-
-            default:
-                break
+        // These physical controls have fixed actions independent of the Mic mode.
+        switch button {
+        case .volumeUp: return PolicyResult(effects: [.localMedia(.volumeUp)])
+        case .volumeDown: return PolicyResult(effects: [.localMedia(.volumeDown)])
+        case .mute: return PolicyResult(effects: [.localMedia(.mute)])
+        case .power:
+            if deviceControlAvailable && powerButtonControlsDevice {
+                return PolicyResult(effects: [.deviceControl(command: "power:toggle", title: "电源开关")])
             }
-        } else if button == .mute || button == .volumeUp || button == .volumeDown || button == .power || button == .input {
-            return PolicyResult()
+            guard homeVoiceAvailable else { return PolicyResult() }
+            return PolicyResult(effects: [.homeVoiceToggleFarFieldPause])
+        default: break
         }
 
         if workMode == .homeVoice && overlay == .none {
@@ -1862,21 +1884,17 @@ public final class ActionPolicyEngine {
                     backEffects.append(.updateHUD)
                     return PolicyResult(effects: backEffects)
                 }
-                workMode = .auto
-                return PolicyResult(effects: [.invalidateActiveGestures, .homeVoiceStandDown, .showToast(message: "🏠 返回智能模式"), .updateHUD])
+                return setWorkMode(.codingOnly)
             case .left:
-                return PolicyResult(effects: [.homeVoiceAsk(text: "上一首", audible: false), .showToast(message: "⏮ 上一首")])
+                return PolicyResult(effects: [.localMedia(.previous)])
             case .right:
-                return PolicyResult(effects: [.homeVoiceAsk(text: "下一首", audible: false), .showToast(message: "⏭ 下一首")])
+                return PolicyResult(effects: [.localMedia(.next)])
             case .up:
-                return PolicyResult(effects: [.homeVoiceAsk(text: "音量调大一点", audible: false), .showToast(message: "🔊 音量 +")])
+                return PolicyResult(effects: [.localMedia(.volumeUp)])
             case .down:
-                return PolicyResult(effects: [.homeVoiceAsk(text: "音量调小一点", audible: false), .showToast(message: "🔉 音量 -")])
+                return PolicyResult(effects: [.localMedia(.volumeDown)])
             case .ok:
-                homeMusicPausedToggle.toggle()
-                let cmd = homeMusicPausedToggle ? "暂停播放" : "继续播放"
-                let toast = homeMusicPausedToggle ? "⏸ 暂停播放" : "▶ 继续播放"
-                return PolicyResult(effects: [.homeVoiceAsk(text: cmd, audible: false), .showToast(message: toast)])
+                return PolicyResult(effects: [.localMedia(.playPause)])
             case .home:
                 let apps = runningSwitchableApps.isEmpty ? Array(catalog.values.sorted { $0.displayName < $1.displayName }) : runningSwitchableApps
                 overlay = .appSwitcher(selectedIndex: 0, apps: apps)
@@ -1979,6 +1997,7 @@ public final class ActionPolicyEngine {
 
     private func handleLongPressTriggered(button: RemoteButton, threshold: TimeInterval, source: InputSourceKind, generation: UInt64) -> PolicyResult {
         if button == .mute && threshold >= 0.75 {
+            boundMuteVoiceStop = nil
             guard remoteLockGestureEnabled || strictSafetyMode else {
                 return PolicyResult()
             }
@@ -2399,6 +2418,9 @@ public final class ActionPolicyEngine {
                     .updateHUD
                 ])
             }
+            if workMode == .codingOnly && chosen.text != "__stand_down__" {
+                return PolicyResult(effects: [.showToast(message: "按 Back 关闭面板，再短按 Input 切到「问答／控机」"), .updateHUD])
+            }
             overlay = .none
             guard homeVoiceAvailable else {
                 return PolicyResult(effects: [.invalidateActiveGestures, .showToast(message: "家庭语音助理未运行"), .updateHUD])
@@ -2406,7 +2428,7 @@ public final class ActionPolicyEngine {
             if chosen.text == "__stand_down__" {
                 return PolicyResult(effects: [.invalidateActiveGestures, .homeVoiceStandDown, .showToast(message: "🤫 正在抑制远场唤醒…"), .updateHUD])
             }
-            return PolicyResult(effects: [.invalidateActiveGestures, .homeVoiceAsk(text: chosen.text, audible: true), .showToast(message: "🏠 \(chosen.title)"), .updateHUD])
+            return PolicyResult(effects: [.invalidateActiveGestures, .homeVoiceAsk(text: chosen.text), .showToast(message: "🏠 \(chosen.title)"), .updateHUD])
         case .back, .input:
             overlay = .none
             return PolicyResult(effects: [.invalidateActiveGestures, .updateHUD])
@@ -2648,6 +2670,25 @@ public final class ActionPolicyEngine {
             return text
         }
         return extractHomeVoiceWakeCommand(from: text)
+    }
+
+    public var canInterruptVoice: Bool {
+        hasInFlightRemoteVoice || isRecording || !pendingTranscriptionSessions.isEmpty
+    }
+
+    public var voiceStopHint: String {
+        (isLayerBAllowed(source: .iohid) || isLayerBAllowed(source: .btleServerLog))
+            ? "短按静音键停止" : "菜单栏「停止当前语音」"
+    }
+
+    /// Used by a qualified remote and by the local menu, but never routes another key or approval.
+    public func interruptVoice() -> PolicyResult {
+        guard canInterruptVoice else { return PolicyResult() }
+        let resetASR = !pendingTranscriptionSessions.isEmpty
+        var effects: [PolicyEffect] = [.invalidateActiveGestures]
+        _ = cancelAllVoiceSessions(into: &effects)
+        effects += [.interruptRemoteVoice(resetASR: resetASR), .updateHUD]
+        return PolicyResult(effects: effects)
     }
 
     private func isLayerBAllowed(source: InputSourceKind) -> Bool {
