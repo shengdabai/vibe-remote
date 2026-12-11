@@ -28,7 +28,7 @@ final class HomeVoiceRecoveryTests: XCTestCase {
                 with state:
                     if cmd == "ask":
                         if q.get("text") == "auth denied":
-                            out = {"ok": False, "speech": "权限被拒绝", "error_type": "PermissionError"}
+                            out = {"ok": False, "speech": " ", "error": " 权限被拒绝 ", "error_type": "PermissionError"}
                         else:
                             out = {"ok": not paused, "speech": "fresh reply" if not paused else ""}
                     elif cmd == "status":

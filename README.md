@@ -81,7 +81,7 @@ Swift 测试覆盖音频解码、按键解析和权限策略；Python 测试使�
 
 使用短包固件时，如果原生通道未覆盖全部 14 个按键，请参考 [短包诊断与日志通道](docs/TECH.md)，不要用原生批次的结果代替。日志描述文件会更改系统蓝牙日志设置，不是单测所需。探针的 `btle-log` 验收仍需按键和语音样本，生成的报告须交给 [验收脚本的 `--qualification` 路径](scripts/acceptance.sh) 校验和保存。日志通道不能批准 Layer A。即使日志验收通过，交互按键也需在应用菜单中另行启用，该选项不会跨应用重启保留。
 
-已安装常驻服务时，日志验机前先停用它，并退出手动启动的 VibeRemote 和其他验机探针：
+验机前先用当前版本的 [打包脚本](scripts/package-app.sh) 成对更新应用和 `dist/vibe-remote-probe`，不要混用旧产物。旧日志报告须重新验机，原生 HID 报告不受影响。已安装常驻服务时，先停用它，并退出手动启动的 VibeRemote 和其他验机探针：
 
 ```bash
 launchctl bootout "gui/$(id -u)/${VIBE_REMOTE_LABEL:-com.viberemote.app}"
@@ -99,9 +99,9 @@ pgrep -x VibeRemoteApp
 )
 ```
 
-仅当上面两步都成功且原先使用 LaunchAgent 时，再运行 `./scripts/install-launchagent.sh` 恢复后台服务。
+结束验机（包括放弃重试）后，若原先使用 LaunchAgent，运行 `./scripts/install-launchagent.sh` 恢复后台服务。
 
-验收报告保存后，已在运行的应用需要在菜单栏选择「重新读取验收报告」，或在下次启动时重新读取。用菜单显示的验收级别确认是否生效。旧日志验机报告须重新验机，原生 HID 报告不受影响。
+验收报告保存后，已在运行的应用需要在菜单栏选择「重新读取验收报告」，或在下次启动时重新读取。用菜单显示的验收级别确认是否生效。
 
 ### 3. 安装开机自启后台服务与 AI 审批 Hook
 

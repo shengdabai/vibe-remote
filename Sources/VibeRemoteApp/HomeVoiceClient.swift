@@ -129,13 +129,14 @@ public final class HomeVoiceClient {
             guard self.askGate.isCurrent(capturedGen) else { return }
 
             let ok = (resp?["ok"] as? Bool) ?? false
-            let reply = (resp?["speech"] as? String) ?? ""
-            let noServerError = reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && resp?["error"] == nil && resp?["error_type"] == nil
-            let paused = resp != nil && !ok && noServerError && self.pausedStatus(voiceToken: capturedGen) == true
+            let reply = ["speech", "error", "error_type"].lazy.compactMap { key -> String? in
+                let message = (resp?[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return message.isEmpty ? nil : message
+            }.first
+            let paused = resp != nil && !ok && reply == nil && self.pausedStatus(voiceToken: capturedGen) == true
             let speech = paused
                 ? "远场麦克风保持暂停。若需使用家庭语音服务，请先手动恢复监听。"
-                : (reply.isEmpty ? ((resp?["error"] as? String) ?? (resp?["error_type"] as? String) ?? "") : reply)
+                : (reply ?? "")
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.askGate.isCurrent(capturedGen) else {
                     return

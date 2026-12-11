@@ -147,10 +147,8 @@ public final class VibeRemoteAppDelegate: NSObject,
             }
             policy.qualificationTier = logMonitor.isRunning ? .logCompatibility : .voiceOnly
         } else {
-            if logMonitor.isRunning {
-                logMonitor.stop()
-                gestureFSM.invalidateActiveGestures()
-            }
+            logMonitor.stopForDisconnect()
+            gestureFSM.invalidateActiveGestures()
             policy.qualificationTier = .voiceOnly
         }
     }
@@ -531,8 +529,15 @@ public final class VibeRemoteAppDelegate: NSObject,
         let policyRes = policy.tick()
         applyEffects(policyRes.effects)
         syncGestureRepeatEnabled()
+        let logTier = policy.qualificationTier == .logCompatibility
+        let logGeneration = logTier ? logMonitor.activeGeneration : nil
+        if logTier && logGeneration == nil { gestureFSM.invalidateActiveGestures() }
         let gestureEvents = gestureFSM.tick()
         for ev in gestureEvents {
+            if logTier && (logGeneration == nil || logMonitor.activeGeneration != logGeneration) {
+                gestureFSM.invalidateActiveGestures()
+                break
+            }
             let res = policy.handleGesture(ev)
             applyEffects(res.effects)
         }
@@ -1310,13 +1315,18 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     public func logMonitorDidDecodeButtons(_ buttons: Set<RemoteButton>, peripheralUUID: String) {
-        guard policy.qualificationTier == .logCompatibility else { return }
+        guard policy.qualificationTier == .logCompatibility,
+              let generation = logMonitor.activeGeneration else { return }
         syncForegroundTarget()
         let tickRes = policy.tick()
         applyEffects(tickRes.effects)
         syncGestureRepeatEnabled()
         let events = gestureFSM.applySnapshot(buttons, source: .btleServerLog, eventTimestamp: ProcessInfo.processInfo.systemUptime)
         for ev in events {
+            guard logMonitor.activeGeneration == generation else {
+                gestureFSM.invalidateActiveGestures()
+                break
+            }
             handleGestureWithPin(ev)
         }
     }

@@ -23,9 +23,19 @@ public final class BTLEServerLogMonitor {
     private var needsExplicitRestart = false
 
     public var isRunning: Bool { queue.sync { _isRunning } }
-    public var redactedPaused: Bool { queue.sync { _redactedPaused } }
+    var activeGeneration: UInt64? { queue.sync { _isRunning ? generation : nil } }
 
-    public init() {}
+    private let profileInstalled: () -> Bool
+    private let makeLogProcess: () -> Process
+
+    public convenience init() {
+        self.init(profileInstalled: Self.isLoggingProfileInstalled, makeLogProcess: Self.makeSystemLogProcess)
+    }
+
+    init(profileInstalled: @escaping () -> Bool, makeLogProcess: @escaping () -> Process) {
+        self.profileInstalled = profileInstalled
+        self.makeLogProcess = makeLogProcess
+    }
 
     deinit {
         stop()
@@ -71,9 +81,21 @@ public final class BTLEServerLogMonitor {
         return false
     }
 
+    private static func makeSystemLogProcess() -> Process {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        proc.arguments = [
+            "stream",
+            "--style", "ndjson",
+            "--level", "debug",
+            "--predicate", "subsystem == \"com.apple.bluetooth\""
+        ]
+        return proc
+    }
+
     @discardableResult
     public func start(enrolledPeripheralUUID: String) -> Bool {
-        guard Self.isLoggingProfileInstalled() else { return false }
+        guard profileInstalled() else { return false }
         var started = false
         queue.sync {
             guard !_isRunning, !_redactedPaused, !needsExplicitRestart else { return }
@@ -82,14 +104,7 @@ public final class BTLEServerLogMonitor {
             buffer.removeAll()
             parser = BTLEServerLogParser(enrolledPeripheralUUID: enrolledPeripheralUUID)
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-            proc.arguments = [
-                "stream",
-                "--style", "ndjson",
-                "--level", "debug",
-                "--predicate", "subsystem == \"com.apple.bluetooth\""
-            ]
+            let proc = makeLogProcess()
             let pipe = Pipe()
             proc.standardOutput = pipe
             proc.standardError = FileHandle.nullDevice
@@ -129,9 +144,11 @@ public final class BTLEServerLogMonitor {
         }
     }
 
-    public func resetRedactedPause() {
+    /// Automatic Bluetooth disconnect must not invalidate a queued failure notification or clear its latch.
+    func stopForDisconnect() {
         queue.sync {
-            _redactedPaused = false
+            guard _isRunning else { return }
+            teardownLocked(notifyStop: false)
         }
     }
 
