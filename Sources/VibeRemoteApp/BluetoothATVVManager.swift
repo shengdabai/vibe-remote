@@ -188,14 +188,14 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
 
     func connectedFingerprint() -> DeviceFingerprint? {
         bleQueue.sync {
-            guard started, peripheral?.state == .connected else { return nil }
+            guard started, central?.state == .poweredOn, peripheral?.state == .connected else { return nil }
             return fingerprint
         }
     }
 
     func connectedFingerprintWithGeneration() -> (fingerprint: DeviceFingerprint, generation: UInt64)? {
         bleQueue.sync {
-            guard started, peripheral?.state == .connected else { return nil }
+            guard started, central?.state == .poweredOn, peripheral?.state == .connected else { return nil }
             return (fingerprint, lifecycleGeneration)
         }
     }
@@ -203,7 +203,8 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
     /// Runs `body` atomically on `bleQueue` only if the BLE link is still connected at `expectedGeneration`.
     func performIfConnected(expectedGeneration: UInt64, _ body: (DeviceFingerprint) -> Bool) -> Bool {
         bleQueue.sync {
-            guard started, peripheral?.state == .connected, lifecycleGeneration == expectedGeneration else {
+            guard started, central?.state == .poweredOn, peripheral?.state == .connected,
+                  lifecycleGeneration == expectedGeneration else {
                 return false
             }
             return body(fingerprint)
@@ -256,20 +257,30 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
             notifyStateLocked("蓝牙已就绪，检索已配对遥控器…")
             connectOrScanLocked()
         case .unauthorized:
-            lifecycleGeneration &+= 1
-            onBLELinkDownOnQueue?()
-            notifyStateLocked("缺少蓝牙权限，请在系统设置授权")
+            handleCentralUnavailableLocked(reason: "ble_unauthorized", status: "缺少蓝牙权限，请在系统设置授权")
         case .poweredOff:
-            lifecycleGeneration &+= 1
-            onBLELinkDownOnQueue?()
-            notifyStateLocked("蓝牙已关闭")
+            handleCentralUnavailableLocked(reason: "ble_powered_off", status: "蓝牙已关闭")
         case .resetting:
-            lifecycleGeneration &+= 1
-            onBLELinkDownOnQueue?()
-            notifyStateLocked("蓝牙服务正在重置…")
+            handleCentralUnavailableLocked(reason: "ble_resetting", status: "蓝牙服务正在重置…")
         default:
             notifyStateLocked("蓝牙初始化中…")
         }
+    }
+
+    private func handleCentralUnavailableLocked(reason: String, status: String) {
+        lifecycleGeneration &+= 1
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        onBLELinkDownOnQueue?()
+        abortOrFinishVoiceOnLifecycleEndLocked(reason: reason)
+        if let p = peripheral {
+            p.delegate = nil
+        }
+        peripheral = nil
+        fingerprint = DeviceFingerprint()
+        lastBattery = nil
+        resetConnectionStateLocked(status: status)
+        notifyStateLocked(status)
     }
 
     private func connectOrScanLocked() {

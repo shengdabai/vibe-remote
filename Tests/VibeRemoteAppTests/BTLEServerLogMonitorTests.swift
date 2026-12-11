@@ -701,21 +701,29 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         eofMonitor.delegate = eofDelegate
         XCTAssertTrue(eofMonitor.start(enrolledPeripheralUUID: UUID().uuidString))
         let deadline = Date().addingTimeInterval(2.0)
-        while eofMonitor.isRunning && Date() < deadline {
+        // Wait until the monitor's own EOF handler has actually torn down and advanced lastStoppedGeneration
+        // (while the main thread has not yet pumped RunLoop to consume the queued notification).
+        while eofMonitor.lastStoppedGeneration == 0 && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.005)
         }
+        XCTAssertGreaterThan(eofMonitor.lastStoppedGeneration, 0)
         _ = eofMonitor.stopForOptOut()
         wait(for: [eofNotified], timeout: 3)
         XCTAssertFalse(eofMonitor.start(enrolledPeripheralUUID: UUID().uuidString))
 
-        // Verify CodexVoiceClient drains large stderr (>600 KiB) + bounded valid JSON stdout concurrently without pipe deadlock.
+        // Verify CodexVoiceClient drains large stdout (~180 KiB) AND large stderr (~180 KiB) concurrently without pipe deadlock.
         let bigStubURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("vibe-big-codex-\(UUID().uuidString).py")
         try """
         import json, sys
-        sys.stderr.write("E" * 620000)
+        payload = json.dumps({"ok": True, "speech": "ok", "full_text": "X" * 180000}) + "\\n"
+        half_out = len(payload) // 2
+        sys.stdout.write(payload[:half_out])
+        sys.stdout.flush()
+        sys.stderr.write("E" * 180000)
         sys.stderr.flush()
-        print(json.dumps({"ok": True, "speech": "ok", "full_text": "X" * 8192}))
+        sys.stdout.write(payload[half_out:])
+        sys.stdout.flush()
         """
             .write(to: bigStubURL, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: bigStubURL) }

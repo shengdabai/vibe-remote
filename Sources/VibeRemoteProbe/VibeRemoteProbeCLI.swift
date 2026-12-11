@@ -45,6 +45,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var assembler = ATVVFrameAssembler(frameSize: 20, mode: .v1Headerless)
     private var capabilities: ATVVCapabilities = .defaultV10
     private var capabilitiesReceived = false
+    private var pendingDeferredCapabilities: ATVVCapabilities?
+    private var currentVoiceSessionUsedNegotiatedCaps = false
     private var getCapsSent = false
     private var atvvControlSubscribed = false
     private var atvvAudioSubscribed = false
@@ -236,7 +238,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             capturedPCM.append(contentsOf: rem.samples)
             currentVoiceSessionStats.measuredDurationSeconds += Double(rem.samples.count) / Double(max(1, currentSampleRate))
             isVoiceSessionActive = false
-            if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+            if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+               currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                 voiceStats = currentVoiceSessionStats
                 bestVoicePCM = capturedPCM
                 bestVoiceSampleRate = currentSampleRate
@@ -326,7 +329,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             capturedPCM.append(contentsOf: rem.samples)
             currentVoiceSessionStats.measuredDurationSeconds += Double(rem.samples.count) / Double(max(1, currentSampleRate))
             isVoiceSessionActive = false
-            if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+            if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+               currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                 voiceStats = currentVoiceSessionStats
                 bestVoicePCM = capturedPCM
                 bestVoiceSampleRate = currentSampleRate
@@ -901,6 +905,13 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         print("[probe] BLE 已连接: \(peripheral.name ?? "G9N9N") UUID=\(peripheral.identifier.uuidString)")
+        txChar = nil
+        capabilitiesReceived = false
+        pendingDeferredCapabilities = nil
+        getCapsSent = false
+        atvvControlSubscribed = false
+        atvvAudioSubscribed = false
+        atvvReadyObserved = false
         peripheral.discoverServices([
             CBUUID(string: ATVVProtocol.serviceUUIDString),
             CBUUID(string: ATVVProtocol.deviceInfoServiceUUIDString)
@@ -995,16 +1006,21 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         } else if uuid == ATVVProtocol.controlUUIDString, let ev = ATVVControlEvent.parse(data) {
             switch ev {
             case .capabilities(let caps):
-                guard !capabilitiesReceived, !isVoiceSessionActive else {
-                    print("[probe] 忽略重复/迟到 ATVV 能力应答，保留当前解码状态")
+                guard !capabilitiesReceived else {
+                    print("[probe] 忽略重复 ATVV 能力应答，保留当前解码状态")
                     return
                 }
                 capabilities = caps
                 capabilitiesReceived = true
                 refreshATVVReadyObserved()
-                currentSampleRate = caps.sampleRate
-                assembler = ATVVFrameAssembler(frameSize: caps.frameSize, mode: caps.streamMode)
-                print("[probe] ATVV 能力协商完成: version=\(caps.versionString) mode=\(caps.streamMode.rawValue) frameSize=\(caps.frameSize) bytesPerChar=\(caps.bytesPerCharacteristic) sampleRate=\(caps.sampleRate)Hz codec=0x\(String(format: "%02X", caps.selectedCodec))")
+                if isVoiceSessionActive {
+                    pendingDeferredCapabilities = caps
+                    print("[probe] 录音中途收到首个 ATVV 能力应答，已暂存供下一段录音使用")
+                } else {
+                    currentSampleRate = caps.sampleRate
+                    assembler = ATVVFrameAssembler(frameSize: caps.frameSize, mode: caps.streamMode)
+                    print("[probe] ATVV 能力协商完成: version=\(caps.versionString) mode=\(caps.streamMode.rawValue) frameSize=\(caps.frameSize) bytesPerChar=\(caps.bytesPerCharacteristic) sampleRate=\(caps.sampleRate)Hz codec=0x\(String(format: "%02X", caps.selectedCodec))")
+                }
             case .startSearch:
                 if isVoiceSessionActive {
                     print("[probe] 忽略随附 START_SEARCH（HTT 语音流已激活）")
@@ -1017,6 +1033,11 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     print("[probe] 忽略重复 AUDIO_START（当前语音流保持活跃）")
                     return
                 }
+                if let deferred = pendingDeferredCapabilities {
+                    pendingDeferredCapabilities = nil
+                    assembler = ATVVFrameAssembler(frameSize: deferred.frameSize, mode: deferred.streamMode)
+                }
+                currentVoiceSessionUsedNegotiatedCaps = capabilitiesReceived
                 voiceStartedAt = CFAbsoluteTimeGetCurrent()
                 isVoiceSessionActive = true
                 voiceSessionsSeen += 1
@@ -1024,7 +1045,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 currentSampleRate = ATVVCapabilities.sampleRate(forVersion: capabilities.version, codec: codec)
                 assembler.reset()
                 capturedPCM.removeAll(keepingCapacity: true)
-                print("[probe] 语音流已开启 (sessionID=\(sessionID), reason=\(reason), codec=0x\(String(format: "%02X", codec)), sampleRate=\(currentSampleRate)Hz)")
+                print("[probe] 语音流已开启 (sessionID=\(sessionID), reason=\(reason), codec=0x\(String(format: "%02X", codec)), sampleRate=\(currentSampleRate)Hz, negotiated=\(currentVoiceSessionUsedNegotiatedCaps))")
             case .audioSync(_, let seq, let prev, let stepIdx):
                 guard isVoiceSessionActive else { return }
                 assembler.applySync(sequenceNumber: seq, prevSample: prev, stepIndex: stepIdx)
@@ -1038,8 +1059,14 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 currentVoiceSessionStats.frameCount = assembler.decodedFrameCount
                 currentVoiceSessionStats.droppedFrames = assembler.totalDroppedFrames
                 currentVoiceSessionStats.stopReason = "remote_stop_\(r)"
+                if let deferred = pendingDeferredCapabilities {
+                    pendingDeferredCapabilities = nil
+                    currentSampleRate = deferred.sampleRate
+                    assembler = ATVVFrameAssembler(frameSize: deferred.frameSize, mode: deferred.streamMode)
+                }
                 var becameBest = false
-                if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+                if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+                   currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                     voiceStats = currentVoiceSessionStats
                     bestVoicePCM = capturedPCM
                     bestVoiceSampleRate = currentSampleRate
@@ -1072,7 +1099,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             currentVoiceSessionStats.frameCount = assembler.decodedFrameCount
             currentVoiceSessionStats.droppedFrames = assembler.totalDroppedFrames
             currentVoiceSessionStats.measuredDurationSeconds += Double(frames.reduce(0) { $0 + $1.samples.count }) / Double(max(1, currentSampleRate))
-            if currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
+            if (inspectMode || currentVoiceSessionUsedNegotiatedCaps),
+               currentVoiceSessionStats.measuredDurationSeconds >= voiceStats.measuredDurationSeconds {
                 voiceStats = currentVoiceSessionStats
                 bestVoicePCM = capturedPCM
                 bestVoiceSampleRate = currentSampleRate
