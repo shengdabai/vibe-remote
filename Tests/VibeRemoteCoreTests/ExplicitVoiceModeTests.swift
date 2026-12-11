@@ -166,6 +166,26 @@ final class ExplicitVoiceModeTests: XCTestCase {
         }
     }
 
+    func testRestartCannotTurnOldPowerDownIntoDeviceAction() {
+        var now: TimeInterval = 100
+        let gestures = GestureStateMachine(clock: { now })
+        let policy = ActionPolicyEngine(clock: { now })
+        policy.qualificationTier = .logCompatibility
+        policy.logRecoveryLayerBOptIn = true
+        let source = InputSourceKind.btleServerLog
+        for event in gestures.applySnapshot([.power], source: source) { _ = policy.handleGesture(event) }
+        // An EOF or a restart invalidates existing key-down state before receiving the new snapshot.
+        gestures.invalidateActiveGestures()
+        now += 0.2
+        let effects = gestures.applySnapshot([], source: source).flatMap { policy.handleGesture($0).effects }
+        XCTAssertFalse(effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+    }
+
+    func testOlderLogObservationVersionCannotPermitReplay() throws {
+        let old = Data(#"{"methodVersion":3,"systemKeyEvents":0,"completed":true}"#.utf8)
+        XCTAssertFalse(try JSONDecoder().decode(LogPassthroughObservation.self, from: old).allowsReplay)
+    }
+
     func testHIDLockExcludesAnotherAcquisitionUntilOwnerFinishes() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

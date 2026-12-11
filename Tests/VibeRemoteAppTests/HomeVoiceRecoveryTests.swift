@@ -27,7 +27,10 @@ final class HomeVoiceRecoveryTests: XCTestCase {
                     return
                 with state:
                     if cmd == "ask":
-                        out = {"ok": not paused, "speech": "fresh reply" if not paused else ""}
+                        if q.get("text") == "auth denied":
+                            out = {"ok": False, "speech": "权限被拒绝", "error_type": "PermissionError"}
+                        else:
+                            out = {"ok": not paused, "speech": "fresh reply" if not paused else ""}
                     elif cmd == "status":
                         out = {"ok": True, "paused": paused, "working": False}
                     elif cmd in {"resume", "pause"}:
@@ -74,6 +77,15 @@ final class HomeVoiceRecoveryTests: XCTestCase {
             replacement.fulfill()
         }
         wait(for: [replacement], timeout: 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mutations.path))
+
+        let authDenied = expectation(description: "the server's explicit error survives a paused microphone")
+        client.ask(text: "auth denied", audible: false) { ok, speech in
+            XCTAssertFalse(ok)
+            XCTAssertEqual(speech, "权限被拒绝")
+            authDenied.fulfill()
+        }
+        wait(for: [authDenied], timeout: 5)
         XCTAssertFalse(FileManager.default.fileExists(atPath: mutations.path))
 
         let manualResume = expectation(description: "explicit resume accepts a legacy ack")

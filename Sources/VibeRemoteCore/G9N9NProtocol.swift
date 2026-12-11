@@ -291,10 +291,10 @@ public struct LogPassthroughObservation: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey { case methodVersion, systemKeyEvents, completed }
 
-    public init() { methodVersion = 3 }
+    public init() { methodVersion = 4 }
     public mutating func recordSystemKey() { systemKeyEvents += 1 }
     public mutating func finish() { completed = true }
-    public var allowsReplay: Bool { methodVersion == 3 && completed && systemKeyEvents == 0 }
+    public var allowsReplay: Bool { methodVersion == 4 && completed && systemKeyEvents == 0 }
 }
 
 public struct QualificationReport: Codable, Equatable, Sendable {

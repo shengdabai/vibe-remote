@@ -129,10 +129,13 @@ public final class HomeVoiceClient {
             guard self.askGate.isCurrent(capturedGen) else { return }
 
             let ok = (resp?["ok"] as? Bool) ?? false
-            let paused = resp != nil && !ok && self.pausedStatus(voiceToken: capturedGen) == true
+            let reply = (resp?["speech"] as? String) ?? ""
+            let noServerError = reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && resp?["error"] == nil && resp?["error_type"] == nil
+            let paused = resp != nil && !ok && noServerError && self.pausedStatus(voiceToken: capturedGen) == true
             let speech = paused
                 ? "远场麦克风保持暂停。若需使用家庭语音服务，请先手动恢复监听。"
-                : ((resp?["speech"] as? String) ?? "")
+                : (reply.isEmpty ? ((resp?["error"] as? String) ?? (resp?["error_type"] as? String) ?? "") : reply)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.askGate.isCurrent(capturedGen) else {
                     return

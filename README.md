@@ -88,7 +88,18 @@ launchctl bootout "gui/$(id -u)/${VIBE_REMOTE_LABEL:-com.viberemote.app}"
 pgrep -x VibeRemoteApp
 ```
 
-`pgrep` 应无输出。未安装 LaunchAgent 时跳过 `bootout`。日志验机完成后，运行 `./scripts/install-launchagent.sh` 恢复后台服务。
+`pgrep` 应无输出。未安装 LaunchAgent 时跳过 `bootout`。每次使用独立的临时报告，成功后才保存资格报告：
+
+```bash
+(
+  set -e
+  trial_dir="$(mktemp -d)"
+  ./dist/vibe-remote-probe qualify --no-output --source btle-log --button-trials 3 --voice-seconds 5 --json "$trial_dir/qualification.json"
+  ./scripts/acceptance.sh --app ~/Applications/VibeRemote.app --qualification "$trial_dir/qualification.json"
+)
+```
+
+仅当上面两步都成功且原先使用 LaunchAgent 时，再运行 `./scripts/install-launchagent.sh` 恢复后台服务。
 
 验收报告保存后，已在运行的应用需要在菜单栏选择「重新读取验收报告」，或在下次启动时重新读取。用菜单显示的验收级别确认是否生效。旧日志验机报告须重新验机，原生 HID 报告不受影响。
 

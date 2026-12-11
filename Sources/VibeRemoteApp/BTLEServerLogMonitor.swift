@@ -20,6 +20,7 @@ public final class BTLEServerLogMonitor {
     private var generation: UInt64 = 0
     private var _isRunning = false
     private var _redactedPaused = false
+    private var needsExplicitRestart = false
 
     public var isRunning: Bool { queue.sync { _isRunning } }
     public var redactedPaused: Bool { queue.sync { _redactedPaused } }
@@ -75,7 +76,7 @@ public final class BTLEServerLogMonitor {
         guard Self.isLoggingProfileInstalled() else { return false }
         var started = false
         queue.sync {
-            guard !_isRunning, !_redactedPaused else { return }
+            guard !_isRunning, !_redactedPaused, !needsExplicitRestart else { return }
             generation &+= 1
             let activeGen = generation
             buffer.removeAll()
@@ -123,6 +124,8 @@ public final class BTLEServerLogMonitor {
     public func stop() {
         queue.sync {
             teardownLocked(notifyStop: false)
+            needsExplicitRestart = false
+            _redactedPaused = false
         }
     }
 
@@ -144,7 +147,11 @@ public final class BTLEServerLogMonitor {
         parser = nil
         _isRunning = false
         buffer.removeAll()
-        if notifyStop { notifyStoppedLocked(redacted: false) }
+        if notifyStop {
+            // An automatic Bluetooth refresh cannot supersede this failure or keep old key-down state.
+            needsExplicitRestart = true
+            notifyStoppedLocked(redacted: false)
+        }
     }
 
     private func notifyStoppedLocked(redacted: Bool) {

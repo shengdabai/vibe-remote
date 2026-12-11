@@ -141,7 +141,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         if let live = bleManager.connectedFingerprint(),
            report.matchesLogReplayEnvironment(osVersion: os, live: live),
            let uuid = live.peripheralUUID {
-            if !logMonitor.isRunning { _ = logMonitor.start(enrolledPeripheralUUID: uuid) }
+            if !logMonitor.isRunning {
+                gestureFSM.invalidateActiveGestures()
+                _ = logMonitor.start(enrolledPeripheralUUID: uuid)
+            }
             policy.qualificationTier = logMonitor.isRunning ? .logCompatibility : .voiceOnly
         } else {
             if logMonitor.isRunning {
