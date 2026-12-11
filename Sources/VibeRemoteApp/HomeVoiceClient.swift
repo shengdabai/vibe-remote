@@ -129,28 +129,30 @@ public final class HomeVoiceClient {
             var resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
             if let firstResp = resp, (firstResp["ok"] as? Bool) != true {
                 // Manual Power and temporary resume/restore share one control lane.
-                let resumed = self.controlQueue.sync {
+                let attempt: (resumed: Bool, acknowledged: Bool) = self.controlQueue.sync {
                     guard self.askGate.isCurrent(capturedGen),
                           let status = self.sendRequest(["command": "status"], timeoutSeconds: 1.5),
                           (status["ok"] as? Bool) == true,
                           (status["paused"] as? Bool) == true,
-                          (status["working"] as? Bool) == false else { return false }
+                          (status["working"] as? Bool) == false else { return (false, !self.temporaryResume) }
                     let resumeFrame = HomeVoiceDelivery()
                     let reply = self.sendRequest(
                         ["command": "resume"], timeoutSeconds: 2.0,
-                        voiceToken: capturedGen, delivery: resumeFrame
+                        voiceToken: capturedGen, delivery: resumeFrame, finishReadingAfterWrite: true
                     )
                     // A complete write may change the daemon even if the ack is incomplete or lost.
                     if resumeFrame.wasSent { self.temporaryResume = true }
-                    return self.askGate.isCurrent(capturedGen) && self.confirmedPauseState(reply) == false
+                    let acknowledged = !resumeFrame.wasSent || reply != nil
+                    return (self.askGate.isCurrent(capturedGen) && self.confirmedPauseState(reply) == false, acknowledged)
                 }
-                if resumed && self.askGate.isCurrent(capturedGen) {
+                if attempt.resumed && self.askGate.isCurrent(capturedGen) {
                     resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
                 }
                 let restored = self.controlQueue.sync {
                     guard self.temporaryResume else { return true }
                     let pause = self.sendRequest(["command": "pause"], timeoutSeconds: 2.0)
-                    guard self.confirmedPauseState(pause, allowStatusAfterFailure: true) == true else { return false }
+                    guard attempt.acknowledged,
+                          self.confirmedPauseState(pause, allowStatusAfterFailure: true) == true else { return false }
                     self.temporaryResume = false
                     return true
                 }
@@ -274,7 +276,8 @@ public final class HomeVoiceClient {
 
     private func sendRequest(
         _ obj: [String: Any], timeoutSeconds: TimeInterval,
-        voiceToken: UInt64? = nil, delivery: HomeVoiceDelivery? = nil
+        voiceToken: UInt64? = nil, delivery: HomeVoiceDelivery? = nil,
+        finishReadingAfterWrite: Bool = false
     ) -> [String: Any]? {
         guard verifySocketOwnership() else { return nil }
         guard var body = try? JSONSerialization.data(withJSONObject: obj, options: []) else {
@@ -352,10 +355,12 @@ public final class HomeVoiceClient {
         }
         guard sent == body.count else { return nil }
 
+        // A committed resume must settle before we send a compensating pause on another connection.
+        let readToken = finishReadingAfterWrite ? nil : voiceToken
         var respData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         while respData.count < 131_072 {
-            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline, voiceToken: voiceToken) else { return nil }
+            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline, voiceToken: readToken) else { return nil }
             let n = Darwin.recv(fd, &buf, buf.count, 0)
             if n > 0 {
                 respData.append(buf, count: n)

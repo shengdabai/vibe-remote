@@ -291,10 +291,10 @@ public struct LogPassthroughObservation: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey { case methodVersion, systemKeyEvents, completed }
 
-    public init() { methodVersion = 2 }
+    public init() { methodVersion = 3 }
     public mutating func recordSystemKey() { systemKeyEvents += 1 }
     public mutating func finish() { completed = true }
-    public var allowsReplay: Bool { methodVersion == 2 && completed && systemKeyEvents == 0 }
+    public var allowsReplay: Bool { methodVersion == 3 && completed && systemKeyEvents == 0 }
 }
 
 public struct QualificationReport: Codable, Equatable, Sendable {
@@ -414,9 +414,12 @@ public struct QualificationReport: Codable, Equatable, Sendable {
             failures.append("os_leak_observation_unverified")
         }
 
-        let replayEvidenceOK = report.source == .iohid || (
+        let logFirmwareAvailable = report.source != .btleServerLog ||
+            !(report.fingerprint.firmwareRevision?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+        if !logFirmwareAvailable { failures.append("log_firmware_revision_missing_requalify") }
+        let replayEvidenceOK = logFirmwareAvailable && (report.source == .iohid || (
             report.source == .btleServerLog && report.logPassthroughObservation?.allowsReplay == true
-        )
+        ))
         if !replayEvidenceOK { failures.append("log_passthrough_audit_required_or_system_keys_observed") }
         let minTrials = max(3, report.requiredButtonTrials)
         var allButtonsPassed = replayEvidenceOK && report.leakObservationVerified && seizeOK && report.requiredButtonTrials >= 3 && report.requiredVoiceSeconds >= 5.0

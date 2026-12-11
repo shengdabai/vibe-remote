@@ -4,7 +4,7 @@ import XCTest
 
 final class HomeVoiceRecoveryTests: XCTestCase {
     func testStopReleasesBlockedSocketAndLegacyAckRestoresPause() throws {
-        let directory = URL(fileURLWithPath: "/tmp").appendingPathComponent("vr-(UUID().uuidString.prefix(12))")
+        let directory = URL(fileURLWithPath: "/tmp").appendingPathComponent("vr-\(UUID().uuidString.prefix(12))")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -16,6 +16,7 @@ final class HomeVoiceRecoveryTests: XCTestCase {
         from pathlib import Path
         paused = True
         state = threading.Lock()
+        root = Path(sys.argv[2]).parent
         def handle(conn):
             global paused
             with conn:
@@ -24,6 +25,13 @@ final class HomeVoiceRecoveryTests: XCTestCase {
                 if q.get("text") == "blocked":
                     time.sleep(15)
                     return
+                delayed = (root / "delay").exists()
+                if cmd == "resume" and delayed:
+                    (root / "resuming").touch()
+                    until = time.monotonic() + 1.5
+                    while not (root / "release").exists() and time.monotonic() < until:
+                        time.sleep(.01)
+                    time.sleep(.10)
                 with state:
                     if cmd == "ask":
                         out = {"ok": not paused, "speech": "fresh reply" if not paused else ""}
@@ -31,8 +39,12 @@ final class HomeVoiceRecoveryTests: XCTestCase {
                         out = {"ok": True, "paused": paused, "working": False}
                     elif cmd == "resume":
                         paused = False
+                        if delayed:
+                            (root / "resume-completed").touch()
                         out = {"ok": True}
                     else:
+                        if delayed and not (root / "resume-completed").exists():
+                            (root / "wrong-order").touch()
                         paused = True
                         Path(sys.argv[2]).touch()
                         out = {"ok": True}
@@ -75,5 +87,21 @@ final class HomeVoiceRecoveryTests: XCTestCase {
             replacement.fulfill()
         }
         wait(for: [replacement], timeout: 5)
+
+        // Cancel while the remote server deliberately delays applying a complete resume frame.
+        try FileManager.default.removeItem(at: restored)
+        try Data().write(to: directory.appendingPathComponent("delay"))
+        client.ask(text: "delayed", audible: false) { _, _ in XCTFail("must not deliver cancelled reply") }
+        let resuming = directory.appendingPathComponent("resuming")
+        wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: resuming.path) }, object: nil
+        )], timeout: 5)
+        client.cancelPendingAsks(voiceOnly: true)
+        try Data().write(to: directory.appendingPathComponent("release"))
+        wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: restored.path) }, object: nil
+        )], timeout: 5)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("resume-completed").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("wrong-order").path))
     }
 }

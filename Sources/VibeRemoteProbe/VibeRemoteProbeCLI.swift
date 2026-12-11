@@ -84,6 +84,11 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runQualify() -> Int32 {
+        guard let lock = HIDObservationLock.acquire() else {
+            print("[probe] 其他 VibeRemote 进程正在使用按键，或无法取得验机锁。")
+            return 2
+        }
+        defer { withExtendedLifetime(lock) {} }
         print("[probe] 开始 G9N9N 硬件能力验收 (source=\(source.rawValue), trials=\(buttonTrials)/键, voice>=\(Int(voiceSeconds))s, --no-output)")
         print("[probe] 请确保遥控器已在系统蓝牙配对，然后依次按全部 14 颗普通键各 \(buttonTrials) 次，并录制 ≥\(Int(voiceSeconds))s 语音...")
 
@@ -192,6 +197,11 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runInspect() -> Int32 {
+        guard let lock = HIDObservationLock.acquire() else {
+            print("[probe] 其他 VibeRemote 进程正在使用按键，或无法取得验机锁。")
+            return 2
+        }
+        defer { withExtendedLifetime(lock) {} }
         print("[probe] 开始 G9N9N 硬件实时诊断 (seconds=\(Int(inspectSeconds)), source=\(source.rawValue), saveWav=\(saveWavPath ?? "nil"), --no-output)")
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
         if source == .iohid {

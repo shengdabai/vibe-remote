@@ -141,8 +141,8 @@ public final class VibeRemoteAppDelegate: NSObject,
         if let live = bleManager.connectedFingerprint(),
            report.matchesLogReplayEnvironment(osVersion: os, live: live),
            let uuid = live.peripheralUUID {
-            policy.qualificationTier = .logCompatibility
             if !logMonitor.isRunning { _ = logMonitor.start(enrolledPeripheralUUID: uuid) }
+            policy.qualificationTier = logMonitor.isRunning ? .logCompatibility : .voiceOnly
         } else {
             if logMonitor.isRunning {
                 logMonitor.stop()
@@ -1319,11 +1319,17 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     public func logMonitorDidPauseRedacted() {
+        guard logQualification != nil else { return }
+        logQualification = nil
+        policy.qualificationTier = .voiceOnly
         gestureFSM.invalidateActiveGestures()
         hud.refresh(policy: policy, toast: "蓝牙日志仍含 <private>，已安全暂停日志按键恢复")
     }
 
     public func logMonitorDidStopUnexpectedly() {
+        guard logQualification != nil else { return }
+        logQualification = nil
+        policy.qualificationTier = .voiceOnly
         gestureFSM.invalidateActiveGestures()
         hud.refresh(policy: policy, toast: "蓝牙日志监听意外中断，已退回语音模式")
     }

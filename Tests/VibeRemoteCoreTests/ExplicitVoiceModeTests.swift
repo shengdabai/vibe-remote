@@ -60,6 +60,7 @@ final class ExplicitVoiceModeTests: XCTestCase {
         policy.workMode = .homeVoice
         var remote = DeviceFingerprint()
         remote.peripheralUUID = "11111111-2222-3333-4444-555555555555"
+        remote.firmwareRevision = "1.0"
         var voice = VoiceProbeStats()
         voice.frameCount = 300
         voice.measuredDurationSeconds = 6
@@ -98,6 +99,9 @@ final class ExplicitVoiceModeTests: XCTestCase {
             XCTAssertFalse(pressLog(button).effects.contains(.localMedia(key)))
             report.buttonTrials[button.rawValue]?.osLeaksObserved = 0
         }
+        report.fingerprint.firmwareRevision = nil
+        XCTAssertTrue(QualificationReport.validate(report).failures.contains("log_firmware_revision_missing_requalify"))
+        report.fingerprint.firmwareRevision = remote.firmwareRevision
         report.leakObservationVerified = false
         policy.qualificationTier = QualificationReport.validate(report).tier
         XCTAssertEqual(policy.qualificationTier, .voiceOnly)
@@ -151,6 +155,17 @@ final class ExplicitVoiceModeTests: XCTestCase {
         XCTAssertEqual(policy.handleGesture(press(.volumeUp)).effects, [.localMedia(.volumeUp)])
         XCTAssertEqual(policy.handleGesture(press(.mute)).effects, [.localMedia(.mute)])
         XCTAssertTrue(policy.handleGesture(press(.power)).effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+    }
+
+    func testHIDLockExcludesAnotherAcquisitionUntilOwnerFinishes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let location = dir.appendingPathComponent("hid-observation.lock")
+        var audit = HIDObservationLock.acquire(at: location)
+        XCTAssertNotNil(audit)
+        XCTAssertNil(HIDObservationLock.acquire(at: location))
+        audit = nil
+        XCTAssertNotNil(HIDObservationLock.acquire(at: location))
     }
 
     func testMuteConsumesActiveVoiceWithoutMusicOrForegroundKeys() throws {
