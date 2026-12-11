@@ -200,6 +200,30 @@ public struct TargetSnapshot: Equatable, Sendable {
             && focusedElementFingerprint == other.focusedElementFingerprint
     }
 
+    /// Matches the same control in the same window even when a dynamic web/editor input
+    /// resizes or shifts slightly on screen during dictation.
+    public func matchesInputElementIgnoringGeometry(_ other: TargetSnapshot) -> Bool {
+        if matchesInputElement(other) {
+            return true
+        }
+        guard focusResolved,
+              other.focusResolved,
+              !focusedElementFingerprint.isEmpty,
+              !other.focusedElementFingerprint.isEmpty,
+              bundleID == other.bundleID,
+              pid == other.pid,
+              windowID == other.windowID else {
+            return false
+        }
+        let aParts = focusedElementFingerprint.split(separator: "|", omittingEmptySubsequences: false)
+        let bParts = other.focusedElementFingerprint.split(separator: "|", omittingEmptySubsequences: false)
+        // Real AX fingerprints have 8 parts: role|subrole|desc|id|placeholder|title|elemGeometry|windowBoxKey
+        guard aParts.count >= 8, bParts.count >= 8 else {
+            return false
+        }
+        return aParts[0..<6].elementsEqual(bParts[0..<6])
+    }
+
     public func matchesSameBoundControl(_ other: TargetSnapshot) -> Bool {
         guard bundleID == other.bundleID,
               pid == other.pid,
@@ -589,6 +613,7 @@ public enum PolicyEffect: Equatable, Sendable {
     case startVoiceCapture(sessionID: String, target: TargetSnapshot)
     case stopVoiceCapture(cancel: Bool)
     case insertDraft(token: String, text: String, target: TargetSnapshot)
+    case preserveClipboard(text: String, toast: String)
     case sendReturn(target: TargetSnapshot)
     case sendConfirmReturn(target: TargetSnapshot)
     case sendEscape(target: TargetSnapshot)
@@ -925,21 +950,34 @@ public final class ActionPolicyEngine {
                 effects.append(.updateHUD)
             }
             if !sameInputElement || appChanged || windowChanged {
-                let shouldCancelSession: (VoiceSessionAuthorization) -> Bool = { session in
-                    if session.destination == .codingDraft || session.destination == .tuiOptionDecision {
+                let shouldCancelActive: (VoiceSessionAuthorization) -> Bool = { session in
+                    if session.destination == .tuiOptionDecision || session.tuiArrowModeAtStart {
                         return appChanged || windowChanged || !sameInputElement
+                    }
+                    if session.destination == .codingDraft {
+                        // Only cancel active plain dictation on actual app/window switch so dynamic
+                        // web layouts or AX wrapper refreshes inside the same window never cut off speech.
+                        return appChanged || windowChanged
                     }
                     return false
                 }
-                let activeShouldCancel = activeVoiceSession.map(shouldCancelSession) ?? false
-                let hasPendingToCancel = pendingTranscriptionSessions.values.contains(where: shouldCancelSession)
+                let shouldCancelPending: (VoiceSessionAuthorization) -> Bool = { session in
+                    if session.destination == .tuiOptionDecision || session.tuiArrowModeAtStart {
+                        return appChanged || windowChanged || !sameInputElement
+                    }
+                    // Keep plain pending .codingDraft ASR sessions so handleCompletedTranscription can
+                    // still preserve transcribed text on the clipboard if focus moved away.
+                    return false
+                }
+                let activeShouldCancel = activeVoiceSession.map(shouldCancelActive) ?? false
+                let hasPendingToCancel = pendingTranscriptionSessions.values.contains(where: shouldCancelPending)
                 if activeShouldCancel || hasPendingToCancel {
                     if activeShouldCancel {
                         isRecording = false
                         activeVoiceSession = nil
                         effects.append(.stopVoiceCapture(cancel: true))
                     }
-                    pendingTranscriptionSessions = pendingTranscriptionSessions.filter { !shouldCancelSession($0.value) }
+                    pendingTranscriptionSessions = pendingTranscriptionSessions.filter { !shouldCancelPending($0.value) }
                     effects.append(.showToast(message: "焦点已切换，录音已取消"))
                     effects.append(.updateHUD)
                 }
@@ -1248,7 +1286,7 @@ public final class ActionPolicyEngine {
                 chosenTarget = Self.homeVoiceTarget
             case .codingOnly:
                 guard accessibilityTrusted else { return .failure(.accessibilityRequired) }
-                guard let target = (verifiedAllowlistedTarget() ?? verifiedAnyEditableTextTarget()) else {
+                guard let target = (verifiedAllowlistedTarget() ?? verifiedAnyEditableTextTarget() ?? verifiedAnyResolvedLocalAppTarget()) else {
                     return .failure(.codingFocusUnresolved)
                 }
                 chosenDestination = .codingDraft
@@ -1311,8 +1349,29 @@ public final class ActionPolicyEngine {
         guard let active = authorizedSession else {
             return PolicyResult(effects: [.showToast(message: "录音会话无效")])
         }
+        let cleanedDraftFallback: String = {
+            guard active.destination == .codingDraft else { return "" }
+            let effective = (activeControlTarget == .localMac && !active.tuiArrowModeAtStart)
+                ? (Self.extractDictateCommand(from: rawText) ?? rawText)
+                : rawText
+            let startProfile = catalog[active.target.bundleID]
+            let isTerm = (startProfile?.isTerminal == true) || active.target.isTerminalInput
+            return isTerm
+                ? TextSanitizer.sanitizeForTerminal(effective)
+                : TextSanitizer.sanitizeForDesktopComposer(effective, allowMultiline: true)
+        }()
+        func preserveDraftOrToast(_ toast: String, fallbackToast: String) -> PolicyResult {
+            if !cleanedDraftFallback.isEmpty {
+                return PolicyResult(effects: [.preserveClipboard(text: cleanedDraftFallback, toast: toast), .updateHUD])
+            }
+            return PolicyResult(effects: [.showToast(message: fallbackToast)])
+        }
+
         guard armed, !secureInputActive, currentTarget?.isSecureField != true else {
-            return PolicyResult(effects: [.showToast(message: "遥控器已锁定或处于安全输入，草稿保留在浮窗")])
+            return preserveDraftOrToast(
+                "📋 遥控器已锁定或处于安全输入，转写已保留在剪贴板（按 ⌘V 粘贴）",
+                fallbackToast: "遥控器已锁定或处于安全输入，草稿保留在浮窗"
+            )
         }
 
         if active.destination == .approvalDecision {
@@ -1320,7 +1379,10 @@ public final class ActionPolicyEngine {
         }
 
         guard overlay == .none else {
-            return PolicyResult(effects: [.showToast(message: "审批/交互浮层激活中，已忽略延迟语音结果")])
+            return preserveDraftOrToast(
+                "📋 审批/交互浮层激活中，转写已保留在剪贴板（按 ⌘V 粘贴）",
+                fallbackToast: "审批/交互浮层激活中，已忽略延迟语音结果"
+            )
         }
 
         let sameAppSession = (appGeneration == active.appGeneration)
@@ -1459,18 +1521,32 @@ public final class ActionPolicyEngine {
             ])
         }
 
-        guard sameElementSession,
+        let sameWindowGeometryDrift = sameAppSession
+            && currentTarget.map {
+                $0.focusResolved
+                    && !$0.isSecureField
+                    && $0.matchesInputElementIgnoringGeometry(targetAtStart)
+                    && $0.matchesInputElementIgnoringGeometry(active.target)
+            } == true
+        guard (sameElementSession || sameWindowGeometryDrift),
               let current = currentTarget,
-              current.matchesInputElement(targetAtStart),
-              current.matchesInputElement(active.target),
+              (sameElementSession
+                ? (current.matchesInputElement(targetAtStart) && current.matchesInputElement(active.target))
+                : sameWindowGeometryDrift),
               current.focusResolved,
               !current.isSecureField else {
-            return PolicyResult(effects: [.showToast(message: "焦点已变化（未写入）：\(rawText)")])
+            return preserveDraftOrToast(
+                "📋 焦点已变化，转写已保留在剪贴板（按 ⌘V 粘贴）",
+                fallbackToast: "焦点已变化（未写入）：\(rawText)"
+            )
         }
         let profile = catalog[current.bundleID]
-        let allowedSurface = current.isEditableTextFocus || current.isTerminalInput
+        let allowedSurface = current.isEditableTextFocus || current.isTerminalInput || workMode == .codingOnly
         guard allowedSurface else {
-            return PolicyResult(effects: [.showToast(message: "焦点非可编辑文本（未写入）：\(rawText)")])
+            return preserveDraftOrToast(
+                "📋 焦点非可编辑文本，转写已保留在剪贴板（按 ⌘V 粘贴）",
+                fallbackToast: "焦点非可编辑文本（未写入）：\(rawText)"
+            )
         }
         let isTerminal = (profile?.isTerminal == true) || current.isTerminalInput
         let effectiveText = (active.destination == .codingDraft && activeControlTarget == .localMac && !active.tuiArrowModeAtStart)
@@ -1614,7 +1690,12 @@ public final class ActionPolicyEngine {
     }
 
     /// Confirms whether a draft insertion actually succeeded in a verified surface before arming Return.
-    public func confirmDraftInserted(token: String, verifiedAXInsertion: Bool, pastedUnconfirmed: Bool) -> PolicyResult {
+    public func confirmDraftInserted(
+        token: String,
+        verifiedAXInsertion: Bool,
+        pastedUnconfirmed: Bool,
+        copiedToClipboard: Bool = false
+    ) -> PolicyResult {
         guard let pending = pendingDraftInsertion, pending.token == token else {
             return PolicyResult()
         }
@@ -1623,13 +1704,19 @@ public final class ActionPolicyEngine {
         guard verifiedAXInsertion else {
             stagedDraft = nil
             if pastedUnconfirmed {
+                let msg = copiedToClipboard
+                    ? "已粘贴至 \(pending.displayName)（文本已留剪贴板，未上屏可直接 ⌘V）"
+                    : "草稿已粘贴至 \(pending.displayName)（未确认回读，按 ←/→ 或 Netflix 选确认或键盘回车发送）"
                 return PolicyResult(effects: [
-                    .showToast(message: "草稿已粘贴至 \(pending.displayName)（未确认回读，按 ←/→ 或 Netflix 选确认或键盘回车发送）"),
+                    .showToast(message: msg),
                     .updateHUD
                 ])
             }
+            let failMsg = copiedToClipboard
+                ? "⚠️ 自动输入未生效，文本已保留在剪贴板（按 ⌘V 粘贴）"
+                : "草稿插入失败，未武装回车"
             return PolicyResult(effects: [
-                .showToast(message: "草稿插入失败，未武装回车"),
+                .showToast(message: failMsg),
                 .updateHUD
             ])
         }
@@ -2738,6 +2825,16 @@ public final class ActionPolicyEngine {
               !secureInputActive,
               target.focusResolved,
               target.isEditableTextFocus,
+              !target.isSecureField else {
+            return nil
+        }
+        return target
+    }
+
+    private func verifiedAnyResolvedLocalAppTarget() -> TargetSnapshot? {
+        guard let target = currentTarget,
+              !secureInputActive,
+              target.focusResolved,
               !target.isSecureField else {
             return nil
         }

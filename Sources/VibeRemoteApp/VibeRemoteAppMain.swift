@@ -83,6 +83,12 @@ public final class VibeRemoteAppDelegate: NSObject,
         setupMenuBar()
 
         bleManager.delegate = self
+        injector.onUnobservedPaste = { [weak self] target, text in
+            guard let self else { return }
+            self.logEvent("pasteUnobserved target=\(target.bundleID) len=\(text.count) clipboard_preserved=true")
+            if case .approval = self.policy.overlay { return }
+            self.hud.refresh(policy: self.policy, toast: "⚠️ 目标未接收粘贴，文本已保留在剪贴板（按 ⌘V 粘贴）")
+        }
         bleManager.onBLELinkDownOnQueue = { [weak self] in
             guard let self else { return }
             if let stoppedGen = self.logMonitor.stopForDisconnect() {
@@ -841,8 +847,17 @@ public final class VibeRemoteAppDelegate: NSObject,
             case .insertDraft(let token, let text, let target):
                 guard logStillActive() else { break }
                 let profile = policy.catalog[target.bundleID]
-                guard target.isEditableTextFocus || target.isTerminalInput else {
-                    let confirm = policy.confirmDraftInserted(token: token, verifiedAXInsertion: false, pastedUnconfirmed: false)
+                let allowUniversal = (policy.workMode == .codingOnly)
+                let role = target.focusedElementFingerprint.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+                guard target.isEditableTextFocus || target.isTerminalInput || allowUniversal else {
+                    let copied = injector.preserveTextOnClipboard(text)
+                    logEvent("insertDraft target=\(target.bundleID) role=\(role) editable=\(target.isEditableTextFocus) outcome=non_editable_copied copied=\(copied) len=\(text.count)")
+                    let confirm = policy.confirmDraftInserted(
+                        token: token,
+                        verifiedAXInsertion: false,
+                        pastedUnconfirmed: false,
+                        copiedToClipboard: copied
+                    )
                     applyEffects(confirm.effects, logGeneration: logGeneration)
                     continue
                 }
@@ -853,15 +868,24 @@ public final class VibeRemoteAppDelegate: NSObject,
                         expectedTarget: target,
                         profile: profile,
                         pinKey: activeVoiceSessionIDForInsert,
-                        saveDraftPinKey: token
+                        saveDraftPinKey: token,
+                        allowUniversalPaste: allowUniversal
                     )
                 }) else { break }
+                logEvent("insertDraft target=\(target.bundleID) role=\(role) editable=\(target.isEditableTextFocus) outcome=\(outcome.rawValue) len=\(text.count)")
                 let confirm = policy.confirmDraftInserted(
                     token: token,
                     verifiedAXInsertion: outcome == .confirmedAX,
-                    pastedUnconfirmed: outcome == .pastedUnconfirmed
+                    pastedUnconfirmed: outcome == .pastedUnconfirmed,
+                    copiedToClipboard: outcome == .copiedToClipboard || outcome == .pastedUnconfirmed
                 )
                 applyEffects(confirm.effects, logGeneration: logGeneration)
+            case .preserveClipboard(let text, let toast):
+                guard logStillActive() else { break }
+                let copied = injector.preserveTextOnClipboard(text)
+                logEvent("preserveClipboard copied=\(copied) len=\(text.count)")
+                latestToast = copied ? toast : "⚠️ 写入失败且剪贴板不可用"
+                shouldUpdateHUD = true
             case .sendConfirmReturn(let target):
                 guard logStillActive() else { break }
                 let pinKey = activeVoiceSessionIDForInsert ?? "direct-ok"
@@ -1084,11 +1108,20 @@ public final class VibeRemoteAppDelegate: NSObject,
                     let sanitized = TextSanitizer.sanitizeForDesktopComposer(dictateText, allowMultiline: true)
                     var outcome: DraftInsertionOutcome = .failed
                     guard runLogGated({ outcome = injector.insertTextIntoCurrentFocus(sanitized) }) else { break }
-                    let ok = (outcome == .confirmedAX || outcome == .pastedUnconfirmed)
-                    lastVoiceEvent = "dictate_any:\(ok ? "ok" : "fail")"
-                    logEvent("dictateAny ok=\(ok) len=\(sanitized.count)")
+                    lastVoiceEvent = "dictate_any:\(outcome.rawValue)"
+                    logEvent("dictateAny outcome=\(outcome.rawValue) len=\(sanitized.count)")
                     if case .approval = policy.overlay { break }
-                    let msg = ok ? "⌨️ 已输入：\(String(sanitized.prefix(40)))" : "⚠️ 未检测到可输入光标或未授辅助功能权限"
+                    let msg: String
+                    switch outcome {
+                    case .confirmedAX:
+                        msg = "⌨️ 已输入：\(String(sanitized.prefix(40)))"
+                    case .pastedUnconfirmed:
+                        msg = "⌨️ 已粘贴（已留剪贴板，未上屏可 ⌘V）：\(String(sanitized.prefix(30)))"
+                    case .copiedToClipboard:
+                        msg = "📋 自动输入失败，文本已保留在剪贴板（按 ⌘V 粘贴）"
+                    case .failed:
+                        msg = "⚠️ 未检测到可输入光标或未授辅助功能权限"
+                    }
                     hud.refresh(policy: policy, toast: msg)
                     rebuildMenu()
                     break

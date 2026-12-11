@@ -7,14 +7,78 @@ import VibeRemoteCore
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
 
-public enum DraftInsertionOutcome: Equatable, Sendable {
+public enum DraftInsertionOutcome: String, Equatable, Sendable {
     case confirmedAX
     case pastedUnconfirmed
+    case copiedToClipboard
     case failed
+}
+
+public struct AXTextState: Equatable, Sendable {
+    public let value: String?
+    public let charCount: Int?
+    public let selectedLocation: Int?
+    public let selectedLength: Int?
+
+    public init(value: String? = nil, charCount: Int? = nil, selectedLocation: Int? = nil, selectedLength: Int? = nil) {
+        self.value = value
+        self.charCount = charCount
+        self.selectedLocation = selectedLocation
+        self.selectedLength = selectedLength
+    }
+
+    public var isReadable: Bool {
+        value != nil || charCount != nil
+    }
 }
 
 public final class TextInjector {
     private static let ephemeralPasteType = NSPasteboard.PasteboardType("com.viberemote.ephemeral-paste")
+    private static let webOrRichEditorBundleIDs: Set<String> = [
+        // Browsers (AXSelectedText frequently returns .success without mutating DOM / React state)
+        "com.google.Chrome",
+        "com.google.Chrome.canary",
+        "com.google.Chrome.beta",
+        "com.apple.Safari",
+        "com.apple.SafariTechnologyPreview",
+        "company.thebrowser.Browser",
+        "company.thebrowser.dia",
+        "com.microsoft.edgemac",
+        "com.brave.Browser",
+        "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "com.operasoftware.Opera",
+        "com.vivaldi.Vivaldi",
+        "com.kagi.kagimacOS",
+        "ai.perplexity.comet",
+        "com.sigmaos.sigmaos.macos",
+        "net.waterfox.waterfox",
+        // Electron / WebView / rich-editor chat & productivity tools
+        "com.tencent.xinWeChat",
+        "com.tencent.WeWorkMac",
+        "com.electron.lark",
+        "com.larksuite.larkApp",
+        "com.bytedance.feishu",
+        "com.dingtalk.mac",
+        "notion.id",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+        "md.obsidian",
+        "com.linear",
+        "com.figma.Desktop",
+        "ru.keepcoder.Telegram",
+        "com.openai.chat",
+        "com.openai.codex",
+        "com.anthropic.claudefordesktop",
+        "com.google.antigravity",
+        "com.todesktop.230313mzl4w4u92",
+        "com.microsoft.VSCode",
+        "com.stablyai.orca",
+        "com.claudepot.app"
+    ]
+    private static let containerPasteOnlyRoles: Set<String> = [
+        "AXWebArea", "AXGroup", "AXScrollArea", "AXWindow", "AXStaticText"
+    ]
     private let pasteLock = NSLock()
     private let pinLock = NSLock()
     private var pinnedElements: [String: (element: AXUIElement, windowID: UInt32?, bundleID: String, pid: pid_t)] = [:]
@@ -25,8 +89,180 @@ public final class TextInjector {
     private var failedRestoreChangeCount: Int?
     private var manualAXEnabledPIDs: Set<pid_t> = []
     private var manualAXLastFailTime: [pid_t: TimeInterval] = [:]
+    public var onUnobservedPaste: ((TargetSnapshot, String) -> Void)?
 
     public init() {}
+
+    public static func shouldPreferClipboardPaste(
+        bundleID: String,
+        role: String,
+        subrole: String = "",
+        isTerminal: Bool,
+        profile: AppSurfaceProfile?,
+        isWebDOMElement: Bool
+    ) -> Bool {
+        if isTerminal || profile?.isTerminal == true || profile?.avoidAXSelectedText == true {
+            return true
+        }
+        if webOrRichEditorBundleIDs.contains(bundleID) {
+            return true
+        }
+        if isWebDOMElement || subrole == "AXContentEditable" {
+            return true
+        }
+        return containerPasteOnlyRoles.contains(role)
+    }
+
+    /// Verifies that an AX insertion or Cmd+V paste actually mutated the element's text state.
+    public static func didAXInsertionTakeEffect(
+        before: AXTextState,
+        after: AXTextState,
+        insertedText: String
+    ) -> Bool {
+        guard !insertedText.isEmpty else { return false }
+        let insertedUTF16 = insertedText.utf16.count
+        let replacedLen = max(0, before.selectedLength ?? 0)
+
+        if let bVal = before.value, let aVal = after.value {
+            if aVal != bVal {
+                if aVal.contains(insertedText) {
+                    return true
+                }
+                let normalizedInserted = insertedText.replacingOccurrences(of: "\r\n", with: "\n")
+                let normalizedAfter = aVal.replacingOccurrences(of: "\r\n", with: "\n")
+                if normalizedAfter.contains(normalizedInserted) {
+                    return true
+                }
+                let expectedMin = bVal.utf16.count - replacedLen + normalizedInserted.utf16.count
+                return normalizedAfter.utf16.count >= expectedMin && normalizedAfter.utf16.count > bVal.utf16.count - replacedLen
+            }
+            if replacedLen == insertedUTF16,
+               let bLoc = before.selectedLocation,
+               let aLoc = after.selectedLocation,
+               (after.selectedLength ?? 0) == 0,
+               aLoc == bLoc + insertedUTF16 {
+                return true
+            }
+            return false
+        }
+
+        if let bCount = before.charCount, let aCount = after.charCount {
+            let expectedMin = bCount - replacedLen + insertedUTF16
+            if aCount >= expectedMin && aCount > bCount - replacedLen {
+                return true
+            }
+            if replacedLen == insertedUTF16,
+               let bLoc = before.selectedLocation,
+               let aLoc = after.selectedLocation,
+               (after.selectedLength ?? 0) == 0,
+               aLoc == bLoc + insertedUTF16 {
+                return true
+            }
+            return false
+        }
+
+        return false
+    }
+
+    private func isWebDOMElement(_ axElem: AXUIElement) -> Bool {
+        var domObj: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axElem, "AXDOMIdentifier" as CFString, &domObj) == .success {
+            return true
+        }
+        domObj = nil
+        if AXUIElementCopyAttributeValue(axElem, "AXDOMClassList" as CFString, &domObj) == .success {
+            return true
+        }
+        domObj = nil
+        if AXUIElementCopyAttributeValue(axElem, "AXLoaded" as CFString, &domObj) == .success {
+            return true
+        }
+        var cur: AXUIElement = axElem
+        for _ in 0..<4 {
+            var parentObj: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parentObj) == .success,
+                  let parentVal = parentObj,
+                  CFGetTypeID(parentVal) == AXUIElementGetTypeID() else {
+                break
+            }
+            let parent = parentVal as! AXUIElement
+            var roleObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(parent, kAXRoleAttribute as CFString, &roleObj) == .success,
+               (roleObj as? String) == "AXWebArea" {
+                return true
+            }
+            cur = parent
+        }
+        return false
+    }
+
+    private func readAXTextState(_ axElem: AXUIElement) -> AXTextState {
+        var valObj: CFTypeRef?
+        let val = (AXUIElementCopyAttributeValue(axElem, kAXValueAttribute as CFString, &valObj) == .success)
+            ? (valObj as? String)
+            : nil
+        var countObj: CFTypeRef?
+        let count = (AXUIElementCopyAttributeValue(axElem, kAXNumberOfCharactersAttribute as CFString, &countObj) == .success)
+            ? (countObj as? Int)
+            : nil
+        var rangeObj: CFTypeRef?
+        var loc: Int?
+        var len: Int?
+        if AXUIElementCopyAttributeValue(axElem, kAXSelectedTextRangeAttribute as CFString, &rangeObj) == .success,
+           let rVal = rangeObj,
+           CFGetTypeID(rVal) == AXValueGetTypeID() {
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rVal as! AXValue, .cfRange, &cfRange) {
+                loc = cfRange.location
+                len = cfRange.length
+            }
+        }
+        return AXTextState(value: val, charCount: count, selectedLocation: loc, selectedLength: len)
+    }
+
+    @discardableResult
+    public func preserveTextOnClipboard(_ text: String) -> Bool {
+        preserveText(text, on: .general)
+    }
+
+    @discardableResult
+    public func preserveText(_ text: String, on pb: NSPasteboard) -> Bool {
+        guard !text.isEmpty else { return false }
+        pasteLock.lock()
+        defer { pasteLock.unlock() }
+        return preserveTextLocked(text, on: pb)
+    }
+
+    private func preserveTextLocked(_ text: String, on pb: NSPasteboard) -> Bool {
+        clipboardTransactionSeq &+= 1
+        preservedOriginalClipboard = nil
+        activeTempPasteboardChangeCount = nil
+        activeTempPasteboardToken = nil
+        failedRestoreChangeCount = nil
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        pb.clearContents()
+        return pb.writeObjects([item])
+    }
+
+    private func promoteEphemeralClipboardToPermanent(
+        pb: NSPasteboard,
+        txSeq: UInt64,
+        ownedChangeCount: Int,
+        markerToken: String
+    ) {
+        pasteLock.lock()
+        defer { pasteLock.unlock() }
+        guard clipboardTransactionSeq == txSeq,
+              pb.changeCount == ownedChangeCount,
+              pb.string(forType: Self.ephemeralPasteType) == markerToken else {
+            return
+        }
+        preservedOriginalClipboard = nil
+        activeTempPasteboardChangeCount = nil
+        activeTempPasteboardToken = nil
+        failedRestoreChangeCount = nil
+    }
 
     public func resetManualAXCache() {
         manualAXEnabledPIDs.removeAll()
@@ -183,7 +419,14 @@ public final class TextInjector {
 
         var elemObj: CFTypeRef?
         var elemResult = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &elemObj)
-        if elemResult != .success && !manualAXEnabledPIDs.contains(pid) {
+        let initialElemIsWindowOnly: Bool = {
+            guard elemResult == .success, let el = elemObj, CFGetTypeID(el) == AXUIElementGetTypeID() else { return false }
+            var rObj: CFTypeRef?
+            let r = (AXUIElementCopyAttributeValue(el as! AXUIElement, kAXRoleAttribute as CFString, &rObj) == .success) ? (rObj as? String) : nil
+            return r == "AXWindow"
+        }()
+        let needsManualAXHydration = (elemResult != .success) || (Self.webOrRichEditorBundleIDs.contains(bundleID) && initialElemIsWindowOnly)
+        if needsManualAXHydration && !manualAXEnabledPIDs.contains(pid) {
             let now = ProcessInfo.processInfo.systemUptime
             if now - (manualAXLastFailTime[pid] ?? -10.0) >= 2.0 {
                 let r1 = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -212,6 +455,24 @@ public final class TextInjector {
                     manualAXLastFailTime[pid] = now
                 }
             }
+        }
+
+        if elemResult != .success || elemObj == nil {
+            let sysWide = AXUIElementCreateSystemWide()
+            var sysElemObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &sysElemObj) == .success,
+               let sysVal = sysElemObj,
+               CFGetTypeID(sysVal) == AXUIElementGetTypeID() {
+                var sysPid: pid_t = 0
+                if AXUIElementGetPid(sysVal as! AXUIElement, &sysPid) == .success, sysPid == pid {
+                    elemObj = sysVal
+                    elemResult = .success
+                }
+            }
+        }
+        if (elemResult != .success || elemObj == nil), windowResolved, let win = windowObj {
+            elemObj = win
+            elemResult = .success
         }
 
         var elemFingerprint = ""
@@ -260,14 +521,15 @@ public final class TextInjector {
             elemFingerprint = "\(role)|\(subrole)|\(desc)|\(elemIdentifier)|\(elemPlaceholder)|\(elemTitle)|\(elemGeometry)|\(windowBoxKey)"
 
             let nonTextControlRoles: Set<String> = [
-                "AXWindow", "AXGroup", "AXScrollArea", "AXButton", "AXOutline",
+                "AXWindow", "AXButton", "AXOutline",
                 "AXTable", "AXList", "AXMenu", "AXMenuBar", "AXMenuItem", "AXToolbar",
-                "AXSplitGroup", "AXTabGroup", "AXWebArea", "AXStaticText", "AXSlider",
+                "AXSplitGroup", "AXTabGroup", "AXSlider",
                 "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
                 "AXImage", "AXProgressIndicator", "AXIncrementor", "AXLink",
                 "AXHeading", "AXSplitter", "AXBusyIndicator", "AXDisclosureTriangle",
                 "AXColorWell", "AXSheet"
             ]
+            let webEditableContainerRoles: Set<String> = ["AXGroup", "AXWebArea", "AXScrollArea", "AXGenericElement", "AXStaticText"]
             let terminalTextContainerRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXGroup", "AXScrollArea"]
             let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField"]
             let explicitTerminalLabel = (desc.localizedCaseInsensitiveContains("terminal input") || elemTitle.localizedCaseInsensitiveContains("terminal input"))
@@ -285,11 +547,15 @@ public final class TextInjector {
                     let hasSettableSelected = AXUIElementIsAttributeSettable(axElem, kAXSelectedTextAttribute as CFString, &selectedSettable) == .success && selectedSettable.boolValue
                     var valueSettable = DarwinBoolean(false)
                     let hasSettableValue = AXUIElementIsAttributeSettable(axElem, kAXValueAttribute as CFString, &valueSettable) == .success && valueSettable.boolValue
-                    if textInputRoles.contains(role) && (axEditable || hasSettableSelected || hasSettableValue) {
+                    if textInputRoles.contains(role) && (axEditable || hasSettableSelected || hasSettableValue || isWebDOMElement(axElem)) {
                         isEditableTextFocus = true
-                    } else if role == "AXComboBox" && (axEditable || hasSettableSelected) {
+                    } else if role == "AXComboBox" && (axEditable || hasSettableSelected || hasSettableValue) {
                         isEditableTextFocus = true
-                    } else if axEditable && hasSettableSelected && !nonTextControlRoles.contains(role) {
+                    } else if subrole == "AXContentEditable" {
+                        isEditableTextFocus = true
+                    } else if axEditable && webEditableContainerRoles.contains(role) {
+                        isEditableTextFocus = true
+                    } else if axEditable && (hasSettableSelected || hasSettableValue) && !nonTextControlRoles.contains(role) {
                         isEditableTextFocus = true
                     }
                 }
@@ -322,68 +588,122 @@ public final class TextInjector {
         expectedTarget: TargetSnapshot,
         profile: AppSurfaceProfile?,
         pinKey: String? = nil,
-        saveDraftPinKey: String? = nil
+        saveDraftPinKey: String? = nil,
+        allowUniversalPaste: Bool = false
     ) -> DraftInsertionOutcome {
         let isTerm = expectedTarget.isTerminalInput || (profile?.isTerminal == true)
-        let avoidAX = (profile?.avoidAXSelectedText == true)
-        let role = expectedTarget.focusedElementFingerprint.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        let isWebContainer = (role == "AXWebArea" || role == "AXGroup")
+        let parts = expectedTarget.focusedElementFingerprint.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        let role = parts.first.map(String.init) ?? ""
+        let subrole = (parts.count > 1) ? String(parts[1]) : ""
+        let preferPaste = Self.shouldPreferClipboardPaste(
+            bundleID: expectedTarget.bundleID,
+            role: role,
+            subrole: subrole,
+            isTerminal: isTerm,
+            profile: profile,
+            isWebDOMElement: false
+        )
         return performInsertion(
             text,
             expectedTarget: expectedTarget,
-            useAXSelectedText: !isTerm && !avoidAX && !isWebContainer,
+            profile: profile,
+            useAXSelectedText: !preferPaste,
             pinKey: pinKey,
-            saveDraftPinKey: saveDraftPinKey
+            saveDraftPinKey: saveDraftPinKey,
+            allowUniversalPaste: allowUniversalPaste
         )
     }
 
     public func insertTextIntoCurrentFocus(_ text: String) -> DraftInsertionOutcome {
-        guard !text.isEmpty, hasAccessibilityPermission(prompt: false), !isSecureInputActive() else { return .failed }
+        guard !text.isEmpty else { return .failed }
+        guard hasAccessibilityPermission(prompt: false), !isSecureInputActive() else {
+            return preserveTextOnClipboard(text) ? .copiedToClipboard : .failed
+        }
         let liveCapture = captureCurrentTargetWithElement()
         guard let live = liveCapture.snapshot,
               live.focusResolved,
               !live.isSecureField,
-              live.isEditableTextFocus,
               liveCapture.element != nil else {
-            return .failed
+            return preserveTextOnClipboard(text) ? .copiedToClipboard : .failed
         }
         let profile = AppSurfaceProfile.defaultCatalog[live.bundleID]
-        return insertDraft(text, expectedTarget: live, profile: profile)
+        return insertDraft(text, expectedTarget: live, profile: profile, allowUniversalPaste: true)
     }
 
     private func performInsertion(
         _ text: String,
         expectedTarget: TargetSnapshot,
+        profile: AppSurfaceProfile?,
         useAXSelectedText: Bool,
         pinKey: String? = nil,
-        saveDraftPinKey: String? = nil
+        saveDraftPinKey: String? = nil,
+        allowUniversalPaste: Bool = false
     ) -> DraftInsertionOutcome {
-        guard !isSecureInputActive() else { return .failed }
+        func fallbackCopyToClipboard() -> DraftInsertionOutcome {
+            preserveTextOnClipboard(text) ? .copiedToClipboard : .failed
+        }
+        guard !text.isEmpty else { return .failed }
+        guard !isSecureInputActive() else { return fallbackCopyToClipboard() }
         let liveCapture = captureCurrentTargetWithElement()
         guard let live = liveCapture.snapshot,
               live.focusResolved,
-              live.matchesInputElement(expectedTarget),
               !live.isSecureField,
-              (live.isEditableTextFocus || live.isTerminalInput),
               let axElem = liveCapture.element,
               !isElementSecure(axElem) else {
-            return .failed
+            return fallbackCopyToClipboard()
         }
+        let exactElementMatch = live.matchesInputElement(expectedTarget)
+        let sameControlIgnoringGeom = live.matchesInputElementIgnoringGeometry(expectedTarget)
+        let sameAppAndWindow = (
+            live.bundleID == expectedTarget.bundleID
+            && live.pid == expectedTarget.pid
+            && (expectedTarget.windowID == nil || live.windowID == expectedTarget.windowID)
+        )
+        guard sameAppAndWindow else {
+            return fallbackCopyToClipboard()
+        }
+        let editableOrAllowed = live.isEditableTextFocus || live.isTerminalInput || allowUniversalPaste
+        guard editableOrAllowed else {
+            return fallbackCopyToClipboard()
+        }
+        var pinMatchesExactly = true
         if let pinKey {
             pinLock.lock()
             let pinned = pinnedElements.removeValue(forKey: pinKey)
             pinLock.unlock()
-            guard let pinned,
-                  pinned.bundleID == live.bundleID,
-                  pinned.pid == live.pid,
-                  pinned.windowID == live.windowID,
-                  CFEqual(pinned.element, axElem) else {
-                return .failed
+            if let pinned,
+               pinned.bundleID == live.bundleID,
+               pinned.pid == live.pid,
+               pinned.windowID == live.windowID,
+               CFEqual(pinned.element, axElem) {
+                pinMatchesExactly = true
+            } else {
+                pinMatchesExactly = false
             }
         }
+        guard exactElementMatch || sameControlIgnoringGeom || allowUniversalPaste else {
+            return fallbackCopyToClipboard()
+        }
 
-        // 1. Try AXSelectedText for verified native non-terminal surfaces using the exact inspected AXUIElement
-        if useAXSelectedText {
+        let liveIsWebDOM = isWebDOMElement(axElem)
+        let liveParts = live.focusedElementFingerprint.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        let liveRole = liveParts.first.map(String.init) ?? ""
+        let liveSubrole = (liveParts.count > 1) ? String(liveParts[1]) : ""
+        let allowAXAttempt = useAXSelectedText
+            && exactElementMatch
+            && pinMatchesExactly
+            && (live.isEditableTextFocus || live.isTerminalInput)
+            && !Self.shouldPreferClipboardPaste(
+                bundleID: live.bundleID,
+                role: liveRole,
+                subrole: liveSubrole,
+                isTerminal: live.isTerminalInput,
+                profile: profile,
+                isWebDOMElement: liveIsWebDOM
+            )
+
+        // 1. Try AXSelectedText ONLY for verified native non-web surfaces, with mandatory readback verification.
+        if allowAXAttempt {
             var settable = DarwinBoolean(false)
             if AXUIElementIsAttributeSettable(axElem, kAXSelectedTextAttribute as CFString, &settable) == .success,
                settable.boolValue {
@@ -393,29 +713,41 @@ public final class TextInjector {
                    CFEqual(axElem, recheckElem),
                    !isElementSecure(recheckElem),
                    recheck.snapshot?.isSecureField != true,
-                   recheck.snapshot?.matchesInputElement(expectedTarget) == true,
-                   AXUIElementSetAttributeValue(recheckElem, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
-                    if let saveDraftPinKey {
-                        pinLock.lock()
-                        if pinnedElements.count >= 32 {
-                            pinnedElements.removeAll()
+                   recheck.snapshot?.matchesInputElement(expectedTarget) == true {
+                    let beforeState = readAXTextState(recheckElem)
+                    if beforeState.isReadable,
+                       AXUIElementSetAttributeValue(recheckElem, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+                        let afterState = readAXTextState(recheckElem)
+                        if Self.didAXInsertionTakeEffect(before: beforeState, after: afterState, insertedText: text) {
+                            if let saveDraftPinKey {
+                                pinLock.lock()
+                                if pinnedElements.count >= 32 {
+                                    pinnedElements.removeAll()
+                                }
+                                pinnedElements["draft:\(saveDraftPinKey)"] = (recheckElem, recheck.snapshot?.windowID, live.bundleID, live.pid)
+                                pinLock.unlock()
+                            }
+                            return .confirmedAX
                         }
-                        pinnedElements["draft:\(saveDraftPinKey)"] = (recheckElem, recheck.snapshot?.windowID, live.bundleID, live.pid)
-                        pinLock.unlock()
                     }
-                    return .confirmedAX
                 }
             }
         }
 
-        // 2. Serialized clipboard-safe Cmd+V fallback (unconfirmed consumption -> does NOT arm blind Return)
-        return performClipboardPasteFallback(text, expectedTarget: expectedTarget, pinnedElement: axElem)
+        // 2. Universal Cmd+V paste fallback (never arms blind Return; preserves text on clipboard unless readback proves delivery)
+        return performClipboardPasteFallback(
+            text,
+            expectedTarget: live,
+            observedElement: axElem,
+            beforePasteState: readAXTextState(axElem)
+        )
     }
 
     private func performClipboardPasteFallback(
         _ text: String,
         expectedTarget: TargetSnapshot,
-        pinnedElement: AXUIElement? = nil
+        observedElement: AXUIElement? = nil,
+        beforePasteState: AXTextState? = nil
     ) -> DraftInsertionOutcome {
         pasteLock.lock()
         let pb = NSPasteboard.general
@@ -470,43 +802,59 @@ public final class TextInjector {
         activeTempPasteboardToken = markerToken
         pasteLock.unlock()
 
-        // Recheck exact focused element/app & security right before posting Cmd+V; restore clipboard if unsafe!
+        // Recheck target app, window & security right before posting Cmd+V.
+        // If focus changed or became secure, abort Cmd+V but KEEP the transcribed text on the clipboard!
         let recheckBeforePaste = captureCurrentTargetWithElement()
         guard !isSecureInputActive(),
               let recheckSnap = recheckBeforePaste.snapshot,
               !recheckSnap.isSecureField,
               recheckSnap.bundleID == expectedTarget.bundleID,
-              recheckSnap.pid == expectedTarget.pid else {
-            restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
-            return .failed
+              recheckSnap.pid == expectedTarget.pid,
+              (expectedTarget.windowID == nil || recheckSnap.windowID == expectedTarget.windowID) else {
+            return preserveTextOnClipboard(text) ? .copiedToClipboard : .failed
         }
-        if let pinnedElement {
-            guard let recheckElem = recheckBeforePaste.element,
-                  CFEqual(pinnedElement, recheckElem),
-                  !isElementSecure(recheckElem),
-                  recheckSnap.matchesInputElement(expectedTarget) else {
-                restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
-                return .failed
+        if let recheckElem = recheckBeforePaste.element, isElementSecure(recheckElem) {
+            return preserveTextOnClipboard(text) ? .copiedToClipboard : .failed
+        }
+
+        let posted = postClipboardPasteKey(targetPID: recheckSnap.pid) { [self] in
+            pasteLock.lock()
+            defer { pasteLock.unlock() }
+            return clipboardTransactionSeq == txSeq
+                && pb.changeCount == ownedChangeCount
+                && pb.string(forType: Self.ephemeralPasteType) == markerToken
+        }
+        guard posted else {
+            return preserveTextOnClipboard(text) ? .copiedToClipboard : .failed
+        }
+
+        // Verify post-paste delivery asynchronously when AX text state is readable.
+        // Only restore the previous clipboard if readback PROVES the text landed; otherwise keep
+        // the transcribed text permanently on the clipboard so the user never has to re-record.
+        let checkElem = recheckBeforePaste.element ?? observedElement
+        let readableBefore = (beforePasteState?.isReadable == true) ? beforePasteState : nil
+        let isOpaqueWebContainer = Self.webOrRichEditorBundleIDs.contains(expectedTarget.bundleID)
+            && ((beforePasteState?.value ?? "").isEmpty && (beforePasteState?.charCount ?? 0) == 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            if let before = readableBefore, let elem = checkElem {
+                let after = self.readAXTextState(elem)
+                if Self.didAXInsertionTakeEffect(before: before, after: after, insertedText: text) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.60) { [weak self] in
+                        self?.restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
+                    }
+                    return
+                }
+                self.promoteEphemeralClipboardToPermanent(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken)
+                if !isOpaqueWebContainer {
+                    self.onUnobservedPaste?(expectedTarget, text)
+                }
+                return
             }
+            // Non-readable surface (web canvas, terminal, opaque webview): keep text on clipboard as safety net.
+            self.promoteEphemeralClipboardToPermanent(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken)
         }
-
-        pasteLock.lock()
-        let stillOwnedBeforePaste = (
-            clipboardTransactionSeq == txSeq
-            && pb.changeCount == ownedChangeCount
-            && pb.string(forType: Self.ephemeralPasteType) == markerToken
-        )
-        pasteLock.unlock()
-        guard stillOwnedBeforePaste else {
-            restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
-            return .failed
-        }
-
-        let posted = postKey(virtualKey: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, targetPID: recheckSnap.pid, useHIDTap: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.restoreIfOwned(pb: pb, txSeq: txSeq, ownedChangeCount: ownedChangeCount, markerToken: markerToken, savedItems: savedItems)
-        }
-        return posted ? .pastedUnconfirmed : .failed
+        return .pastedUnconfirmed
     }
 
     private func restoreIfOwned(
@@ -983,6 +1331,26 @@ public final class TextInjector {
         let isEnabled = (AXUIElementCopyAttributeValue(btnElem, kAXEnabledAttribute as CFString, &enabledObj) == .success ? (enabledObj as? Bool) : nil) ?? true
         guard isEnabled else { return .aborted }
         return AXUIElementPerformAction(btnElem, kAXPressAction as CFString) == .success ? .pressed : .aborted
+    }
+
+    private func postClipboardPasteKey(targetPID: pid_t, lastCheck: () -> Bool = { true }) -> Bool {
+        let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
+        guard let source,
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+            return false
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        guard !isSecureInputActive(),
+              lastCheck(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+            return false
+        }
+        down.post(tap: .cghidEventTap)
+        usleep(12_000)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
     private func postKey(virtualKey: CGKeyCode, flags: CGEventFlags, targetPID: pid_t, useHIDTap: Bool = false) -> Bool {

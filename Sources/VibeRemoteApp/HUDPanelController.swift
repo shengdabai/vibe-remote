@@ -379,7 +379,8 @@ public final class HUDPanelController {
                 }
             case .codingOnly:
                 if let target = policy.currentTarget {
-                    model.targetName = policy.catalog[target.bundleID]?.displayName ?? target.bundleID
+                    model.targetName = policy.catalog[target.bundleID]?.displayName
+                        ?? (target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName)
                 } else {
                     model.targetName = "请先点进输入框"
                 }
