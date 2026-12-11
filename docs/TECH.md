@@ -38,8 +38,8 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 - 目录 `0700`，Socket `0600`，校验对端 `UID == getuid()`；IPC 默认超时 45s、上限 90s（`claude`/`codex` Hook 默认 50s，`agy`/`cursor` 默认 45s），HUD 审批卡片右上角实时显示剩余秒数倒计时（≤ 5s 变红）。
 - `integrations/claude-hook.py` 接入 Claude Code / Codex CLI / ChatGPT / Antigravity（含 `call_mcp_tool`） / Cursor / Orca 及各类 macOS 终端内运行的会话，按 4 级风险分类并要求原生 HID 独占 + **新请求展示后重新按下 `OK`/`Back`** 绑定校验：
   - `low`（内置只读工具与只读 Shell/Git 命令）：短按 `OK` 批准（长按 ≥ 0.8s 松开亦可）；`Back` 拒绝。
-  - `elevated`（文件编辑、常规构建测试命令、非敏感路径 MCP 工具）：长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准。
-  - `destructive` / `unknown`（危险命令、管道/元字符、敏感路径 `.env`/`.ssh`/密钥等、未识别工具）：默认在开启「遥控直接批准全部终端请求」时允许长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准（短按不误放行）；关闭菜单开关或设置 `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 时立即回退为仅键盘确认（`PreToolUse` 通道下 0ms 瞬时放行给原生界面）。
+  - `elevated`（文件编辑、常规构建测试命令、非敏感路径 MCP 工具）：家庭免锁默认短按 `OK` 批准；开启「安全限制模式」后需长按 `OK ≥ 0.8s` 看到绿色确认条后松开批准。
+  - `destructive` / `unknown`（危险命令、管道/元字符、敏感路径 `.env`/`.ssh`/密钥等、未识别工具）：默认在开启「遥控直接批准全部终端请求」时允许批准（家庭免锁默认短按 `OK`，开启「安全限制模式」后需长按 `OK ≥ 0.8s` 见绿条松开）；关闭菜单开关或设置 `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 时立即回退为仅键盘确认（`PreToolUse` 通道下 0ms 瞬时放行给原生界面）。
 - 永不返回永久通配放行；超时、锁定、Secure Input 或断连直接交还原生弹窗。
 
 ### Layer B — 16 款交互式终端/编码窗口控制与显式语音模式
@@ -61,7 +61,7 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 | **Power** | 本机短按派发 `power:toggle`（使用已配置的 `power_target`，未指定时默认选择首台空调）；外部设备目标下发设备电源 | 当前默认手势表不配置 `Power` 长按阈值 |
 
 - **安全模式对比（默认家庭顺滑模式 vs 可选安全限制模式 `VIBE_REMOTE_STRICT_SAFETY=1`）**：
-  - 默认家庭单人使用时：禁用长按 `Mute` 锁屏，短按 `OK` 即批准各风险审批（仍要求请求出现后重新按下 `OK` 的 Layer A 绑定校验），`Power` 短按切换 `power_target` 设备（长按切换电视电源），语音可独立直控电视/屏幕/空调/`custom_devices`。
+  - 默认家庭单人使用时：禁用长按 `Mute` 锁屏，短按 `OK` 即批准各风险审批（仍要求请求出现后重新按下 `OK` 的 Layer A 绑定校验），`Power` 短按派发 `power:toggle`（使用已配置的 `power_target`，未指定时默认首台空调；当前默认手势表不配置 `Power` 长按阈值），语音可独立直控电视/屏幕/空调/`custom_devices`。
   - 开启菜单「安全限制模式」或设置 `VIBE_REMOTE_STRICT_SAFETY=1` 后：`ELEVATED`/`HIGH RISK` 需长按 `OK ≥ 0.8s` 确认，允许长按 `Mute ≥ 0.8s` 锁屏，配合 `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1` 可禁止高危遥控审批。
 
 ### 通用手机、电脑与全屋设备多后端控制（`worker/device_fleet.py` + `worker/home_devices.py`）
@@ -70,7 +70,7 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
   - `AndroidPhoneBackend`：USB 优先、Wi-Fi 回退探测（要求非空 `model` 并强制校验 `getprop ro.product.model` 一致才下发指令，常规 `status` 不回显原始 `serial`）；支持 `swipe` 与 `dpad` 模式持久化切换；ADB 文本输入拒绝控制字符并通过 stdin 管道经 `IFS= read -r` 传入 `input text`（不在宿主机进程参数暴露文本）。
   - `MacComputerBackend`：显式拒绝未知 `backend`，支持本机与 `BatchMode=yes` SSH（带 `HostKeyAlias` 与 `~/.cache/vr/s-%C` 复用套接字）；当 `osascript` 对 HDMI 外接音频返回 `missing value` 时自动回退 BetterDisplay CLI 音量与静音控制；本机粘贴通过 JXA `NSPasteboard` 多格式全量快照、专属 UTI 标记与 `changeCount` 归属校验安全写入并恢复（若 `clearContents` 后写入失败则按清空态计数判定安全恢复或显式告警），SSH 远程粘贴则由单次自包含远端 JXA 脚本在目标机原地快照、校验、粘贴与恢复（远端剪贴板内容绝不跨 SSH 回传）。
   - `IPhoneMirrorBackend` & Swift `CGEvent`：严格校验前沿进程 Bundle Identifier 为 `com.apple.ScreenContinuity` 且具备可见窗口、且窗口中心未被其他前序窗口遮挡时，通过 `postToPid` 定向快捷键（`⌘1`/`⌘2`/`⌘3`/`Esc`/`Return`）与前序校验滚动执行低延迟手势（拒绝仅靠进程显示名匹配；未聚焦或被遮挡则 Fail-Closed 取消）；应用启动与输入复用同一套带 `changeCount`/UTI 归属校验的临时剪贴板恢复逻辑。
-  - **状态机与异步代次隔离**：Layer A AI 审批弹窗、`setArmed(false)` 与 Secure Input 在任意 `activeControlTarget` 下保持最高优先级，切目标/锁定/切入审批时递增 `targetGeneration` 并立即中止在途 Worker 进程；切入 `codingOnly` 时自动复位为本机控制；设备模式下 `Mic` 与 `输入：...` 直达对应设备而不会误触发本机词法路由；长按 `Back ≥ 0.8s` 随时强制退出设备模式回到本机电脑（锁定/审批态下长按 `Power` 与 `Back` 均不越权触发）。
+  - **状态机与异步代次隔离**：Layer A AI 审批弹窗、`setArmed(false)` 与 Secure Input 在任意 `activeControlTarget` 下保持最高优先级，切目标/锁定/切入审批时递增 `targetGeneration` 并立即中止在途 Worker 进程；切入 `codingOnly` 时自动复位为本机控制；设备模式下 `Mic` 与 `输入：...` 直达对应设备而不会误触发本机词法路由；长按 `Back ≥ 0.8s` 随时强制退出设备模式回到本机电脑（锁定/审批态下 `Power` 与长按 `Back` 均不越权触发）。
 - **电视 / 屏幕 / 空调 / `custom_devices` 后端**：
   - 本地与远程屏幕通过 BetterDisplay CLI（DDC/亮度）及 `BatchMode=yes` SSH 控制，支持自然口语与全显示器亮度语音调节；
   - 智能电视支持显式配置网段后按需探测 Wi-Fi ADB（默认模板关闭主动子网扫描）及独立端口回退，待机不可达时回退至 `android_miremote`（Android 万能遥控 UI 闭环 + `fcntl` 并发锁 + 坐标缓存）或 Android USB 红外桥；

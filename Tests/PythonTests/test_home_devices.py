@@ -655,6 +655,39 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl3.execute_action("__local_betterdisplay__", op, text="Pro Monitor")
             self.assertFalse(any("set" in c for c in fail_calls))
 
+            # Exit code 0 with diagnostic text or negated mute text must ALSO be treated as unreadable (no set call).
+            diag_calls: list[list[str]] = []
+
+            def diag_zero_exit_run(argv, **kwargs):
+                diag_calls.append(list(argv))
+                if "get" in argv and "-volume" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Display 2: volume unavailable\n")
+                if "get" in argv and "-ddc" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="VCP 62: not supported\n", stderr="")
+                if "get" in argv and "-mute" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="Mute is not supported on this display\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl4 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=diag_zero_exit_run)
+            for op in ("volume_up", "volume_down", "mute"):
+                with self.assertRaises(home_devices.DeviceError):
+                    ctrl4.execute_action("__local_betterdisplay__", op, text="Pro Monitor")
+            self.assertFalse(any("set" in c for c in diag_calls))
+
+            # Negated phrase "not on" with exit code 0 must NOT parse as muted=True.
+            neg_calls: list[list[str]] = []
+
+            def negated_mute_run(argv, **kwargs):
+                neg_calls.append(list(argv))
+                if "get" in argv and "-mute" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="not on\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+            ctrl5 = home_devices.HomeDevicesController(config_path=cfg_path, state_path=state_path, run=negated_mute_run)
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl5.execute_action("__local_betterdisplay__", "mute", text="Pro Monitor")
+            self.assertFalse(any("set" in c for c in neg_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

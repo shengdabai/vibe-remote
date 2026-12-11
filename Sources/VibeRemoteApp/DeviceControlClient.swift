@@ -31,9 +31,17 @@ public final class DeviceControlClient {
     private let maxOutputBytes: Int = 262_144
     private var generation: UInt64 = 1
     private var voiceGeneration: UInt64 = 1
-    private var activeProcesses: [(process: Process, isVoice: Bool)] = []
+    private var activeProcesses: [(process: Process, isVoice: Bool, logGeneration: UInt64?)] = []
+    private var cancelledLogGenerations: Set<UInt64> = []
+    private let scriptPathOverride: String?
 
-    public init() {}
+    public convenience init() {
+        self.init(scriptPathOverride: nil)
+    }
+
+    init(scriptPathOverride: String?) {
+        self.scriptPathOverride = scriptPathOverride
+    }
 
     /// Cancels queued work and terminates any in-flight subprocess when safety/target context changes.
     public func invalidatePendingWork() {
@@ -42,6 +50,26 @@ public final class DeviceControlClient {
         let running = activeProcesses.map(\.process)
         activeProcesses.removeAll()
         stateLock.unlock()
+        terminate(running)
+    }
+
+    /// Cancels only log-originated device work without touching independent BLE ATVV voice requests.
+    public func cancelLogWork(generation logGen: UInt64? = nil) {
+        let running = stateLock.withLock { () -> [Process] in
+            if let logGen {
+                cancelledLogGenerations.insert(logGen)
+                let matching = activeProcesses.filter { $0.logGeneration == logGen }
+                activeProcesses.removeAll { $0.logGeneration == logGen }
+                return matching.map(\.process)
+            } else {
+                let matching = activeProcesses.filter { $0.logGeneration != nil }
+                for entry in matching {
+                    if let g = entry.logGeneration { cancelledLogGenerations.insert(g) }
+                }
+                activeProcesses.removeAll { $0.logGeneration != nil }
+                return matching.map(\.process)
+            }
+        }
         terminate(running)
     }
 
@@ -68,6 +96,9 @@ public final class DeviceControlClient {
     }
 
     public func resolveScriptPath() -> String? {
+        if let scriptPathOverride {
+            return FileManager.default.fileExists(atPath: scriptPathOverride) ? scriptPathOverride : nil
+        }
         if let res = Bundle.main.resourceURL {
             let bundled = res.appendingPathComponent("worker/home_devices.py").path
             if FileManager.default.isExecutableFile(atPath: bundled) || FileManager.default.fileExists(atPath: bundled) {
@@ -86,6 +117,7 @@ public final class DeviceControlClient {
     /// Executes an explicit colon-separated command such as `"tv:on"`, `"ac_aux:cool:26"`, `"android_primary:open_app:WeChat"`, or `"remote_mac:brightness:50"`.
     public func executeCommand(
         _ command: String,
+        logGeneration: UInt64? = nil,
         launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable (DeviceControlResult) -> Void
     ) {
@@ -115,7 +147,7 @@ public final class DeviceControlClient {
                 args.append(contentsOf: ["--temp", extra])
             }
         }
-        runWorker(args: args, stdinData: stdinData, launchGate: launchGate) { data, errorReason in
+        runWorker(args: args, stdinData: stdinData, logGeneration: logGeneration, launchGate: launchGate) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -135,6 +167,7 @@ public final class DeviceControlClient {
     public func tryVoiceCommand(
         _ text: String,
         activeTarget: String? = nil,
+        logGeneration: UInt64? = nil,
         launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable (DeviceControlResult) -> Void
     ) {
@@ -149,7 +182,7 @@ public final class DeviceControlClient {
         if let activeTarget, !activeTarget.isEmpty, activeTarget != "local" {
             args.append(contentsOf: ["--active-target", activeTarget])
         }
-        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true, launchGate: launchGate) { data, errorReason in
+        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true, logGeneration: logGeneration, launchGate: launchGate) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -214,13 +247,17 @@ public final class DeviceControlClient {
         args: [String],
         stdinData: Data? = nil,
         isVoice: Bool = false,
+        logGeneration: UInt64? = nil,
         launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable ([String: Any]?, String?) -> Void
     ) {
         let capturedGen = stateLock.withLock { generationForWork(isVoice: isVoice) }
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }) else {
+            guard self.stateLock.withLock({
+                self.generationForWork(isVoice: isVoice) == capturedGen
+                    && (logGeneration == nil || !self.cancelledLogGenerations.contains(logGeneration!))
+            }) else {
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
             }
@@ -250,7 +287,8 @@ public final class DeviceControlClient {
             process.terminationHandler = { _ in doneSema.signal() }
 
             self.stateLock.lock()
-            if self.generationForWork(isVoice: isVoice) != capturedGen {
+            if self.generationForWork(isVoice: isVoice) != capturedGen
+                || (logGeneration != nil && self.cancelledLogGenerations.contains(logGeneration!)) {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
@@ -284,7 +322,7 @@ public final class DeviceControlClient {
                 DispatchQueue.main.async { completion(nil, msg) }
                 return
             }
-            self.activeProcesses.append((process, isVoice))
+            self.activeProcesses.append((process, isVoice, logGeneration))
             self.stateLock.unlock()
 
             defer {

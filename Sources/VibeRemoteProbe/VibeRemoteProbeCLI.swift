@@ -56,6 +56,9 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var voiceStartedAt: CFAbsoluteTime = 0
     private var isStopped = false
     private let logStateQueue = DispatchQueue(label: "vibe-remote-probe.log-state")
+    private var logReadSource: DispatchSourceRead?
+    private var logReadFD: Int32 = -1
+    private var logReadBuffer = Data()
     private var logReaderInvalidated = false
     private var shouldParticipateInATVV: Bool {
         !(inspectMode && source == .btleServerLog && saveWavPath == nil)
@@ -90,11 +93,12 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runQualify() -> Int32 {
-        guard let lock = HIDObservationLock.acquire() else {
-            print("[probe] 其他 VibeRemote 进程正在使用按键，或无法取得验机锁。")
+        guard let lock = HIDObservationLock.acquire(),
+              let atvvLock = HIDObservationLock.acquireATVVSession() else {
+            print("[probe] 其他 VibeRemote 进程正在使用按键或语音会话，或无法取得独占锁。")
             return 2
         }
-        defer { withExtendedLifetime(lock) {} }
+        defer { withExtendedLifetime((lock, atvvLock)) {} }
         print("[probe] 开始 G9N9N 硬件能力验收 (source=\(source.rawValue), trials=\(buttonTrials)/键, voice>=\(Int(voiceSeconds))s, --no-output)")
         print("[probe] 请确保遥控器已在系统蓝牙配对，然后依次按全部 14 颗普通键各 \(buttonTrials) 次，并录制 ≥\(Int(voiceSeconds))s 语音...")
 
@@ -179,16 +183,18 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                finalProcessesAbsent == true {
                 CGEvent.tapEnable(tap: tap, enable: false)
                 while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
-                // Detach log reader and drain its serial queue so any parsed <private>/EOF cannot lag behind finish().
-                if let pipe = logProcess?.standardOutput as? Pipe {
-                    pipe.fileHandleForReading.readabilityHandler = nil
-                }
+                // Drain all pending non-blocking pipe bytes and cancel the DispatchSource strictly on logStateQueue
+                // so no buffered <private> line or EOF can escape finalization.
+                let activeGen = logGeneration
                 let readerStillValid = logStateQueue.sync { () -> Bool in
+                    self.drainLogPipeLocked(activeGen: activeGen)
+                    self.logReadSource?.cancel()
+                    self.logReadSource = nil
                     if self.logReaderInvalidated { return false }
                     guard let proc = self.logProcess, proc.isRunning else { return false }
-                    if let pipe = proc.standardOutput as? Pipe {
-                        var pfd = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: 0, revents: 0)
-                        if poll(&pfd, 1, 0) > 0, (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    if self.logReadFD >= 0 {
+                        var pfd = pollfd(fd: self.logReadFD, events: Int16(POLLIN), revents: 0)
+                        if poll(&pfd, 1, 0) > 0, (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
                             return false
                         }
                     }
@@ -266,14 +272,18 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     func runInspect() -> Int32 {
         var lock: HIDObservationLock?
+        var atvvLock: HIDObservationLock?
         if source == .iohid || shouldParticipateInATVV {
-            guard let acquired = HIDObservationLock.acquire(), Self.legacyHIDProcessesAbsent() else {
+            guard let acquired = HIDObservationLock.acquire(),
+                  let acquiredATVV = HIDObservationLock.acquireATVVSession(),
+                  Self.legacyHIDProcessesAbsent() else {
                 print("[probe] 其他 VibeRemote 进程正在使用按键或语音会话，或无法取得独占锁。")
                 return 2
             }
             lock = acquired
+            atvvLock = acquiredATVV
         }
-        defer { withExtendedLifetime(lock) {} }
+        defer { withExtendedLifetime((lock, atvvLock)) {} }
         print("[probe] 开始 G9N9N 硬件实时诊断 (seconds=\(Int(inspectSeconds)), source=\(source.rawValue), saveWav=\(saveWavPath ?? "nil"), --no-output)")
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
         if source == .iohid {
@@ -310,6 +320,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
         let summary: [String: Any] = [
             "inspect": true,
+            "atvv_observed": shouldParticipateInATVV,
             "iohid_matched": enrolledDeviceKey != nil,
             "iohid_seize_confirmed": iohidSeizeConfirmed,
             "location_id": fingerprint.hidLocationID ?? NSNull(),
@@ -323,8 +334,8 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             "leak_observer_active": leakObservationActive && !leakObservationInterrupted,
             "hid_reports_seen": hidReportsSeen,
             "buttons_seen": buttonsSeen.sorted(),
-            "voice_sessions_seen": voiceSessionsSeen,
-            "captured_pcm_samples": capturedPCM.count,
+            "voice_sessions_seen": shouldParticipateInATVV ? voiceSessionsSeen : NSNull(),
+            "captured_pcm_samples": shouldParticipateInATVV ? capturedPCM.count : NSNull(),
             "saved_wav": savedWavResolvedPath ?? NSNull()
         ]
         if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
@@ -633,29 +644,49 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
-        logStateQueue.sync { logReaderInvalidated = false }
-        var buf = Data()
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let chunk = h.availableData
-            guard let self else { return }
-            self.logStateQueue.async {
-                if chunk.isEmpty {
-                    self.logReaderInvalidated = true
-                    DispatchQueue.main.async {
-                        if self.logGeneration == activeGen {
-                            self.stopAll()
-                        }
-                    }
-                    return
-                }
-                buf.append(chunk)
-                while let nl = buf.firstIndex(of: 0x0A) {
-                    let lineData = buf.subdata(in: 0..<nl)
-                    buf.removeSubrange(0...nl)
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        logStateQueue.sync {
+            logReaderInvalidated = false
+            logReadBuffer.removeAll()
+            logReadFD = fd
+            let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: logStateQueue)
+            src.setEventHandler { [weak self] in
+                self?.drainLogPipeLocked(activeGen: activeGen)
+            }
+            logReadSource = src
+            src.resume()
+        }
+        do {
+            try proc.run()
+            logProcess = proc
+        } catch {
+            logStateQueue.sync {
+                logReadSource?.cancel()
+                logReadSource = nil
+                logReadFD = -1
+            }
+            print("[probe] ERROR: 启动 log stream 失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func drainLogPipeLocked(activeGen: UInt64) {
+        guard logReadFD >= 0, !logReaderInvalidated, let p = logParser else { return }
+        var temp = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = Darwin.read(logReadFD, &temp, temp.count)
+            if n > 0 {
+                logReadBuffer.append(contentsOf: temp[0..<n])
+                while let nl = logReadBuffer.firstIndex(of: 0x0A) {
+                    let lineData = logReadBuffer.subdata(in: 0..<nl)
+                    logReadBuffer.removeSubrange(0...nl)
                     guard let line = String(data: lineData, encoding: .utf8),
                           let ev = p.ingestNDJSONLine(line) else { continue }
                     if case .redactedDetected = ev {
-                        self.logReaderInvalidated = true
+                        logReaderInvalidated = true
                         DispatchQueue.main.async {
                             guard self.logGeneration == activeGen else { return }
                             self.logRedacted = true
@@ -671,10 +702,28 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                         }
                     }
                 }
+            } else if n == 0 {
+                logReaderInvalidated = true
+                DispatchQueue.main.async {
+                    if self.logGeneration == activeGen {
+                        self.stopAll()
+                    }
+                }
+                return
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                return
+            } else if errno == EINTR {
+                continue
+            } else {
+                logReaderInvalidated = true
+                DispatchQueue.main.async {
+                    if self.logGeneration == activeGen {
+                        self.stopAll()
+                    }
+                }
+                return
             }
         }
-        try? proc.run()
-        logProcess = proc
     }
 
     private func recordButtonSnapshot(_ pressed: Set<RemoteButton>) {
@@ -736,8 +785,10 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             teardownHIDManager(mgr)
             hidManager = nil
         }
-        if let pipe = logProcess?.standardOutput as? Pipe {
-            pipe.fileHandleForReading.readabilityHandler = nil
+        logStateQueue.sync {
+            logReadSource?.cancel()
+            logReadSource = nil
+            logReadFD = -1
         }
         logProcess?.terminate()
         logProcess = nil
@@ -1075,6 +1126,7 @@ enum VibeRemoteProbeCLI {
         print("""
         Usage:
           vibe-remote-probe inspect --seconds 15 [--source <iohid|btle-log>] [--save-wav <path>]
+            (Note: `inspect --source btle-log` without `--save-wav` is passive log-only and does not observe ATVV voice.)
           vibe-remote-probe qualify --no-output --source <iohid|btle-log> [--button-trials 3] [--voice-seconds 5] [--save-wav <path>] --json <path>
           vibe-remote-probe validate <qualification-json-path>
           vibe-remote-probe replay-log <peripheral-uuid> <ndjson-file>

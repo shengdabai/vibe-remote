@@ -1822,28 +1822,52 @@ class MacComputerBackend:
             return disp
         return None
 
+    def _run_stdout_only(self, argv: list[str], timeout: float = 5.0) -> tuple[int, str]:
+        try:
+            proc = self.run(argv, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return 124, ""
+        return int(proc.returncode), str(proc.stdout or "").strip()
+
+    @staticmethod
+    def _parse_strict_betterdisplay_volume(text: str, *, ddc_int_only: bool = False) -> int | None:
+        raw = (text or "").strip()
+        if not raw or "\n" in raw:
+            return None
+        if ddc_int_only:
+            if not re.fullmatch(r"\d{1,3}", raw):
+                return None
+            val = int(raw)
+            return val if 0 <= val <= 100 else None
+        if not re.fullmatch(r"\d{1,3}(?:\.\d+)?", raw):
+            return None
+        f = float(raw)
+        if f < 0.0:
+            return None
+        if f <= 1.0:
+            return max(0, min(100, int(round(f * 100))))
+        if f <= 100.0:
+            return max(0, min(100, int(round(f))))
+        return None
+
+    @staticmethod
+    def _parse_strict_betterdisplay_mute(text: str) -> bool | None:
+        raw = (text or "").strip().lower()
+        if raw in ("on", "true", "1"):
+            return True
+        if raw in ("off", "false", "0"):
+            return False
+        return None
+
     def _get_betterdisplay_volume(self, disp: str) -> tuple[int | None, bool | None]:
-        vc, vout = self._cmd([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-volume"], timeout=5.0)
-        mc, mout = self._cmd([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-mute"], timeout=5.0)
-        vol_val: int | None = None
-        if vc == 0:
-            m = re.search(r"(\d+(?:\.\d+)?)", vout)
-            if m:
-                f = float(m.group(1))
-                vol_val = max(0, min(100, int(round(f * 100 if f <= 1.0 else f))))
+        vc, vout = self._run_stdout_only([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-volume"], timeout=5.0)
+        mc, mout = self._run_stdout_only([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-mute"], timeout=5.0)
+        vol_val: int | None = self._parse_strict_betterdisplay_volume(vout) if vc == 0 else None
         if vol_val is None:
-            dc, dout = self._cmd([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-ddc", "-vcp=audioSpeakerVolume"], timeout=5.0)
+            dc, dout = self._run_stdout_only([BETTER_DISPLAY_BIN, "get", f"-name={disp}", "-ddc", "-vcp=audioSpeakerVolume"], timeout=5.0)
             if dc == 0:
-                m = re.search(r"\b(\d{1,3})\b", dout)
-                if m:
-                    vol_val = max(0, min(100, int(m.group(1))))
-        muted: bool | None = None
-        if mc == 0:
-            low = mout.strip().lower()
-            if re.search(r"\bon\b|\btrue\b|^1$", low):
-                muted = True
-            elif re.search(r"\boff\b|\bfalse\b|^0$", low):
-                muted = False
+                vol_val = self._parse_strict_betterdisplay_volume(dout, ddc_int_only=True)
+        muted: bool | None = self._parse_strict_betterdisplay_mute(mout) if mc == 0 else None
         return vol_val, muted
 
     def execute_betterdisplay_volume(self, name: str, disp: str, op: str) -> dict[str, Any]:

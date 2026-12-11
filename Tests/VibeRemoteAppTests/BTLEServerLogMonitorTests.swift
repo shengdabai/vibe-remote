@@ -378,7 +378,7 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         XCTAssertFalse(directOKPinned)
     }
 
-    func testOverlappingDeviceCommandsWithLogLaunchGateDoNotDeadlock() {
+    func testOverlappingDeviceCommandsWithLogLaunchGateDoNotDeadlockAndInvokeGate() throws {
         let stdinPipe = Pipe()
         let monitor = BTLEServerLogMonitor(
             profileInstalled: { true },
@@ -397,20 +397,74 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             return XCTFail("Expected active log generation")
         }
 
-        let client = DeviceControlClient()
+        // Side-effect-free stub worker that never reads or writes user device config.
+        let stubURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibe-stub-\(UUID().uuidString).py")
+        try """
+        import json, sys, time
+        if "slow" in sys.argv:
+            time.sleep(3.0)
+        print(json.dumps({'ok': True, 'speech': 'stub-ok'}))
+        """
+            .write(to: stubURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: stubURL) }
+
+        let client = DeviceControlClient(scriptPathOverride: stubURL.path)
         let done = expectation(description: "Overlapping device commands finish without deadlocking")
         done.expectedFulfillmentCount = 6
+        let countLock = NSLock()
+        var gateCalls = 0
+        var okResults = 0
+        let firstGateEntered = DispatchSemaphore(value: 0)
         let launchGate: @Sendable (@escaping () -> Bool) -> Bool = { launch in
-            monitor.performIfActive(expectedGeneration: gen, launch) ?? false
+            monitor.performIfActive(expectedGeneration: gen) {
+                let isFirst: Bool = countLock.withLock {
+                    gateCalls += 1
+                    return gateCalls == 1
+                }
+                if isFirst { firstGateEntered.signal() }
+                return launch()
+            } ?? false
         }
-        // Main thread enqueues overlapping commands OUTSIDE monitor.queue while concurrently querying monitor state.
-        for _ in 0..<6 {
-            client.executeCommand("invalid_target:noop", launchGate: launchGate) { _ in
+        // Enqueue overlapping commands OUTSIDE monitor.queue while concurrently querying monitor state.
+        for i in 0..<6 {
+            client.executeCommand("stub:noop", logGeneration: gen, launchGate: launchGate) { res in
+                if res.ok { countLock.withLock { okResults += 1 } }
                 done.fulfill()
+            }
+            if i == 1 {
+                _ = firstGateEntered.wait(timeout: .now() + 2)
             }
             XCTAssertEqual(monitor.activeGeneration, gen)
         }
-        wait(for: [done], timeout: 5)
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(countLock.withLock { gateCalls }, 6)
+        XCTAssertEqual(countLock.withLock { okResults }, 6)
+
+        // Cancelling log work for `gen` must terminate in-flight log work without cancelling independent BLE ATVV voice work (logGeneration == nil).
+        let logCancelledDone = expectation(description: "In-flight log work is terminated by cancelLogWork")
+        let voiceDone = expectation(description: "Independent ATVV voice work survives log cancellation")
+        let slowStarted = DispatchSemaphore(value: 0)
+        var logWorkOK = true
+        var voiceOK = false
+        client.executeCommand("stub:slow", logGeneration: gen, launchGate: { launch in
+            let started = launch()
+            if started { slowStarted.signal() }
+            return started
+        }) { res in
+            logWorkOK = res.ok
+            logCancelledDone.fulfill()
+        }
+        client.executeCommand("stub:voice", logGeneration: nil) { res in
+            voiceOK = res.ok
+            voiceDone.fulfill()
+        }
+        XCTAssertEqual(slowStarted.wait(timeout: .now() + 2), .success)
+        client.cancelLogWork(generation: gen)
+        wait(for: [logCancelledDone, voiceDone], timeout: 5)
+        XCTAssertFalse(logWorkOK)
+        XCTAssertTrue(voiceOK)
+
         try? stdinPipe.fileHandleForWriting.close()
         monitor.stop()
         withExtendedLifetime(delegate) {}

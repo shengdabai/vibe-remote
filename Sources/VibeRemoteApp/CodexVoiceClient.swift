@@ -83,7 +83,12 @@ public final class CodexVoiceClient {
         }
     }
 
-    public func ask(text: String, audible: Bool, completion: @escaping @Sendable (Bool, String) -> Void) {
+    public func ask(
+        text: String,
+        audible: Bool,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
+        completion: @escaping @Sendable (Bool, String) -> Void
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count < 3000 else {
             DispatchQueue.main.async { completion(false, "指令为空或过长") }
@@ -98,7 +103,7 @@ public final class CodexVoiceClient {
             }
             return askGeneration
         }
-        runWorker(args: ["ask", trimmed], capturedGen: capturedGen) { [weak self] data in
+        runWorker(args: ["ask", trimmed], capturedGen: capturedGen, launchGate: launchGate) { [weak self] data in
             guard let self else { return }
             guard self.stateLock.withLock({ self.askGeneration == capturedGen }) else { return }
             defer {
@@ -160,6 +165,7 @@ public final class CodexVoiceClient {
     private func runWorker(
         args: [String],
         capturedGen: UInt64,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil,
         completion: @escaping @Sendable ([String: Any]?) -> Void
     ) {
         queue.async { [weak self] in
@@ -187,13 +193,34 @@ public final class CodexVoiceClient {
             process.terminationHandler = { _ in doneSema.signal() }
 
             do {
-                let started = try self.stateLock.withLock {
+                let started = try self.stateLock.withLock { () throws -> Bool in
                     guard self.askGeneration == capturedGen else { return false }
-                    try process.run()
+                    if let launchGate {
+                        var launchErr: Error?
+                        let ok = launchGate {
+                            do {
+                                try process.run()
+                                return true
+                            } catch {
+                                launchErr = error
+                                return false
+                            }
+                        }
+                        if let launchErr { throw launchErr }
+                        guard ok else { return false }
+                    } else {
+                        try process.run()
+                    }
                     self.activeProcess = process
                     return true
                 }
-                guard started else { return }
+                guard started else {
+                    self.stateLock.withLock {
+                        if self.askGeneration == capturedGen { self.hasPendingAsk = false }
+                    }
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
             } catch {
                 DispatchQueue.main.async { completion(nil) }
                 return

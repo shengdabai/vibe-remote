@@ -106,7 +106,13 @@ public final class HomeVoiceClient {
         }
     }
 
-    func ask(text: String, audible: Bool, delivery: HomeVoiceDelivery? = nil, completion: ((Bool, String) -> Void)? = nil) {
+    func ask(
+        text: String,
+        audible: Bool,
+        delivery: HomeVoiceDelivery? = nil,
+        writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
+        completion: ((Bool, String) -> Void)? = nil
+    ) {
         let capturedGen = askGate.snapshot()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count < 3000 else {
@@ -128,7 +134,7 @@ public final class HomeVoiceClient {
                 "channel": "local"
             ]
             // An ask never changes far-field microphone state and is never automatically retried.
-            let resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
+            let resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery, writeGate: writeGate)
             guard self.askGate.isCurrent(capturedGen) else { return }
 
             let ok = (resp?["ok"] as? Bool) ?? false
@@ -307,7 +313,12 @@ public final class HomeVoiceClient {
                 if let voiceToken {
                     // The socket is nonblocking. Never hold the cancellation lock while waiting for readiness.
                     guard let written = askGate.send(voiceToken, remaining: remaining, delivery: delivery, write: {
-                        Darwin.send(fd, base.advanced(by: total), remaining, 0)
+                        if let writeGate {
+                            return writeGate {
+                                Darwin.send(fd, base.advanced(by: total), remaining, 0)
+                            } ?? -1
+                        }
+                        return Darwin.send(fd, base.advanced(by: total), remaining, 0)
                     }) else { return -1 }
                     n = written
                 } else if let writeGate {

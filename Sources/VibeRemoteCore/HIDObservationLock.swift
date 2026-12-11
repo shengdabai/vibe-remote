@@ -15,6 +15,14 @@ public final class HIDObservationLock {
         return acquire(at: url)
     }
 
+    /// Cooperative per-user lock shared by all active BLE ATVV session participants
+    /// (VibeRemote app and active probe modes) so they never send overlapping GET_CAPS/MIC_OPEN commands.
+    public static func acquireATVVSession() -> HIDObservationLock? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/vibe-remote/atvv-session.lock")
+        return acquire(at: url)
+    }
+
     /// The running probe lists itself. Only other VibeRemote binaries can compete
     /// with the observation, including old native probes that do not participate in the lock.
     public static func hasLegacyHIDProcess(in listing: String, excluding ownPID: Int32) -> Bool {
