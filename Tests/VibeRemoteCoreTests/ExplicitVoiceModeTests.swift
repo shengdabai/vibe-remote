@@ -87,7 +87,7 @@ final class ExplicitVoiceModeTests: XCTestCase {
         }
         policy.hasInFlightRemoteVoice = true
         let interrupt = pressLog(.mute)
-        XCTAssertTrue(interrupt.effects.contains(.interruptRemoteVoice))
+        XCTAssertTrue(interrupt.effects.contains(.interruptRemoteVoice(resetASR: false)))
         XCTAssertFalse(interrupt.effects.contains(.localMedia(.mute)))
         policy.hasInFlightRemoteVoice = false
 
@@ -117,6 +117,42 @@ final class ExplicitVoiceModeTests: XCTestCase {
         }
     }
 
+    func testLogReplayNeedsMatchingOSAndLiveFirmware() {
+        var saved = DeviceFingerprint()
+        saved.peripheralUUID = "11111111-2222-3333-4444-555555555555"
+        saved.firmwareRevision = "1.0"
+        let report = QualificationReport(timestampISO8601: "2026-12-11T00:00:00Z", osVersion: "27.2",
+            source: .btleServerLog, fingerprint: saved, buttonTrials: [:], voiceStats: VoiceProbeStats(), tier: .logCompatibility)
+        XCTAssertTrue(report.matchesLogReplayEnvironment(osVersion: "27.2", live: saved))
+        XCTAssertFalse(report.matchesLogReplayEnvironment(osVersion: "27.3", live: saved))
+        var live = saved
+        for revision in [nil, "1.1"] {
+            live.firmwareRevision = revision
+            XCTAssertFalse(report.matchesLogReplayEnvironment(osVersion: "27.2", live: live))
+        }
+        live.firmwareRevision = saved.firmwareRevision
+        live.peripheralUUID = "22222222-3333-4444-5555-666666666666"
+        XCTAssertFalse(report.matchesLogReplayEnvironment(osVersion: "27.2", live: live))
+    }
+
+    func testVoiceOnlyCanStopFromMenuButNotFromUnqualifiedRemote() {
+        let policy = ActionPolicyEngine()
+        policy.qualificationTier = .voiceOnly
+        policy.hasInFlightRemoteVoice = true
+        XCTAssertFalse(policy.handleGesture(press(.mute)).effects.contains(.interruptRemoteVoice(resetASR: false)))
+        XCTAssertTrue(policy.voiceStopHint.contains("菜单栏"))
+        XCTAssertTrue(policy.interruptVoice().effects.contains(.interruptRemoteVoice(resetASR: false)))
+    }
+
+    func testDictationModeKeepsIndependentPhysicalControls() {
+        let policy = ActionPolicyEngine()
+        policy.workMode = .codingOnly
+        policy.qualificationTier = .native
+        XCTAssertEqual(policy.handleGesture(press(.volumeUp)).effects, [.localMedia(.volumeUp)])
+        XCTAssertEqual(policy.handleGesture(press(.mute)).effects, [.localMedia(.mute)])
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+    }
+
     func testMuteConsumesActiveVoiceWithoutMusicOrForegroundKeys() throws {
         let policy = ActionPolicyEngine()
         policy.qualificationTier = .native
@@ -126,14 +162,14 @@ final class ExplicitVoiceModeTests: XCTestCase {
         let generation = policy.targetGeneration
         let result = policy.handleGesture(press(.mute))
         XCTAssertTrue(result.effects.contains(.stopVoiceCapture(cancel: true)))
-        XCTAssertTrue(result.effects.contains(.interruptRemoteVoice))
+        XCTAssertTrue(result.effects.contains(.interruptRemoteVoice(resetASR: true)))
         XCTAssertFalse(result.effects.contains(.cancelPendingDeviceControl))
         XCTAssertFalse(result.effects.contains(.localMedia(.mute)))
         XCTAssertNil(policy.pendingTranscriptionSession)
         XCTAssertEqual(policy.targetGeneration, generation)
 
         policy.hasInFlightRemoteVoice = true
-        XCTAssertTrue(policy.handleGesture(press(.mute)).effects.contains(.interruptRemoteVoice))
+        XCTAssertTrue(policy.handleGesture(press(.mute)).effects.contains(.interruptRemoteVoice(resetASR: false)))
         policy.hasInFlightRemoteVoice = false
         XCTAssertTrue(policy.handleGesture(press(.mute)).effects.contains(.localMedia(.mute)))
     }

@@ -133,7 +133,31 @@ public final class VibeRemoteAppDelegate: NSObject,
         asrClient.stop()
     }
 
+    private var logQualification: QualificationReport?
+
+    private func refreshLogMonitor() {
+        guard let report = logQualification else { return }
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        if let live = bleManager.connectedFingerprint(),
+           report.matchesLogReplayEnvironment(osVersion: os, live: live),
+           let uuid = live.peripheralUUID {
+            policy.qualificationTier = .logCompatibility
+            if !logMonitor.isRunning { _ = logMonitor.start(enrolledPeripheralUUID: uuid) }
+        } else {
+            if logMonitor.isRunning {
+                logMonitor.stop()
+                gestureFSM.invalidateActiveGestures()
+            }
+            policy.qualificationTier = .voiceOnly
+        }
+    }
+
     private func loadQualificationIfPresent() {
+        logQualification = nil
+        if logMonitor.isRunning {
+            logMonitor.stop()
+            gestureFSM.invalidateActiveGestures()
+        }
         let url = URL(fileURLWithPath: lastQualificationPath)
         guard let data = try? Data(contentsOf: url),
               let report = try? JSONDecoder().decode(QualificationReport.self, from: data) else {
@@ -144,7 +168,12 @@ public final class VibeRemoteAppDelegate: NSObject,
             return
         }
         let validation = QualificationReport.validate(report)
-        policy.qualificationTier = validation.tier
+        if validation.tier == .logCompatibility {
+            logQualification = report
+            policy.qualificationTier = .voiceOnly
+        } else {
+            policy.qualificationTier = validation.tier
+        }
         if validation.passedFullQualification {
             enrolledPeripheralUUID = report.fingerprint.peripheralUUID
             hidMonitor.enrolledLocationID = (validation.tier == .native) ? report.fingerprint.hidLocationID : nil
@@ -154,6 +183,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             hidMonitor.enrolledLocationID = nil
             bleManager.configure(targetPeripheralUUID: enrolledPeripheralUUID)
         }
+        refreshLogMonitor()
     }
 
     private func startNativeHIDMonitorIfQualified() {
@@ -208,6 +238,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         let workItem = NSMenuItem(title: workTitle, action: #selector(cycleWorkMode), keyEquivalent: "")
         workItem.target = self
         menu.addItem(workItem)
+        let stopVoice = NSMenuItem(title: "停止当前语音", action: #selector(stopVoiceFromMenu), keyEquivalent: "")
+        stopVoice.target = self
+        menu.addItem(stopVoice)
+
 
         let targetMenuItem = NSMenuItem(title: "🎯 遥控目标：\(policy.activeControlTarget.displayName)", action: nil, keyEquivalent: "")
         let targetSubmenu = NSMenu()
@@ -381,6 +415,15 @@ public final class VibeRemoteAppDelegate: NSObject,
         let toast = policy.strictSafetyMode ? "已开启安全限制模式（高危需长按 OK）" : "已关闭安全限制（家中免锁、单按 OK 直接批准）"
         hud.refresh(policy: policy, toast: toast)
         rebuildMenu()
+    }
+
+    @objc private func stopVoiceFromMenu() {
+        policy.hasInFlightRemoteVoice = !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork
+        guard policy.canInterruptVoice else {
+            hud.refresh(policy: policy, toast: "当前没有进行中的语音请求")
+            return
+        }
+        applyEffects(policy.interruptVoice().effects)
     }
 
     @objc private func showStatusFromMenu() {
@@ -678,7 +721,8 @@ public final class VibeRemoteAppDelegate: NSObject,
                 remoteVoiceRequests.removeAll()
                 homeVoice.cancelPendingAsks()
                 codexVoice.cancelPendingAsks()
-            case .interruptRemoteVoice:
+            case .interruptRemoteVoice(let resetASR):
+                if resetASR { asrClient.stop() }
                 homeVoice.cancelPendingAsks(voiceOnly: true)
                 let wasHomeBackend = remoteVoiceRequests.values.contains { $0.wasSent }
                 remoteVoiceRequests.removeAll()
@@ -746,15 +790,14 @@ public final class VibeRemoteAppDelegate: NSObject,
                 }
             case .localMedia(let key):
                 guard policy.armed, !policy.secureInputActive, policy.currentTarget?.isSecureField != true,
-                      policy.overlay == .none, policy.activeControlTarget == .localMac,
-                      policy.workMode != .codingOnly else { break }
+                      policy.overlay == .none, policy.activeControlTarget == .localMac else { break }
                 if !LocalMediaKeys.send(key) {
                     latestToast = "⚠️ 未发送系统媒体键，请检查辅助功能权限"
                     shouldUpdateHUD = true
                 }
             case .homeVoiceAsk(let text):
                 if !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork {
-                    latestToast = "已有语音指令在处理，短按静音键可停止"
+                    latestToast = "已有语音指令在处理 · \(policy.voiceStopHint)"
                     shouldUpdateHUD = true
                     break
                 }
@@ -775,7 +818,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 let voiceID = UUID()
                 let delivery = HomeVoiceDelivery()
                 remoteVoiceRequests[voiceID] = delivery
-                latestToast = "正在匹配语音指令 · 短按静音键停止"
+                latestToast = "正在匹配语音指令 · \(policy.voiceStopHint)"
                 shouldUpdateHUD = true
                 deviceControl.tryVoiceCommand(text, activeTarget: policy.activeControlTarget.id) { [weak self] devRes in
                     guard let self else { return }
@@ -906,7 +949,6 @@ public final class VibeRemoteAppDelegate: NSObject,
                 homeVoice.toggleFarFieldPause { [weak self] ok, paused in
                     guard let self else { return }
                     if case .approval = self.policy.overlay { return }
-                    guard self.policy.workMode != .codingOnly else { return }
                     let msg = ok ? (paused ? "🤫 已暂停桌面远场监听" : "🎤 已恢复桌面远场监听") : "⚠️ 家庭语音助理未运行"
                     self.hud.refresh(policy: self.policy, toast: msg)
                     self.rebuildMenu()
@@ -977,13 +1019,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     public func bluetoothDidUpdateState(statusText: String, fingerprint: DeviceFingerprint, battery: Int?) {
         self.statusText = statusText
         if let battery { self.batteryLevel = battery }
-        if let peripheralUUID = fingerprint.peripheralUUID,
-           let expectedUUID = enrolledPeripheralUUID,
-           peripheralUUID == expectedUUID,
-           policy.qualificationTier == .logCompatibility,
-           !logMonitor.isRunning {
-            _ = logMonitor.start(enrolledPeripheralUUID: peripheralUUID)
-        }
+        refreshLogMonitor()
         rebuildMenu()
     }
 
@@ -1009,7 +1045,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             if policy.workMode == .auto && !policy.accessibilityTrusted && policy.currentTarget.flatMap({ policy.catalog[$0.bundleID] }) != nil {
                 startToast = "🔴 正在听指令（光标听写请在菜单栏授权辅助功能）"
             } else {
-                startToast = "🔴 问答／控机 · 松开处理 · 静音键停止"
+                startToast = "🔴 问答／控机 · 松开处理 · \(policy.voiceStopHint)"
             }
         case .codingDraft:
             injector.pinFocusedElement(forKey: session.sessionID, expectedTarget: session.target)
@@ -1053,7 +1089,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
         let transcribing = switch session.destination {
         case .codingDraft: session.tuiArrowModeAtStart ? "选项／审批 · 正在转写" : "只听写 · 正在转写"
-        case .homeVoice: "问答／控机 · 正在转写 · 静音键停止"
+        case .homeVoice: "问答／控机 · 正在转写 · \(policy.voiceStopHint)"
         case .approvalDecision, .tuiOptionDecision: "审批／选项 · 正在转写"
         }
         hud.refresh(policy: policy, toast: transcribing)

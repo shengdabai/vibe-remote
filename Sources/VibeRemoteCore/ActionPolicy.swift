@@ -606,7 +606,7 @@ public enum PolicyEffect: Equatable, Sendable {
     case homeVoiceStandDown
     case homeVoiceToggleFarFieldPause
     case cancelPendingHomeVoice
-    case interruptRemoteVoice
+    case interruptRemoteVoice(resetASR: Bool)
     case cancelPendingDeviceControl
     case deviceControl(command: String, title: String)
     case showToast(message: String)
@@ -951,7 +951,7 @@ public final class ActionPolicyEngine {
         let msg: String
         switch newMode {
         case .auto: msg = "💻+🏠 智能联动模式"
-        case .homeVoice: msg = "🗣 问答／控机 · 按住 Mic 说话 · 静音键停止"
+        case .homeVoice: msg = "🗣 问答／控机 · 按住 Mic 说话 · \(voiceStopHint)"
         case .codingOnly: msg = "✍️ 只听写 · 按住 Mic 写入光标，不执行"
         }
         effects.append(.showToast(message: msg))
@@ -1742,12 +1742,8 @@ public final class ActionPolicyEngine {
         }
 
         // Cancellation never sends keystrokes or answers an approval, even over a modal.
-        if button == .mute, isLayerBAllowed(source: source),
-           hasInFlightRemoteVoice || isRecording || !pendingTranscriptionSessions.isEmpty {
-            var effects: [PolicyEffect] = [.invalidateActiveGestures]
-            _ = cancelAllVoiceSessions(into: &effects)
-            effects += [.interruptRemoteVoice, .updateHUD]
-            return PolicyResult(effects: effects)
+        if button == .mute, isLayerBAllowed(source: source), canInterruptVoice {
+            return interruptVoice()
         }
 
         guard armed, !secureInputActive, currentTarget?.isSecureField != true else {
@@ -1825,33 +1821,17 @@ public final class ActionPolicyEngine {
             return setWorkMode(workMode.otherExplicitMode)
         }
 
-        // Home-voice-capable seized keys active only outside .codingOnly mode
-        if workMode != .codingOnly {
-            switch button {
-            case .volumeUp:
-                // isLayerBAllowed already requires a full qualification. The log tier is
-                // granted only after observed zero OS pass-through, so these reports need reposting.
-                return PolicyResult(effects: [.localMedia(.volumeUp)])
-            case .volumeDown:
-                // Compatibility logs observe physical keys without seizing them from macOS.
-                return PolicyResult(effects: [.localMedia(.volumeDown)])
-            case .mute:
-                // Compatibility logs observe physical keys without seizing them from macOS.
-                return PolicyResult(effects: [.localMedia(.mute)])
-
-            case .power:
-                if deviceControlAvailable && powerButtonControlsDevice {
-                    return PolicyResult(effects: [.deviceControl(command: "power:toggle", title: "电源开关")])
-                }
-                guard homeVoiceAvailable else { return PolicyResult() }
-                return PolicyResult(effects: [.homeVoiceToggleFarFieldPause])
-
-            default:
-                break
-            }
-        } else if button == .mute || button == .volumeUp || button == .volumeDown || button == .power || button == .input {
-            return PolicyResult()
-        }
+        // These physical controls have fixed actions independent of the Mic mode.
+        switch button {
+        case .volumeUp: return PolicyResult(effects: [.localMedia(.volumeUp)])
+        case .volumeDown: return PolicyResult(effects: [.localMedia(.volumeDown)])
+        case .mute: return PolicyResult(effects: [.localMedia(.mute)])
+        case .power:
+            if deviceControlAvailable && powerButtonControlsDevice {
+                return PolicyResult(effects: [.deviceControl(command: "power:toggle", title: "电源开关")])
+            guard homeVoiceAvailable else { return PolicyResult() }
+            return PolicyResult(effects: [.homeVoiceToggleFarFieldPause])
+        default: break
 
         if workMode == .homeVoice && overlay == .none {
             switch button {
@@ -2647,6 +2627,25 @@ public final class ActionPolicyEngine {
             return text
         }
         return extractHomeVoiceWakeCommand(from: text)
+    }
+
+    public var canInterruptVoice: Bool {
+        hasInFlightRemoteVoice || isRecording || !pendingTranscriptionSessions.isEmpty
+    }
+
+    public var voiceStopHint: String {
+        (isLayerBAllowed(source: .iohid) || isLayerBAllowed(source: .btleServerLog))
+            ? "短按静音键停止" : "菜单栏「停止当前语音」"
+    }
+
+    /// Used by a qualified remote and by the local menu, but never routes another key or approval.
+    public func interruptVoice() -> PolicyResult {
+        guard canInterruptVoice else { return PolicyResult() }
+        let resetASR = !pendingTranscriptionSessions.isEmpty
+        var effects: [PolicyEffect] = [.invalidateActiveGestures]
+        _ = cancelAllVoiceSessions(into: &effects)
+        effects += [.interruptRemoteVoice(resetASR: resetASR), .updateHUD]
+        return PolicyResult(effects: effects)
     }
 
     private func isLayerBAllowed(source: InputSourceKind) -> Bool {

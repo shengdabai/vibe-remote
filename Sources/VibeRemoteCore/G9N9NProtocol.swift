@@ -291,10 +291,10 @@ public struct LogPassthroughObservation: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey { case methodVersion, systemKeyEvents, completed }
 
-    public init() { methodVersion = 1 }
+    public init() { methodVersion = 2 }
     public mutating func recordSystemKey() { systemKeyEvents += 1 }
     public mutating func finish() { completed = true }
-    public var allowsReplay: Bool { methodVersion == 1 && completed && systemKeyEvents == 0 }
+    public var allowsReplay: Bool { methodVersion == 2 && completed && systemKeyEvents == 0 }
 }
 
 public struct QualificationReport: Codable, Equatable, Sendable {
@@ -378,6 +378,16 @@ public struct QualificationReport: Codable, Equatable, Sendable {
         self.voiceStats = try container.decode(VoiceProbeStats.self, forKey: .voiceStats)
         self.tier = try container.decode(QualificationTier.self, forKey: .tier)
         self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
+    }
+
+    /// A signed-app restart, OS update, or remote reconnect does not prove old replay evidence
+    /// still applies. A fresh live firmware read is required before enabling the log monitor.
+    public func matchesLogReplayEnvironment(osVersion: String, live: DeviceFingerprint) -> Bool {
+        guard source == .btleServerLog, self.osVersion == osVersion,
+              let enrolled = fingerprint.peripheralUUID, !enrolled.isEmpty,
+              live.peripheralUUID?.uppercased() == enrolled.uppercased(),
+              let firmware = fingerprint.firmwareRevision, !firmware.isEmpty else { return false }
+        return live.firmwareRevision == firmware
     }
 
     /// Recomputes and validates qualification tier from raw metrics, never trusting a caller-supplied `tier` string.

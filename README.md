@@ -20,7 +20,7 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
   - **`Power` button & direct HVAC voice**: Short-press `Power` toggles the primary AC/device (`power_target`); long-press `Power` toggles the TV; in Ask / Control mode, hold `Mic` (standalone without needing an external Home Voice daemon) and speak natural commands like `制冷 26 度` / `高风` / `打开扫风` / `调风向` / `打开电视` / `关主屏`, or compound multi-device commands like `关闭主屏、副屏和远程 Mac`.
   - **Plug-in Multi-Backend Registry (`custom_devices` & `air_conditioners`)**: Supports Wi-Fi ADB (`adb_tv`), USB Android `ConsumerIrManager` (`android/home-remote-ir/`, `raw_ir`), Android Mi Remote UI automation (`android_miremote` via `com.duokan.phone.remotecontroller` for TVs & ACs calibrated in the phone app), BetterDisplay monitors (`display_ddc`), BatchMode SSH remote Macs (`ssh_mac`), **Zero-Phone Multi-Room IR** via local LAN `broadlink` hubs (BroadLink RM4 Mini / `pip3 install broadlink`) or `mijia` cloud (`mijia-login`), and arbitrary HTTP webhooks / Home Assistant (`http_webhook`).
 - **Persistent Background Daemon + Stable Local Code Signing**: `scripts/ensure-local-signing-cert.sh` preserves a stable 10-year local certificate (`VibeRemote Local Signing`) to reduce repeated macOS Bluetooth & Accessibility prompts across rebuilds, and `scripts/install-launchagent.sh` registers a `LaunchAgent` for auto-start on login.
-- **Two explicit voice modes**: Tap `Input` to switch between **Dictation Only** (hold `Mic`, then release to insert without sending) and **Ask / Control** (hold `Mic`, then release to run the request). Dictation does not turn into a command when focus is lost. Ask / Control uses local device rules first, then the configured local Codex CLI. The optional Home Voice socket remains supported via explicit `VIBE_REMOTE_AI_BACKEND=homevoice`. Tap `Mute` to stop the current VibeRemote voice request or spoken reply.
+- **Two explicit voice modes**: Tap `Input` to switch between **Dictation Only** (hold `Mic`, then release to insert without sending) and **Ask / Control** (hold `Mic`, then release to run the request). Dictation does not turn into a command when focus is lost. Ask / Control uses local device rules first, then the configured local Codex CLI. The optional Home Voice socket remains supported via explicit `VIBE_REMOTE_AI_BACKEND=homevoice`. On a qualified remote, tap `Mute` to stop the current voice request or spoken reply. The menu bar also has Stop Current Voice. Physical volume and Power are independent of the voice mode.
 
 ---
 
@@ -138,7 +138,7 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 | **YouTube** | 打开预设编程短语草稿菜单 / 设备模式下切多任务视图 | — |
 | **Netflix** | 切换临时 `TUI 方向键` 模式（15s 自动退出）/ 设备模式切滑动与方向键或聚焦搜索 | ≥ 0.55s 打开按键速查卡片 |
 | **Input** | 切换 「只听写（默认）」／「问答／控机」 模式（设备模式下切回本机） | ≥ 0.8s 打开六分组设备与快捷指令面板（`📺 电视 / 🖥 屏幕 / ❄️ 空调 / 🏠 快捷 / 📱 手机 / 💻 电脑`） |
-| **Vol+ / Vol- / Mute / Power** | Mac 系统音量 / 短按 Mute 停止本机语音任务；短按 **`Power` 开关空调/主设备**（`power_target`） | 长按 **`Power` ≥ 0.8s 开关电视**；开启安全模式后长按 `Mute ≥ 0.8s` 可锁定 |
+| **Vol+ / Vol- / Mute / Power** | Mac 系统音量 / 通过按键验机后短按 Mute 停止本机语音任务（也可用菜单栏停止）；短按 **`Power` 开关空调/主设备**（`power_target`） | 长按 **`Power` ≥ 0.8s 开关电视**；开启安全模式后长按 `Mute ≥ 0.8s` 可锁定 |
 
 ---
 

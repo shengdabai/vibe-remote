@@ -163,6 +163,13 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         lastStatusText = status
     }
 
+    func connectedFingerprint() -> DeviceFingerprint? {
+        bleQueue.sync {
+            guard peripheral?.state == .connected else { return nil }
+            return fingerprint
+        }
+    }
+
     public func diagnosticSnapshot() -> [String: Any] {
         bleQueue.sync {
             let connected = (peripheral?.state == .connected)
@@ -379,6 +386,7 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
             }
         case Self.fwUUID:
             fingerprint.firmwareRevision = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .controlCharacters)
+            notifyStateLocked(lastStatusText)
         case Self.hwUUID:
             fingerprint.hardwareRevision = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .controlCharacters)
         case Self.modelUUID:

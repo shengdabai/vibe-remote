@@ -88,7 +88,11 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         print("[probe] 请确保遥控器已在系统蓝牙配对，然后依次按全部 14 颗普通键各 \(buttonTrials) 次，并录制 ≥\(Int(voiceSeconds))s 语音...")
 
         if source == .btleServerLog {
-            print("[probe] 日志模式验机期间不要使用键盘或其他遥控器；任何系统键事件都会阻止补发。")
+            print("[probe] 日志模式验机前退出 VibeRemote，期间不要使用其他键盘或遥控器。")
+            guard Self.playerNotRunning() else {
+                print("[probe] VibeRemote 正在运行或无法确认进程状态，日志验机不放行。")
+                return 2
+            }
         }
         startOSLeakObserver()
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
@@ -97,8 +101,17 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         }
 
         let deadline = Date().addingTimeInterval(max(180.0, voiceSeconds + 120.0))
+        var nextAppCheck = ProcessInfo.processInfo.systemUptime
         while !isStopped && Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+            if source == .btleServerLog && ProcessInfo.processInfo.systemUptime >= nextAppCheck {
+                guard Self.playerNotRunning() else {
+                    print("[probe] 验机期间检测到 VibeRemote 运行或无法核验进程，已停止。")
+                    stopAll()
+                    break
+                }
+                nextAppCheck = ProcessInfo.processInfo.systemUptime + 1
+            }
             if allButtonsCounted() && voiceMet() {
                 break
             }
@@ -111,7 +124,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
             }
             if !isStopped, leakObservationActive, !leakObservationInterrupted,
-               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap) {
+               let tap = leakTap, CGEvent.tapIsEnabled(tap: tap), Self.playerNotRunning() {
                 logPassthroughObservation.finish()
             }
         }
@@ -315,8 +328,28 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         voiceStats.frameCount > 0 && voiceStats.measuredDurationSeconds >= voiceSeconds
     }
 
+    private static func playerNotRunning() -> Bool {
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/bin/ps")
+        probe.arguments = ["-A", "-o", "comm="]
+        let pipe = Pipe()
+        probe.standardOutput = pipe
+        probe.standardError = FileHandle.nullDevice
+        do { try probe.run() } catch { return false }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        probe.waitUntilExit()
+        guard probe.terminationStatus == 0, let listing = String(data: data, encoding: .utf8) else { return false }
+        return !listing.split(whereSeparator: \.isNewline).contains { line in
+            let executable = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return URL(fileURLWithPath: executable).lastPathComponent == "VibeRemoteApp"
+        }
+    }
+
     private func startOSLeakObserver() {
-        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << 14) // keyDown + NSSystemDefined
+        let observedTypes = source == .btleServerLog
+            ? [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, 14]
+            : [CGEventType.keyDown.rawValue, 14]
+        let mask = observedTypes.reduce(CGEventMask(0)) { $0 | (1 << $1) }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         if let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -331,7 +364,7 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     me.leakObservationActive = false
                     return Unmanaged.passUnretained(event)
                 }
-                if me.source == .btleServerLog && (type == .keyDown || type.rawValue == 14) {
+                if me.source == .btleServerLog && (type == .keyDown || type == .keyUp || type == .flagsChanged || type.rawValue == 14) {
                     me.logPassthroughObservation.recordSystemKey()
                 }
                 let now = ProcessInfo.processInfo.systemUptime

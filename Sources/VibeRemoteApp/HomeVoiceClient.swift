@@ -134,26 +134,28 @@ public final class HomeVoiceClient {
                           let status = self.sendRequest(["command": "status"], timeoutSeconds: 1.5),
                           (status["ok"] as? Bool) == true,
                           (status["paused"] as? Bool) == true,
-                          (status["working"] as? Bool) == false,
-                          self.askGate.isCurrent(capturedGen),
-                          let resume = self.sendRequest(["command": "resume"], timeoutSeconds: 2.0, voiceToken: capturedGen),
-                          (resume["ok"] as? Bool) == true,
-                          (resume["paused"] as? Bool) == false else { return false }
-                    self.temporaryResume = true
+                          (status["working"] as? Bool) == false else { return false }
+                    let resumeFrame = HomeVoiceDelivery()
+                    let reply = self.sendRequest(
+                        ["command": "resume"], timeoutSeconds: 2.0,
+                        voiceToken: capturedGen, delivery: resumeFrame
+                    )
+                    // A complete write may change the daemon even if the ack is incomplete or lost.
+                    if resumeFrame.wasSent { self.temporaryResume = true }
+                    return self.askGate.isCurrent(capturedGen) && self.confirmedPauseState(reply) == false
+                }
+                if resumed && self.askGate.isCurrent(capturedGen) {
+                    resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
+                }
+                let restored = self.controlQueue.sync {
+                    guard self.temporaryResume else { return true }
+                    let pause = self.sendRequest(["command": "pause"], timeoutSeconds: 2.0)
+                    guard self.confirmedPauseState(pause, allowStatusAfterFailure: true) == true else { return false }
+                    self.temporaryResume = false
                     return true
                 }
-                if resumed {
-                    defer {
-                        self.controlQueue.sync {
-                            if self.temporaryResume {
-                                self.temporaryResume = false
-                                _ = self.sendRequest(["command": "pause"], timeoutSeconds: 2.0)
-                            }
-                        }
-                    }
-                    if self.askGate.isCurrent(capturedGen) {
-                        resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, delivery: delivery)
-                    }
+                if !restored {
+                    resp = ["ok": false, "speech": "未能确认远场监听已恢复到原暂停状态"]
                 }
             }
             if let currentResp = resp,
@@ -199,8 +201,8 @@ public final class HomeVoiceClient {
             let currentlyPaused = self.temporaryResume || statusPaused
             let cmd = currentlyPaused ? "resume" : "pause"
             let res = self.sendRequest(["command": cmd], timeoutSeconds: 2.0)
-            let nowPaused = (res?["paused"] as? Bool) ?? currentlyPaused
-            let confirmed = (res?["ok"] as? Bool) == true && nowPaused != currentlyPaused
+            let nowPaused = self.confirmedPauseState(res) ?? currentlyPaused
+            let confirmed = nowPaused != currentlyPaused
             if confirmed { self.temporaryResume = false }
             guard self.stateLock.withLock({ self.controlGeneration == capturedGen }) else { return }
             DispatchQueue.main.async { [weak self] in
@@ -234,11 +236,25 @@ public final class HomeVoiceClient {
         return true
     }
 
-    private func waitSocketReady(fd: Int32, events: Int16, deadline: TimeInterval) -> Bool {
+    // Called by controlQueue. Older compatible daemons can acknowledge a change without a state field.
+    private func confirmedPauseState(_ response: [String: Any]?, allowStatusAfterFailure: Bool = false) -> Bool? {
+        if (response?["ok"] as? Bool) == true {
+            if let state = response?["paused"] as? Bool { return state }
+        } else if !allowStatusAfterFailure {
+            return nil
+        }
+        guard let status = sendRequest(["command": "status"], timeoutSeconds: 1.5),
+              (status["ok"] as? Bool) == true else { return nil }
+        return status["paused"] as? Bool
+    }
+
+    private func waitSocketReady(fd: Int32, events: Int16, deadline: TimeInterval, voiceToken: UInt64?) -> Bool {
         while true {
+            if let voiceToken, !askGate.isCurrent(voiceToken) { return false }
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { return false }
-            let remMs = Int32(max(1, min(Int(Int32.max), Int((remaining * 1000.0).rounded()))))
+            let pollLimit = voiceToken == nil ? Int(Int32.max) : 100
+            let remMs = Int32(max(1, min(pollLimit, Int((remaining * 1000.0).rounded()))))
             var pfd = pollfd(fd: fd, events: events, revents: 0)
             let rc = Darwin.poll(&pfd, 1, remMs)
             if rc > 0 {
@@ -250,9 +266,8 @@ public final class HomeVoiceClient {
                 }
                 return (pfd.revents & events) != 0 && (pfd.revents & Int16(POLLHUP)) == 0
             }
-            if rc < 0 && errno == EINTR {
-                continue
-            }
+            if rc == 0 && voiceToken != nil { continue }
+            if rc < 0 && errno == EINTR { continue }
             return false
         }
     }
@@ -295,7 +310,7 @@ public final class HomeVoiceClient {
         }
         if connectRC != 0 {
             guard errno == EINPROGRESS || errno == EALREADY else { return nil }
-            guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline) else { return nil }
+            guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline, voiceToken: voiceToken) else { return nil }
             var soErr: Int32 = 0
             var errLen = socklen_t(MemoryLayout<Int32>.size)
             guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) == 0, soErr == 0 else {
@@ -313,7 +328,7 @@ public final class HomeVoiceClient {
             guard let base = raw.baseAddress else { return -1 }
             var total = 0
             while total < body.count {
-                guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline) else { return -1 }
+                guard waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline, voiceToken: voiceToken) else { return -1 }
                 let remaining = body.count - total
                 let n: Int
                 if let voiceToken {
@@ -340,7 +355,7 @@ public final class HomeVoiceClient {
         var respData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         while respData.count < 131_072 {
-            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline) else { return nil }
+            guard waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline, voiceToken: voiceToken) else { return nil }
             let n = Darwin.recv(fd, &buf, buf.count, 0)
             if n > 0 {
                 respData.append(buf, count: n)

@@ -479,7 +479,7 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertEqual(policy.overlay, .none)
         XCTAssertTrue(okQuick.effects.contains(.homeVoiceAsk(text: "暂停播放")))
 
-        // 5. Coding-only mode ignores Home Voice media keys, cancels pending Home Voice, yet still opens Device Panel on long Input
+        // 5. Coding-only mode keeps fixed volume keys, cancels pending Home Voice, yet still opens Device Panel on long Input
         _ = policy.updateTarget(finder)
         _ = policy.setWorkMode(.homeVoice)
         let pendingHome = policy.authorizeIncomingVoiceStream()!
@@ -487,7 +487,7 @@ final class GestureAndPolicyTests: XCTestCase {
         let switchRes = policy.setWorkMode(.codingOnly)
         XCTAssertTrue(switchRes.effects.contains(.stopVoiceCapture(cancel: true)))
         XCTAssertTrue(switchRes.effects.contains(.cancelPendingHomeVoice))
-        XCTAssertTrue(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects.isEmpty)
+        XCTAssertEqual(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects, [.localMedia(.volumeUp)])
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .input, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.invalidateActiveGestures))
         XCTAssertEqual(policy.workMode, .homeVoice)
         _ = policy.setWorkMode(.codingOnly)

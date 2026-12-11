@@ -58,7 +58,7 @@ struct HUDOverlayView: View {
                     model.isApprovalVoiceRecording
                         ? String(format: "选项／审批 %.1fs", model.recordingDuration)
                         : (model.isHomeVoiceRecording
-                            ? String(format: "问答／控机 %.1fs · 静音键停止", model.recordingDuration)
+                            ? String(format: "问答／控机 %.1fs", model.recordingDuration)
                             : String(format: "只听写 %.1fs · 不发送", model.recordingDuration))
                 )
                 .font(.system(size: 12, weight: .semibold))
@@ -195,7 +195,7 @@ struct HUDOverlayView: View {
                     .font(.system(size: 11))
                 Text("语音输入：光标在任意输入框即可听写；或说「去备忘录输入…」直达")
                     .font(.system(size: 11))
-                Text("短按 Input：只听写 ↔ 问答／控机 · 短按 Mute：停止本机语音")
+                Text("短按 Input：切换语音模式 · 菜单栏可停止语音")
                     .font(.system(size: 11))
                 Text("Power：短按开关空调/主设备 · 长按开关电视 · 长按 Input：全屋设备面板")
                     .font(.system(size: 11))
