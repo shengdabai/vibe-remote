@@ -84,7 +84,11 @@ public final class DeviceControlClient {
     }
 
     /// Executes an explicit colon-separated command such as `"tv:on"`, `"ac_aux:cool:26"`, `"android_primary:open_app:WeChat"`, or `"remote_mac:brightness:50"`.
-    public func executeCommand(_ command: String, completion: @escaping @Sendable (DeviceControlResult) -> Void) {
+    public func executeCommand(
+        _ command: String,
+        shouldRun: (@Sendable () -> Bool)? = nil,
+        completion: @escaping @Sendable (DeviceControlResult) -> Void
+    ) {
         let parts = command.split(separator: ":", maxSplits: 2).map(String.init)
         guard parts.count >= 2 else {
             DispatchQueue.main.async {
@@ -102,7 +106,7 @@ public final class DeviceControlClient {
                 args.append(contentsOf: ["--value", extra])
             } else if op == "open_app" || op == "shortcut" || op == "run_shortcut" {
                 args.append(contentsOf: ["--app", extra])
-            } else if op == "input_text" {
+            } else if op == "input_text" || target == "__local_betterdisplay__" {
                 args.append("--text-stdin")
                 stdinData = extra.data(using: .utf8)
             } else if target == "control_target" {
@@ -111,7 +115,7 @@ public final class DeviceControlClient {
                 args.append(contentsOf: ["--temp", extra])
             }
         }
-        runWorker(args: args, stdinData: stdinData) { data, errorReason in
+        runWorker(args: args, stdinData: stdinData, shouldRun: shouldRun) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -131,6 +135,7 @@ public final class DeviceControlClient {
     public func tryVoiceCommand(
         _ text: String,
         activeTarget: String? = nil,
+        shouldRun: (@Sendable () -> Bool)? = nil,
         completion: @escaping @Sendable (DeviceControlResult) -> Void
     ) {
         let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
@@ -144,7 +149,7 @@ public final class DeviceControlClient {
         if let activeTarget, !activeTarget.isEmpty, activeTarget != "local" {
             args.append(contentsOf: ["--active-target", activeTarget])
         }
-        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true) { data, errorReason in
+        runWorker(args: args, stdinData: trimmed.data(using: .utf8), isVoice: true, shouldRun: shouldRun) { data, errorReason in
             guard let data else {
                 completion(DeviceControlResult(
                     ok: false,
@@ -209,12 +214,14 @@ public final class DeviceControlClient {
         args: [String],
         stdinData: Data? = nil,
         isVoice: Bool = false,
+        shouldRun: (@Sendable () -> Bool)? = nil,
         completion: @escaping @Sendable ([String: Any]?, String?) -> Void
     ) {
         let capturedGen = stateLock.withLock { generationForWork(isVoice: isVoice) }
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }) else {
+            guard self.stateLock.withLock({ self.generationForWork(isVoice: isVoice) == capturedGen }),
+                  shouldRun?() != false else {
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }
                 return
             }
@@ -244,7 +251,7 @@ public final class DeviceControlClient {
             process.terminationHandler = { _ in doneSema.signal() }
 
             self.stateLock.lock()
-            if self.generationForWork(isVoice: isVoice) != capturedGen {
+            if self.generationForWork(isVoice: isVoice) != capturedGen || shouldRun?() == false {
                 self.stateLock.unlock()
                 try? inPipe?.fileHandleForWriting.close()
                 DispatchQueue.main.async { completion(nil, "设备操作已取消") }

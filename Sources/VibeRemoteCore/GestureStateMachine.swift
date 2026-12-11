@@ -78,6 +78,7 @@ public final class GestureStateMachine {
 
     private var activePresses: [RemoteButton: ActivePress] = [:]
     private var lastReleaseAt: [RemoteButton: TimeInterval] = [:]
+    private var suppressedUntilRelease: [InputSourceKind: Set<RemoteButton>] = [:]
     private var generation: UInt64 = 1
 
     public init(
@@ -110,12 +111,17 @@ public final class GestureStateMachine {
         }
     }
 
-    /// Marks all currently held presses from a stopped input source as invalidated without removing them,
-    /// so a continuously held key across disconnect/reconnect cannot register as a fresh press until released.
+    /// Marks all currently held presses from a stopped input source as invalidated and suppressed
+    /// until an explicit release snapshot from that source arrives (even past the 10s ordinary timeout).
     public func invalidateActivePresses(source: InputSourceKind) {
         generation &+= 1
+        var suppressed = suppressedUntilRelease[source] ?? []
         for (button, press) in activePresses where press.source == source {
             activePresses[button]?.invalidated = true
+            suppressed.insert(button)
+        }
+        if !suppressed.isEmpty {
+            suppressedUntilRelease[source] = suppressed
         }
     }
 
@@ -128,13 +134,26 @@ public final class GestureStateMachine {
         let now = eventTimestamp ?? clock()
         var events: [GestureEvent] = []
 
+        if var suppressed = suppressedUntilRelease[source] {
+            suppressed = suppressed.intersection(pressedButtons)
+            if suppressed.isEmpty {
+                suppressedUntilRelease.removeValue(forKey: source)
+            } else {
+                suppressedUntilRelease[source] = suppressed
+            }
+        }
+
         for (button, press) in activePresses where button != .mic && !pressedButtons.contains(button) {
             if press.source == source {
                 events.append(contentsOf: handleRelease(button: button, press: press, now: now))
             }
         }
 
+        let stillSuppressed = suppressedUntilRelease[source] ?? []
         for button in pressedButtons.sorted(by: { $0.rawValue < $1.rawValue }) where button != .mic {
+            if stillSuppressed.contains(button) {
+                continue
+            }
             if activePresses[button] == nil {
                 if let lastUp = lastReleaseAt[button], (now - lastUp) < config.debounceSeconds {
                     continue

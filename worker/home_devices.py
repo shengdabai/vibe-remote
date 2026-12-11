@@ -1488,6 +1488,38 @@ class HomeDevicesController:
             return {"id": tid, "name": str(cfg.get("name") or tid), "kind": "mac"}
         raise DeviceError(f"未知遥控目标：{target_id}")
 
+    def _handle_local_betterdisplay_volume(self, op: str, output_name: str | None = None) -> dict[str, Any]:
+        if op not in ("volume_up", "volume_down", "mute"):
+            raise DeviceError(f"不支持的本机 BetterDisplay 音量操作：{op}")
+        computers = self.config.get("computers") or {}
+        candidates: list[tuple[str, str]] = []
+        for comp_id, cfg in computers.items():
+            if str(cfg.get("backend") or "local").lower() != "local":
+                continue
+            disp = self.mac_backend._bd_volume_display(cfg)
+            if disp:
+                candidates.append((str(cfg.get("name") or comp_id), disp))
+        if not candidates:
+            raise DeviceError("未配置本机 BetterDisplay 音量显示器（volume_display）")
+        hint = (output_name or "").strip().lower()
+        chosen: tuple[str, str] | None = None
+        if hint:
+            for item in candidates:
+                d_low = item[1].lower()
+                if d_low == hint or re.search(rf"(?<![a-z0-9]){re.escape(d_low)}(?![a-z0-9])", hint):
+                    chosen = item
+                    break
+            if chosen is None:
+                raise DeviceError(f"当前音频输出「{output_name}」未匹配已配置的 BetterDisplay 显示器（volume_display）")
+        elif len(candidates) == 1:
+            chosen = candidates[0]
+        else:
+            raise DeviceError("存在多个本机 BetterDisplay 配置且无法识别当前音频输出")
+        try:
+            return self.mac_backend.execute_betterdisplay_volume(chosen[0], chosen[1], op)
+        except FleetError as exc:
+            raise DeviceError(exc.speech) from exc
+
     def execute_action(
         self,
         target: str,
@@ -1502,6 +1534,8 @@ class HomeDevicesController:
         field: str | None = None,
         submit: bool = False,
     ) -> dict[str, Any]:
+        if target == "__local_betterdisplay__":
+            return self._handle_local_betterdisplay_volume(op, output_name=text)
         if target == "control_target":
             if op != "switch":
                 raise DeviceError(f"不支持目标操作：{op}")
@@ -1541,11 +1575,6 @@ class HomeDevicesController:
         if target == "remote_mac" and op in ("on", "off", "brightness"):
             return self.handle_display(target, op, value=value)
         computers = self.config.get("computers") or {}
-        if target == "local_mac" and target not in computers:
-            for comp_id, comp_cfg in computers.items():
-                if str(comp_cfg.get("backend") or "local").lower() == "local":
-                    target = comp_id
-                    break
         if target in computers:
             cfg = computers[target]
             try:

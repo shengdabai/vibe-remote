@@ -23,29 +23,31 @@ final class LocalMediaKeysTests: XCTestCase {
         }
     }
 
-    func testLocalVolumeFallsBackToLocalDeviceBackendWhenSystemVolumeUnavailable() {
+    func testLocalVolumeFallsBackToReservedBetterDisplayWhenSystemVolumeUnavailable() {
+        let hdmi = SystemAudioOutputStatus(supportsSystemVolume: false, outputDeviceName: "Mi Monitor")
+        let speakers = SystemAudioOutputStatus(supportsSystemVolume: true, outputDeviceName: "Mac Studio Speakers")
         XCTAssertEqual(
-            LocalMediaKeys.route(for: .volumeUp, supportsSystemVolume: false, deviceControlAvailable: true),
-            .localDeviceBackend(command: "local_mac:volume_up", title: "音量 +")
+            LocalMediaKeys.route(for: .volumeUp, output: hdmi, deviceControlAvailable: true),
+            .localBetterDisplay(command: "__local_betterdisplay__:volume_up:Mi Monitor", title: "音量 +")
         )
         XCTAssertEqual(
-            LocalMediaKeys.route(for: .volumeDown, supportsSystemVolume: false, deviceControlAvailable: true),
-            .localDeviceBackend(command: "local_mac:volume_down", title: "音量 -")
+            LocalMediaKeys.route(for: .volumeDown, output: hdmi, deviceControlAvailable: true),
+            .localBetterDisplay(command: "__local_betterdisplay__:volume_down:Mi Monitor", title: "音量 -")
         )
         XCTAssertEqual(
-            LocalMediaKeys.route(for: .mute, supportsSystemVolume: false, deviceControlAvailable: true),
-            .localDeviceBackend(command: "local_mac:mute", title: "切换静音")
+            LocalMediaKeys.route(for: .mute, output: hdmi, deviceControlAvailable: true),
+            .localBetterDisplay(command: "__local_betterdisplay__:mute:Mi Monitor", title: "切换静音")
         )
         XCTAssertEqual(
-            LocalMediaKeys.route(for: .playPause, supportsSystemVolume: false, deviceControlAvailable: true),
+            LocalMediaKeys.route(for: .playPause, output: hdmi, deviceControlAvailable: true),
             .systemMediaKey(.playPause)
         )
         XCTAssertEqual(
-            LocalMediaKeys.route(for: .volumeUp, supportsSystemVolume: true, deviceControlAvailable: true),
+            LocalMediaKeys.route(for: .volumeUp, output: speakers, deviceControlAvailable: true),
             .systemMediaKey(.volumeUp)
         )
         XCTAssertEqual(
-            LocalMediaKeys.route(for: .mute, supportsSystemVolume: false, deviceControlAvailable: false),
+            LocalMediaKeys.route(for: .mute, output: hdmi, deviceControlAvailable: false),
             .systemMediaKey(.mute)
         )
     }

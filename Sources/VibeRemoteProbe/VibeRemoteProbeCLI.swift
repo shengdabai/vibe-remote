@@ -167,13 +167,15 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 // Drain any pending main-RunLoop tap events before finalizing the observation.
                 while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
             }
-            if !isStopped, leakObservationActive, !leakObservationInterrupted,
+            if !isStopped, !logRedacted, leakObservationActive, !leakObservationInterrupted,
                !Self.isSecureInputEnabled(),
                let tap = leakTap, CGEvent.tapIsEnabled(tap: tap),
+               logProcess?.isRunning == true,
                finalProcessesAbsent == true {
                 CGEvent.tapEnable(tap: tap, enable: false)
                 while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
-                if !leakObservationInterrupted {
+                if !isStopped, !logRedacted, !leakObservationInterrupted,
+                   !Self.isSecureInputEnabled(), logProcess?.isRunning == true {
                     logPassthroughObservation.finish()
                 }
             }
@@ -242,13 +244,9 @@ final class ProbeRunner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     func runInspect() -> Int32 {
-        var lock: HIDObservationLock?
-        if source == .iohid {
-            guard let acquired = HIDObservationLock.acquire() else {
-                print("[probe] 其他 VibeRemote 进程正在使用按键，或无法取得验机锁。")
-                return 2
-            }
-            lock = acquired
+        guard let lock = HIDObservationLock.acquire() else {
+            print("[probe] 其他 VibeRemote 进程正在使用按键或语音会话，或无法取得独占锁。")
+            return 2
         }
         defer { withExtendedLifetime(lock) {} }
         print("[probe] 开始 G9N9N 硬件实时诊断 (seconds=\(Int(inspectSeconds)), source=\(source.rawValue), saveWav=\(saveWavPath ?? "nil"), --no-output)")

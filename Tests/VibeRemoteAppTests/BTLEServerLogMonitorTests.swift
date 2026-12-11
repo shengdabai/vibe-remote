@@ -303,7 +303,13 @@ final class BTLEServerLogMonitorTests: XCTestCase {
         XCTAssertTrue(heldAgain.isEmpty)
         XCTAssertFalse(policy.hasActiveDirectConfirmHold)
 
-        // Holding past 0.8s and releasing must NOT trigger a fresh confirm Return.
+        // Holding past 0.8s AND past the 10s ordinary stuck-key timeout must STILL stay suppressed until released.
+        now += 15.0
+        _ = fsm.tick()
+        let heldAfterTimeout = fsm.applySnapshot([.ok], source: .btleServerLog, eventTimestamp: now)
+        XCTAssertTrue(heldAfterTimeout.isEmpty)
+        XCTAssertFalse(policy.hasActiveDirectConfirmHold)
+
         now += 1.0
         XCTAssertTrue(fsm.tick().isEmpty)
         var releaseEffects: [PolicyEffect] = []
@@ -314,6 +320,40 @@ final class BTLEServerLogMonitorTests: XCTestCase {
             if case .sendConfirmReturn = $0 { return true }
             return false
         })
+
+        // After an explicit release, a fresh OK long-press keeps direct-ok pinned until sendConfirmReturn executes.
+        now += 0.1
+        var directOKPinned = false
+        var confirmedWithValidPin = false
+        for ev in fsm.applySnapshot([.ok], source: .btleServerLog, eventTimestamp: now) {
+            _ = policy.handleGesture(ev)
+            if case .down(let btn, _, _) = ev, btn == .ok, policy.hasActiveDirectConfirmHold {
+                directOKPinned = true
+            }
+        }
+        XCTAssertTrue(directOKPinned)
+        now += 0.85
+        for ev in fsm.tick() {
+            _ = policy.handleGesture(ev)
+        }
+        XCTAssertTrue(policy.isApprovalHoldReady)
+        now += 0.05
+        for ev in fsm.applySnapshot([], source: .btleServerLog, eventTimestamp: now) {
+            // Mirrors evaluateGestureWithPin -> commitGestureEffects: unpin runs AFTER effects execute.
+            let effects = policy.handleGesture(ev).effects
+            for eff in effects {
+                if case .sendConfirmReturn = eff {
+                    XCTAssertTrue(directOKPinned, "direct-ok must remain pinned while sendConfirmReturn executes")
+                    confirmedWithValidPin = true
+                    directOKPinned = false
+                }
+            }
+            if !policy.hasActiveDirectConfirmHold {
+                directOKPinned = false
+            }
+        }
+        XCTAssertTrue(confirmedWithValidPin)
+        XCTAssertFalse(directOKPinned)
     }
 
     func testLogGateReturnsEffectsOutsideMonitorQueueSoReenteringActiveCheckCannotDeadlock() {

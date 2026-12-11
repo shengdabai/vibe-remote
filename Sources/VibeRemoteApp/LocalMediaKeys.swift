@@ -5,9 +5,14 @@ import CoreGraphics
 import IOKit.hidsystem
 import VibeRemoteCore
 
+struct SystemAudioOutputStatus: Equatable {
+    let supportsSystemVolume: Bool
+    let outputDeviceName: String?
+}
+
 enum LocalMediaRoute: Equatable {
     case systemMediaKey(LocalMediaKey)
-    case localDeviceBackend(command: String, title: String)
+    case localBetterDisplay(command: String, title: String)
 }
 
 enum LocalMediaKeys {
@@ -32,9 +37,9 @@ enum LocalMediaKeys {
         return pair.count == 2 ? pair : nil
     }
 
-    /// Returns true when the current macOS default audio output exposes a settable system volume
-    /// (HDMI/DisplayPort monitors typically do not and rely on BetterDisplay DDC fallback).
-    static func supportsSystemVolumeControl() -> Bool {
+    /// Inspects the current macOS default audio output device for a settable system volume
+    /// and its CoreAudio display name (used to match an explicitly configured BetterDisplay `volume_display`).
+    static func currentAudioOutputStatus() -> SystemAudioOutputStatus {
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var defaultAddr = AudioObjectPropertyAddress(
@@ -50,7 +55,25 @@ enum LocalMediaKeys {
             &size,
             &deviceID
         )
-        guard status == noErr, deviceID != kAudioObjectUnknown else { return false }
+        guard status == noErr, deviceID != kAudioObjectUnknown else {
+            return SystemAudioOutputStatus(supportsSystemVolume: false, outputDeviceName: nil)
+        }
+
+        var nameCF: Unmanaged<CFString>?
+        var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var nameAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let outputName: String?
+        if AudioObjectGetPropertyData(deviceID, &nameAddr, 0, nil, &nameSize, &nameCF) == noErr,
+           let cf = nameCF?.takeRetainedValue() {
+            let trimmed = (cf as String).trimmingCharacters(in: .whitespacesAndNewlines)
+            outputName = trimmed.isEmpty ? nil : trimmed
+        } else {
+            outputName = nil
+        }
 
         var virtualVolAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
@@ -60,7 +83,7 @@ enum LocalMediaKeys {
         if AudioObjectHasProperty(deviceID, &virtualVolAddr) {
             var settable: DarwinBoolean = false
             if AudioObjectIsPropertySettable(deviceID, &virtualVolAddr, &settable) == noErr && settable.boolValue {
-                return true
+                return SystemAudioOutputStatus(supportsSystemVolume: true, outputDeviceName: outputName)
             }
         }
 
@@ -73,26 +96,27 @@ enum LocalMediaKeys {
             if AudioObjectHasProperty(deviceID, &scalarAddr) {
                 var settable: DarwinBoolean = false
                 if AudioObjectIsPropertySettable(deviceID, &scalarAddr, &settable) == noErr && settable.boolValue {
-                    return true
+                    return SystemAudioOutputStatus(supportsSystemVolume: true, outputDeviceName: outputName)
                 }
             }
         }
-        return false
+        return SystemAudioOutputStatus(supportsSystemVolume: false, outputDeviceName: outputName)
     }
 
     static func route(
         for key: LocalMediaKey,
-        supportsSystemVolume: Bool,
+        output: SystemAudioOutputStatus,
         deviceControlAvailable: Bool
     ) -> LocalMediaRoute {
-        if !supportsSystemVolume && deviceControlAvailable {
+        if !output.supportsSystemVolume && deviceControlAvailable {
+            let suffix = output.outputDeviceName.map { ":\($0)" } ?? ""
             switch key {
             case .volumeUp:
-                return .localDeviceBackend(command: "local_mac:volume_up", title: "音量 +")
+                return .localBetterDisplay(command: "__local_betterdisplay__:volume_up\(suffix)", title: "音量 +")
             case .volumeDown:
-                return .localDeviceBackend(command: "local_mac:volume_down", title: "音量 -")
+                return .localBetterDisplay(command: "__local_betterdisplay__:volume_down\(suffix)", title: "音量 -")
             case .mute:
-                return .localDeviceBackend(command: "local_mac:mute", title: "切换静音")
+                return .localBetterDisplay(command: "__local_betterdisplay__:mute\(suffix)", title: "切换静音")
             case .playPause, .next, .previous:
                 break
             }
