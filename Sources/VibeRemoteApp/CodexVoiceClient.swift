@@ -1,9 +1,11 @@
+import Darwin
 import Foundation
 
 /// Direct asynchronous client for bundled `worker/codex_voice.py`,
 /// routing natural voice queries/actions straight into the local configured Codex CLI.
 public final class CodexVoiceClient {
     private let queue = DispatchQueue(label: "com.viberemote.codexvoice", qos: .userInitiated)
+    private let polishQueue = DispatchQueue(label: "com.viberemote.codexpolish", qos: .userInitiated)
     private let stateLock = NSLock()
     private let timeoutSeconds: TimeInterval = 120.0
     private let maxOutputBytes: Int = 512 * 1024
@@ -11,6 +13,9 @@ public final class CodexVoiceClient {
     private var hasPendingAsk = false
     private var activeProcess: Process?
     private var activeSayProcess: Process?
+    private var polishGeneration: UInt64 = 0
+    private var hasPendingPolish = false
+    private var activePolishProcess: Process?
     private var activeLogGeneration: UInt64?
     private var cancelledLogGenerationFloor: UInt64 = 0
     private let scriptPathOverride: String?
@@ -75,10 +80,24 @@ public final class CodexVoiceClient {
     }
 
     public var hasActiveWork: Bool {
-        stateLock.withLock { hasPendingAsk || activeSayProcess?.isRunning == true }
+        stateLock.withLock { hasPendingAsk || hasPendingPolish || activeSayProcess?.isRunning == true }
+    }
+
+    public func cancelPendingPolish() {
+        let proc: Process? = stateLock.withLock {
+            polishGeneration &+= 1
+            hasPendingPolish = false
+            let p = activePolishProcess
+            activePolishProcess = nil
+            return p
+        }
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
     }
 
     public func cancelPendingAsks() {
+        cancelPendingPolish()
         let (proc, sayProc) = stateLock.withLock { () -> (Process?, Process?) in
             askGeneration &+= 1
             hasPendingAsk = false
@@ -182,6 +201,149 @@ public final class CodexVoiceClient {
             let ok = (data?["ok"] as? Bool) ?? false
             let speech = (data?["speech"] as? String) ?? (ok ? "已清空 Codex 语音对话上下文" : "清空失败")
             completion(ok, speech)
+        }
+    }
+
+    public func polishDictation(
+        text: String,
+        timeoutSeconds: TimeInterval = 20.0,
+        completion: @escaping @Sendable (Bool, String) -> Void
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count < 65536 else {
+            DispatchQueue.main.async { completion(false, trimmed) }
+            return
+        }
+        let capturedGen: UInt64 = stateLock.withLock {
+            polishGeneration &+= 1
+            hasPendingPolish = true
+            if let old = activePolishProcess, old.isRunning {
+                old.terminate()
+                activePolishProcess = nil
+            }
+            return polishGeneration
+        }
+        let effectiveTimeout = max(5.0, min(60.0, timeoutSeconds))
+        polishQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.stateLock.withLock({ self.polishGeneration == capturedGen }) else { return }
+            guard let scriptPath = self.resolveScriptPath() else {
+                self.stateLock.withLock {
+                    if self.polishGeneration == capturedGen { self.hasPendingPolish = false }
+                }
+                DispatchQueue.main.async { completion(false, trimmed) }
+                return
+            }
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [scriptPath, "polish", "--text-stdin", "--timeout", String(format: "%.1f", effectiveTimeout)]
+            var env = ProcessInfo.processInfo.environment
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            env["PATH"] = Self.workerPATH(environment: env, home: home)
+            env["PYTHONUNBUFFERED"] = "1"
+            process.environment = env
+
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            process.standardInput = inPipe
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+
+            let doneSema = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in doneSema.signal() }
+
+            do {
+                let started = try self.stateLock.withLock { () throws -> Bool in
+                    guard self.polishGeneration == capturedGen else { return false }
+                    try process.run()
+                    self.activePolishProcess = process
+                    return true
+                }
+                guard started else {
+                    try? inPipe.fileHandleForWriting.close()
+                    self.stateLock.withLock {
+                        if self.polishGeneration == capturedGen { self.hasPendingPolish = false }
+                    }
+                    return
+                }
+            } catch {
+                try? inPipe.fileHandleForWriting.close()
+                self.stateLock.withLock {
+                    if self.polishGeneration == capturedGen { self.hasPendingPolish = false }
+                }
+                DispatchQueue.main.async { completion(false, trimmed) }
+                return
+            }
+
+            if let inputData = trimmed.data(using: .utf8) {
+                try? inPipe.fileHandleForWriting.write(contentsOf: inputData)
+            }
+            try? inPipe.fileHandleForWriting.close()
+
+            let pipeGroup = DispatchGroup()
+            let outputLock = NSLock()
+            var stdoutData = Data()
+            let cap = self.maxOutputBytes
+            pipeGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let handle = outPipe.fileHandleForReading
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }
+                    outputLock.withLock {
+                        if stdoutData.count < cap {
+                            stdoutData.append(chunk.prefix(cap - stdoutData.count))
+                        }
+                    }
+                }
+                pipeGroup.leave()
+            }
+            pipeGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let handle = errPipe.fileHandleForReading
+                while !handle.availableData.isEmpty {}
+                pipeGroup.leave()
+            }
+
+            if doneSema.wait(timeout: .now() + effectiveTimeout + 2.0) == .timedOut {
+                process.terminate()
+                _ = doneSema.wait(timeout: .now() + 1.0)
+                _ = pipeGroup.wait(timeout: .now() + 1.0)
+                let stillCurrent = self.stateLock.withLock { () -> Bool in
+                    if self.activePolishProcess === process {
+                        self.activePolishProcess = nil
+                    }
+                    guard self.polishGeneration == capturedGen else { return false }
+                    self.hasPendingPolish = false
+                    return true
+                }
+                if stillCurrent {
+                    DispatchQueue.main.async { completion(false, trimmed) }
+                }
+                return
+            }
+
+            _ = pipeGroup.wait(timeout: .now() + 2.0)
+            let stillCurrent = self.stateLock.withLock { () -> Bool in
+                if self.activePolishProcess === process {
+                    self.activePolishProcess = nil
+                }
+                guard self.polishGeneration == capturedGen else { return false }
+                self.hasPendingPolish = false
+                return true
+            }
+            guard stillCurrent else { return }
+
+            let data = outputLock.withLock { stdoutData }
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let ok = (obj?["ok"] as? Bool) ?? false
+            let polishedText = (obj?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            DispatchQueue.main.async {
+                completion(ok && !polishedText.isEmpty, (ok && !polishedText.isEmpty) ? polishedText : trimmed)
+            }
         }
     }
 

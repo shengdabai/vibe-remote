@@ -20,30 +20,18 @@ DEFAULT_MODEL_DIR = Path(
     os.environ.get("VIBE_REMOTE_ASR_MODEL_DIR", str(Path.home() / ".local/share/vibe-remote-asr/qwen-0.6b"))
 ).expanduser()
 RATE = 16000
-MAX_SECONDS = 310
-DEFAULT_HOTWORDS = (
-    "Codex",
-    "Claude Code",
-    "Gemini",
-    "Antigravity",
-    "Ghostty",
-    "Cursor",
-    "GitHub",
-    "Swift",
-    "Python",
-    "pytest",
-    "git commit",
-    "PR",
-    "飞书",
-    "竖屏",
-    "横屏",
-    "主屏",
-    "副屏",
-    "智能电视",
-    "松下空调",
-    "奥克斯空调",
-    "扫风",
-    "风向",
+CHUNK_DURATION_SECONDS = 35.0
+PER_CHUNK_MAX_TOKENS = 1024
+REPETITION_PENALTY = 1.08
+
+_WORKER_DIR = str(Path(__file__).resolve().parent)
+if _WORKER_DIR not in sys.path:
+    sys.path.insert(0, _WORKER_DIR)
+
+from text_postprocess import (  # noqa: E402
+    DEFAULT_HOTWORDS,
+    clean_dictation_text,
+    merge_hotwords_with_glossary,
 )
 
 
@@ -61,8 +49,6 @@ def prepare_pcm(pcm: bytes, sample_rate: int = RATE):
         raise ValueError(f"Unsupported sample rate: {sr}")
     if not pcm or len(pcm) < sr * 2 * 0.18 or len(pcm) % 2 != 0:
         return None, 0.0
-    if len(pcm) > sr * 2 * MAX_SECONDS:
-        pcm = pcm[: sr * 2 * MAX_SECONDS]
 
     raw = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
     if sr == 8000:
@@ -107,8 +93,6 @@ def read_wav_pcm16(path: Path) -> tuple[bytes, int]:
         if sr not in (8000, 16000) or wf.getnchannels() != 1 or wf.getsampwidth() != 2:
             raise ValueError(f"Expected 8/16 kHz mono PCM16, got {sr}Hz {wf.getnchannels()}ch")
         frames = wf.getnframes()
-        if frames > sr * MAX_SECONDS:
-            raise ValueError("WAV exceeds max duration")
         return wf.readframes(frames), sr
 
 
@@ -170,7 +154,13 @@ class ModelManager:
             except Exception:
                 pass
 
-    def transcribe_pcm(self, pcm: bytes, hotwords=DEFAULT_HOTWORDS, sample_rate: int = RATE):
+    def transcribe_pcm(
+        self,
+        pcm: bytes,
+        hotwords=None,
+        sample_rate: int = RATE,
+        postprocess: bool = True,
+    ):
         t0 = time.monotonic()
         with contextlib.redirect_stdout(sys.stderr):
             audio, clipping = prepare_pcm(pcm, sample_rate=sample_rate)
@@ -178,13 +168,27 @@ class ModelManager:
                 return None, "no-speech", (time.monotonic() - t0) * 1000.0, clipping
 
             model = self.ensure_loaded()
-            token_limit = min(1024, max(64, int(len(audio) / RATE * 12) + 24))
-            hw = list(hotwords) if hotwords is not None else []
-            options = dict(max_tokens=token_limit, temperature=0.0, hotwords=hw)
+            chunk_secs = min(CHUNK_DURATION_SECONDS, max(1.0, len(audio) / RATE))
+            token_limit = min(PER_CHUNK_MAX_TOKENS, max(64, int(chunk_secs * 14) + 32))
+            if hotwords is None:
+                hw = merge_hotwords_with_glossary(DEFAULT_HOTWORDS)
+            elif len(hotwords) == 0:
+                hw = []
+            else:
+                hw = merge_hotwords_with_glossary(hotwords)
+            options = dict(
+                max_tokens=token_limit,
+                temperature=0.0,
+                chunk_duration=CHUNK_DURATION_SECONDS,
+                repetition_penalty=REPETITION_PENALTY,
+                hotwords=hw,
+            )
             result = model.generate(audio, **options)
             if len(audio) < RATE and result.language and not {"Chinese", "English", "Cantonese"}.intersection(result.language):
                 result = model.generate(audio, language="Chinese", **options)
             text = normalize_text(result.text)
+            if postprocess and text:
+                text = clean_dictation_text(text)
             with self._lock:
                 self._last_used = time.monotonic()
         latency_ms = (time.monotonic() - t0) * 1000.0
@@ -235,8 +239,14 @@ def handle_request(req: dict, manager: ModelManager) -> dict:
             else:
                 wav_path = Path(req["wav_path"])
                 pcm, sr = read_wav_pcm16(wav_path)
-            hotwords = req.get("hotwords", list(DEFAULT_HOTWORDS))
-            text, err, latency_ms, _ = manager.transcribe_pcm(pcm, hotwords=hotwords, sample_rate=sr)
+            hotwords = req.get("hotwords", None)
+            postprocess = bool(req.get("postprocess", True))
+            text, err, latency_ms, _ = manager.transcribe_pcm(
+                pcm,
+                hotwords=hotwords,
+                sample_rate=sr,
+                postprocess=postprocess,
+            )
             if err:
                 return make_response(req_id, False, error=err, latency_ms=round(latency_ms, 2), model_loaded=manager.is_loaded())
             return make_response(req_id, True, text=text, latency_ms=round(latency_ms, 2), model_loaded=manager.is_loaded())

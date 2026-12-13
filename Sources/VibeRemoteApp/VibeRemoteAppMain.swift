@@ -39,6 +39,9 @@ public final class VibeRemoteAppDelegate: NSObject,
     private static let allowAllApprovalsPrefKey = "VibeRemoteAllowAllApprovals"
     private static let strictSafetyPrefKey = "VibeRemoteStrictSafetyMode"
     private static let workModePrefKey = "VibeRemoteWorkMode"
+    private static let dictationPolishPrefKey = "VibeRemoteDictationPolishEnabled"
+    private var dictationPolishEnabled: Bool = true
+    private var activePolishSessionID: String?
     private var approvalHookModes: [String: String] = [:]
     // Option mode holds the real AX element focused when it began. A fingerprint can match two controls.
     private static let optionPinKey = "tui-option"
@@ -77,6 +80,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         let initialWorkMode = RemoteWorkMode.explicitPreference(savedWorkModeRaw)
         policy.workMode = initialWorkMode
         lastPersistedWorkMode = initialWorkMode
+        dictationPolishEnabled = UserDefaults.standard.object(forKey: Self.dictationPolishPrefKey) as? Bool ?? true
         loadQualificationIfPresent()
         policy.homeVoiceAvailable = homeVoice.isSocketPresentAndOwned()
         policy.accessibilityTrusted = injector.hasAccessibilityPermission(prompt: false)
@@ -381,6 +385,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         let workItem = NSMenuItem(title: workTitle, action: #selector(cycleWorkMode), keyEquivalent: "")
         workItem.target = self
         menu.addItem(workItem)
+        let polishTitle = dictationPolishEnabled ? "✓ ✨ 听写智能润色（删口语/修术语/优化表达）" : "✨ 听写智能润色（删口语/修术语/优化表达）"
+        let polishItem = NSMenuItem(title: polishTitle, action: #selector(toggleDictationPolish), keyEquivalent: "")
+        polishItem.target = self
+        menu.addItem(polishItem)
         let stopVoice = NSMenuItem(title: "停止当前语音", action: #selector(stopVoiceFromMenu), keyEquivalent: "")
         stopVoice.target = self
         menu.addItem(stopVoice)
@@ -507,6 +515,16 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     @objc private func cycleWorkMode() {
         applyEffects(policy.setWorkMode(policy.workMode.otherExplicitMode).effects)
+    }
+
+    @objc private func toggleDictationPolish() {
+        dictationPolishEnabled.toggle()
+        UserDefaults.standard.set(dictationPolishEnabled, forKey: Self.dictationPolishPrefKey)
+        let toast = dictationPolishEnabled
+            ? "✓ 已开启听写智能润色（删口语词 · 术语纠错 · 表达优化）"
+            : "已切换为离线快速清洗模式（零云端等待）"
+        hud.refresh(policy: policy, toast: toast)
+        rebuildMenu()
     }
 
     @objc private func selectControlTarget(_ sender: NSMenuItem) {
@@ -975,6 +993,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 remoteVoiceRequests.removeAll()
                 remoteVoiceLogGenerations.removeAll()
                 homeVoice.cancelPendingAsks()
+                clearPendingPolishSession()
                 codexVoice.cancelPendingAsks()
             case .interruptRemoteVoice(let resetASR):
                 if resetASR { asrClient.stop() }
@@ -982,6 +1001,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 let wasHomeBackend = remoteVoiceRequests.values.contains { $0.wasSent }
                 remoteVoiceRequests.removeAll()
                 remoteVoiceLogGenerations.removeAll()
+                clearPendingPolishSession()
                 codexVoice.cancelPendingAsks()
                 deviceControl.invalidateVoiceWork()
                 latestToast = wasHomeBackend
@@ -1356,6 +1376,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     public func bluetoothDidStartVoiceStream(session: VoiceSessionAuthorization) {
+        clearPendingPolishSession()
         asrClient.warmup()
         lastVoiceEvent = "recording:\(session.destination.rawValue)"
         logEvent("voice stream started sessionID=\(session.sessionID) destination=\(session.destination.rawValue)")
@@ -1485,30 +1506,11 @@ public final class VibeRemoteAppDelegate: NSObject,
                             self.rebuildMenu()
                             return
                         }
-                        self.syncForegroundTarget()
-                        self.activeVoiceSessionIDForInsert = session.sessionID
-                        let res = self.policy.handleCompletedTranscription(
-                            sessionID: session.sessionID,
-                            rawText: text,
-                            targetAtStart: session.target,
-                            focusGenerationAtStart: session.focusGeneration
-                        )
-                        self.applyEffects(res.effects)
-                        self.activeVoiceSessionIDForInsert = nil
-                        self.injector.unpinElement(forKey: session.sessionID)
+                        self.deliverTranscriptionWithOptionalPolish(session: session, text: text)
                     }
                     return
                 }
-                self.activeVoiceSessionIDForInsert = session.sessionID
-                let res = self.policy.handleCompletedTranscription(
-                    sessionID: session.sessionID,
-                    rawText: text,
-                    targetAtStart: session.target,
-                    focusGenerationAtStart: session.focusGeneration
-                )
-                self.applyEffects(res.effects)
-                self.activeVoiceSessionIDForInsert = nil
-                self.injector.unpinElement(forKey: session.sessionID)
+                self.deliverTranscriptionWithOptionalPolish(session: session, text: text)
             } else {
                 self.injector.unpinElement(forKey: session.sessionID)
                 _ = self.policy.handleCompletedTranscription(
@@ -1555,6 +1557,73 @@ public final class VibeRemoteAppDelegate: NSObject,
         gestureFSM.invalidateActiveGestures()
         hud.refresh(policy: policy, toast: "语音会话中断：\(reason)")
         rebuildMenu()
+    }
+
+    private func clearPendingPolishSession() {
+        codexVoice.cancelPendingPolish()
+        if let oldID = activePolishSessionID {
+            activePolishSessionID = nil
+            injector.unpinElement(forKey: oldID)
+            policy.consumeVoiceSessionSilently(sessionID: oldID)
+        }
+    }
+
+    private func deliverTranscriptionWithOptionalPolish(session: VoiceSessionAuthorization, text: String) {
+        let shouldPolish = (
+            session.destination == .codingDraft &&
+            !session.tuiArrowModeAtStart &&
+            !policy.tuiArrowMode &&
+            dictationPolishEnabled &&
+            text.count >= 16 &&
+            codexVoice.isAvailable &&
+            ActionPolicyEngine.extractDictateCommand(from: text) == nil &&
+            ActionPolicyEngine.extractHomeVoiceWakeCommand(from: text) == nil
+        )
+        guard shouldPolish else {
+            commitTranscribedText(session: session, text: text, allowCommandRouting: true)
+            return
+        }
+        clearPendingPolishSession()
+        activePolishSessionID = session.sessionID
+        hud.refresh(policy: policy, toast: "✨ 只听写 · 正在精修表达（删口语/修术语）…")
+        rebuildMenu()
+        let timeout = min(35.0, max(18.0, Double(text.count) * 0.04 + 14.0))
+        codexVoice.polishDictation(text: text, timeoutSeconds: timeout) { [weak self] ok, polished in
+            guard let self else { return }
+            if self.activePolishSessionID == session.sessionID {
+                self.activePolishSessionID = nil
+            }
+            guard self.policy.pendingTranscriptionSessions[session.sessionID] != nil else {
+                self.injector.unpinElement(forKey: session.sessionID)
+                return
+            }
+            let finalText = (ok && !polished.isEmpty) ? polished : text
+            self.logEvent("dictationPolish ok=\(ok) inLen=\(text.count) outLen=\(finalText.count)")
+            self.commitTranscribedText(session: session, text: finalText, allowCommandRouting: false)
+        }
+    }
+
+    private func commitTranscribedText(
+        session: VoiceSessionAuthorization,
+        text: String,
+        allowCommandRouting: Bool
+    ) {
+        syncForegroundTarget()
+        guard policy.pendingTranscriptionSessions[session.sessionID] != nil else {
+            injector.unpinElement(forKey: session.sessionID)
+            return
+        }
+        activeVoiceSessionIDForInsert = session.sessionID
+        let res = policy.handleCompletedTranscription(
+            sessionID: session.sessionID,
+            rawText: text,
+            targetAtStart: session.target,
+            focusGenerationAtStart: session.focusGeneration,
+            allowCommandRouting: allowCommandRouting
+        )
+        applyEffects(res.effects)
+        activeVoiceSessionIDForInsert = nil
+        injector.unpinElement(forKey: session.sessionID)
     }
 
     // MARK: - HID & Log Monitor Delegates
@@ -1737,6 +1806,8 @@ public final class VibeRemoteAppDelegate: NSObject,
             "pre_tool_use_enabled": policy.preToolUseApprovalEnabled,
             "allow_all_approvals": policy.allowAllRemoteApprovals,
             "strict_safety_mode": policy.strictSafetyMode,
+            "dictation_polish_enabled": dictationPolishEnabled,
+            "unlimited_voice_duration": true,
             "catalog_count": policy.catalog.count,
             "last_voice_event": lastVoiceEvent,
             "log_path": "\(home)/Library/Logs/VibeRemote/vibe-remote.log"

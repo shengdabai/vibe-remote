@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TextSanitizer {
-    public static let maxInsertionCharacters = 8192
+    public static let maxInsertionCharacters = 65536
 
     /// Sanitizes dictated or canned text before terminal paste:
     /// - Flattens embedded newlines/CRs into single spaces so multi-line ASR cannot trigger accidental command execution.

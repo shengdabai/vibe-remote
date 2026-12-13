@@ -366,4 +366,99 @@ final class ATVVProtocolTests: XCTestCase {
         XCTAssertTrue(resD.contains(.replayBufferedEvents([.audio(chunkB1)])))
         XCTAssertTrue(resD.contains(.finishActiveSession(session: sessionD, reason: "remote_stop_2", cancelled: false)))
     }
+
+    func testHardwareTimeoutReason8SeamlesslyReopensAndContinuesUntilRelease() {
+        let coord = ATVVVoiceCoordinator()
+        let session = VoiceSessionAuthorization(
+            sessionID: "long-1",
+            target: ActionPolicyEngine.homeVoiceTarget,
+            focusGeneration: 1,
+            destination: .codingDraft
+        )
+        let chunk1 = Data([0x10, 0x20, 0x30])
+        let chunk2 = Data([0x40, 0x50, 0x60])
+
+        let start1 = coord.handleAudioStart(reason: 0x03, codec: 0x02, sessionID: 70, capabilitiesVersion: 0x0100)
+        guard case .requestHostAuthorizationForRemoteStart(let attemptID) = start1.last else {
+            return XCTFail("Expected auth request")
+        }
+        _ = coord.resolveRemoteStartAuthorization(attemptID: attemptID, session: session)
+        XCTAssertEqual(coord.handleAudioChunk(chunk1), [.processAudio(chunk1)])
+
+        // Hardware 60s timeout (reason=8) arrives while Mic is still held: must reopen seamlessly without finishing!
+        let timeoutEffects = coord.handleAudioStop(reason: 0x08)
+        XCTAssertTrue(timeoutEffects.contains(.drainAssemblerRemainderIntoSamples))
+        XCTAssertTrue(timeoutEffects.contains(.sendMicOpen(codec: 0x02)))
+        XCTAssertFalse(timeoutEffects.contains(where: { if case .finishActiveSession = $0 { return true }; return false }))
+        XCTAssertEqual(coord.voiceState.diagnosticName, "continuing_after_timeout")
+
+        // Remote reopens stream with new sessionID=71
+        let resumeEffects = coord.handleAudioStart(reason: 0x00, codec: 0x02, sessionID: 71, capabilitiesVersion: 0x0100)
+        XCTAssertTrue(resumeEffects.contains(.continueActiveSession(attemptID: attemptID, session: session, codec: 0x02, sampleRate: 16_000)))
+        XCTAssertEqual(coord.activeSessionID, 71)
+        XCTAssertEqual(coord.handleAudioChunk(chunk2), [.processAudio(chunk2)])
+
+        // User finally releases Mic button -> finishes full accumulated session
+        let stopEffects = coord.handleAudioStop(reason: 0x02)
+        XCTAssertTrue(stopEffects.contains(.finishActiveSession(session: session, reason: "remote_stop_2", cancelled: false)))
+        XCTAssertEqual(coord.voiceState, .idle)
+    }
+
+    func testHardwareTimeoutReopenEdgeCasesPreserveCapturedAudio() {
+        let session = VoiceSessionAuthorization(
+            sessionID: "long-edge",
+            target: ActionPolicyEngine.homeVoiceTarget,
+            focusGeneration: 1,
+            destination: .codingDraft
+        )
+
+        // 1. User releases button during reopen window
+        let coord1 = ATVVVoiceCoordinator()
+        guard case .requestHostAuthorizationForRemoteStart(let a1) = coord1.handleAudioStart(reason: 0x03, codec: 0x02, sessionID: 1, capabilitiesVersion: 0x0100).last else {
+            return XCTFail("Expected auth")
+        }
+        _ = coord1.resolveRemoteStartAuthorization(attemptID: a1, session: session)
+        _ = coord1.handleAudioStop(reason: 0x08)
+        let releaseDuringReopen = coord1.handleAudioStop(reason: 0x02)
+        XCTAssertTrue(releaseDuringReopen.contains(.finishActiveSession(session: session, reason: "remote_stop_2", cancelled: false)))
+        XCTAssertEqual(coord1.voiceState, .idle)
+
+        // 2. Remote rejects MIC_OPEN with error -> preserves captured audio instead of failing/dropping
+        let coord2 = ATVVVoiceCoordinator()
+        guard case .requestHostAuthorizationForRemoteStart(let a2) = coord2.handleAudioStart(reason: 0x03, codec: 0x02, sessionID: 2, capabilitiesVersion: 0x0100).last else {
+            return XCTFail("Expected auth")
+        }
+        _ = coord2.resolveRemoteStartAuthorization(attemptID: a2, session: session)
+        _ = coord2.handleAudioStop(reason: 0x08)
+        let errEffects = coord2.handleMicOpenError(code: 5)
+        XCTAssertTrue(errEffects.contains(.finishActiveSession(session: session, reason: "remote_timeout_reopen_error_5", cancelled: false)))
+        XCTAssertEqual(coord2.voiceState, .idle)
+
+        // 3. Reopen times out -> preserves captured audio and enters remote resync
+        let coord3 = ATVVVoiceCoordinator()
+        guard case .requestHostAuthorizationForRemoteStart(let a3) = coord3.handleAudioStart(reason: 0x03, codec: 0x02, sessionID: 3, capabilitiesVersion: 0x0100).last else {
+            return XCTFail("Expected auth")
+        }
+        _ = coord3.resolveRemoteStartAuthorization(attemptID: a3, session: session)
+        _ = coord3.handleAudioStop(reason: 0x08)
+        let timeoutEffects = coord3.handleMicOpenTimeout(attemptID: a3)
+        XCTAssertTrue(timeoutEffects.contains(.finishActiveSession(session: session, reason: "remote_timeout_reopen_timeout", cancelled: false)))
+        XCTAssertEqual(coord3.voiceState, .awaitingRemoteSync(acceptsMicOpenError: true))
+
+        // 4. Fresh remote press (reason=0x03) arriving during reopen window MUST finish old session first and request fresh host auth
+        let coord4 = ATVVVoiceCoordinator()
+        guard case .requestHostAuthorizationForRemoteStart(let a4) = coord4.handleAudioStart(reason: 0x03, codec: 0x02, sessionID: 4, capabilitiesVersion: 0x0100).last else {
+            return XCTFail("Expected auth")
+        }
+        _ = coord4.resolveRemoteStartAuthorization(attemptID: a4, session: session)
+        _ = coord4.handleAudioStop(reason: 0x08)
+        let supersededEffects = coord4.handleAudioStart(reason: 0x03, codec: 0x02, sessionID: 5, capabilitiesVersion: 0x0100)
+        guard let finishIdx = supersededEffects.firstIndex(of: .finishActiveSession(session: session, reason: "remote_timeout_superseded", cancelled: false)),
+              let resetIdx = supersededEffects.firstIndex(of: .resetAssemblerAndSamples(sampleRate: 16_000)) else {
+            return XCTFail("Expected finishActiveSession before resetAssemblerAndSamples, got \(supersededEffects)")
+        }
+        XCTAssertLessThan(finishIdx, resetIdx)
+        XCTAssertTrue(supersededEffects.contains(where: { if case .requestHostAuthorizationForRemoteStart = $0 { return true }; return false }))
+        XCTAssertEqual(coord4.voiceState.diagnosticName, "authorizing_remote_start")
+    }
 }

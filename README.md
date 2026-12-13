@@ -8,7 +8,9 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 
 ## English Overview
 
-- **Direct BLE ATVV Audio + Offline Local ASR**: Connects to the remote's Android TV Voice (ATVV) GATT service over CoreBluetooth, decodes 16 kHz IMA-ADPCM audio in-process, and sends PCM directly to a local offline MLX Qwen3-ASR Python worker (`worker/asr_worker.py`) — **no virtual audio drivers (no BlackHole) and no changes to your system microphone/speaker defaults**.
+- **Direct BLE ATVV Audio + Unlimited Hold-to-Talk + Offline Local ASR & Smart Dictation Polish**: Connects to the remote's Android TV Voice (ATVV) GATT service over CoreBluetooth, decodes 16 kHz IMA-ADPCM audio in-process, and sends audio directly to a local offline MLX Qwen3-ASR Python worker (`worker/asr_worker.py`) — **no virtual audio drivers (no BlackHole) and no changes to your system microphone/speaker defaults**.
+  - **No 60-Second Cutoff**: Enables periodic ATVV v1.0 `MIC_EXTEND` (`0x0E`) keepalive plus automatic seamless stream reopen on hardware `AUDIO_STOP reason=8` while the Mic button remains held, removes downstream 310s caps, chunks long recordings at silence boundaries (35s windows), transfers long audio (>30s) via private `0600` temp WAV files with duration-scaled timeouts, and starts recognition as soon as you release `Mic`.
+  - **Cleaner Dictation & Accurate Technical Terms (`worker/text_postprocess.py` + optional Codex Terra Polish)**: Runs zero-latency offline filler/stutter cleanup and technical terminology normalization (preserving literal commands, URLs, backtick code, and file paths verbatim) with a hot-reloaded user glossary (`~/.local/share/vibe-remote/glossary.json`, see [docs/glossary.example.json](docs/glossary.example.json)); for longer dictations (≥16 chars), optional Menu Bar toggle `✨ 听写智能润色` refines phrasing and self-corrections via read-only lean Codex Terra with strict non-answering/literal-preservation guardrails and automatic fail-open fallback.
 - **Two-Layer AI Coding Approval & Safe Control**:
   - **Layer A (Frictionless by Default + Any-App Approval / Option Select / Voice Decision)**: `scripts/install-ai-hooks.py` installs `integrations/claude-hook.py` across **Claude Code**, **Codex CLI / ChatGPT Desktop**, **Antigravity (`agy`)**, **Cursor**, and sessions running inside **Orca** or any macOS terminal via an owner-only Unix domain socket (`~/.cache/vibe-remote/ipc.sock`, 45–50s default timeout / up to 90s TTL). Designed for home single-operator convenience: single-tap `OK` approves, `Back` denies, `↑↓←→` hands off to select other terminal options manually, and holding `Mic` records a voice decision (`"批准"`, `"拒绝"`, `"交回终端选选项"`, or `"回复：..."` / `"告诉它：..."` guidance returned to the AI hook; once manually in terminal option mode, `"选第N个"`, `"上一个"`, `"下一个"`, `"批准"`, `"拒绝"` sends direct keys). Separately from Layer A approval overlays, in **any** non-secure foreground app with Accessibility permission and an allowed Layer B input source, holding `OK >= 0.8s` activates a verifiable focused/default button or otherwise sends `Return` (not gated by Safety Mode), and `←/→` or `Netflix` enters option-navigation mode. Need stricter Layer A approval gates? Enable **Optional Safety Mode** (`VIBE_REMOTE_STRICT_SAFETY=1`, `VIBE_REMOTE_ENABLE_LOCK_GESTURE=1`, `VIBE_REMOTE_STRICT_KEYBOARD_ONLY=1`, or Menu Bar toggle).
   - **Layer B (Universal Editable-Cursor Voice Dictation + 16 Coding Windows)**: Automatically enables `AXManualAccessibility` for Electron/Chromium/Orca apps to resolve terminal/input focus, allows voice dictation directly at the cursor in any editable text field across macOS (surviving window title updates), and supports voice-directed cross-app input (e.g., `"去备忘录输入..."`, `"去 Chrome 地址栏输入..."`). Safe defaults remain enforced: voice transcripts paste without blind Return, and empty-state `OK` does not trigger blind Return.
@@ -26,7 +28,9 @@ Turn an inexpensive **Google TV / Chromecast Voice Remote (G9N9N, VID `0x18D1` /
 
 ## 核心特性（简体中文）
 
-- **蓝牙直连语音流，不动系统音频设备**：通过 CoreBluetooth 直连 G9N9N 的 ATVV 服务并解码 16 kHz IMA-ADPCM，由本地 `worker/asr_worker.py` 离线转写，不安装虚拟声卡，不影响 Mac 原有麦克风与扬声器。
+- **蓝牙直连无限时长语音 + 离线本地转写与双层精修**：通过 CoreBluetooth 直连 G9N9N 的 ATVV 服务并解码 16 kHz IMA-ADPCM，由本地 `worker/asr_worker.py` 离线转写，不安装虚拟声卡，不影响 Mac 原有麦克风与扬声器。
+  - **取消 1 分钟时长限制**：默认开启 ATVV v1.0 `MIC_EXTEND`（每 10 秒续期）与硬件 `AUDIO_STOP reason=8` 超时无缝续录（按住 `Mic` 持续拼接录音，松开后自动识别），移除 310 秒截断，长音频自动按 35 秒静音边界切块并以 `0600` 私有临时 WAV 传输与动态超时兜底。
+  - **口语词清洗 + 专业术语纠错 + 可选表达精修**：离线瞬时去除口语停顿词与结巴重复、精准修正中英文专业术语（完整保护命令行、路径、URL 与反引号字面量），支持热加载自定义术语表 `~/.local/share/vibe-remote/glossary.json`（参考 [docs/glossary.example.json](docs/glossary.example.json)）；较长听写（≥16 字）默认走精简只读 Codex Terra 做表达精修与口误消解（带防回答/防改路径护栏与失败自动回退，菜单栏可一键开关，短口令与审批指令零额外延迟）。
 - **家中免锁 · 顺滑语音优先体验（可选安全限制模式）**：
 - **默认直连本机 Codex CLI 问答/操作 + 任意窗口语音打字**：
   - 默认「只听写」，短按 `Input` 切换到「问答／控机」。非审批浮层且非选项导航状态下，只听写松开后插入文字但不发送，光标失焦不会变成指令（AI 审批浮层或主动开启终端选项导航模式时，口令仍可发键/决策）；问答／控机才运行语音请求。
@@ -141,6 +145,7 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 - **辅助功能权限**：授权后解锁 16 款编码窗口的听写插稿与滚动/按键控制。
 - **锁定 / 解锁遥控器**：长按 `Mute ≥ 0.8s` 可一键锁定防误触；锁定后在此点击解锁。
 - **语音模式**：在「只听写」和「问答／控机」之间切换。
+- **听写智能润色（删口语/修术语/优化表达）**：开启时对 ≥16 字的听写草稿调用只读精简模式 Codex Terra 精修表达与口误（失败或超时自动回退离线清洗结果）；关闭时仅走零延迟离线清洗与术语纠错。
 - **语音模式**：在「按住说话」与「点按免提」间切换。
 - **拦截 Antigravity / Cursor 工具前审批（PreToolUse）**：控制是否将 `PreToolUse` 钩子接入遥控器审批。
 - **遥控直接批准全部终端请求（高危长按 OK）**：控制是否允许遥控批准 `HIGH RISK` / `UNKNOWN` 请求（家庭免锁默认短按 `OK` 批准，开启「安全限制模式」后需长按 `OK ≥ 0.8s`）。
@@ -151,7 +156,7 @@ rm -rf ~/Applications/VibeRemote.app ~/.cache/vibe-remote
 
 | 按键 / Button | 短按 / Short Press | 长按 / Long Press |
 |---|---|---|
-| **Mic** | 按住说话，松开插入草稿（或免提点按） | 最长 310s（兼容批次 60s）安全停麦 |
+| **Mic** | 按住说话，松开自动转写并插入草稿（或免提点按） | 无时长限制（ATVV `MIC_EXTEND` + 硬件超时无缝续录 + 35s 静音切块；自定义术语表 `~/.local/share/vibe-remote/glossary.json`） |
 | **OK** | 批准审批（家庭免锁默认短按，安全限制模式仅 `LOW` 短按）/ HUD 确认 / 「只听写」草稿后或选项模式发 `Return` / 「问答／控机」本机播放暂停 / 外部设备确认 | 审批浮层打开且启用安全模式时，长按 `>= 0.8s` 批准 `ELEVATED` 与高危审批；无审批浮层时，在已授辅助功能权限、非安全焦点且 Layer B 获准的本机前景窗口长按 `>= 0.8s` 见绿条松开，优先激活可验证的焦点/默认按钮，否则发 `Return`（通用前台确认不受安全模式禁用） |
 | **Back** | 拒绝审批 / 取消录音 / 关闭浮层 / `Esc` / 问答／控机退回只听写 / 设备模式下返回 | ≥ 0.8s 在设备模式下**退回本机电脑**；本机终端内发 `Ctrl+C` |
 | **Up / Down** | 页面滚动（HUD/TUI 下为方向键，家庭模式调音量，设备模式下翻页/上下） | 连续滚动（编码滚动模式 / 设备遥控模式） |

@@ -43,6 +43,7 @@ mkdir -p "${STAGE_DIR}/VibeRemote.app/Contents/MacOS" \
 cp "${BIN_DIR}/VibeRemoteApp" "${STAGE_DIR}/VibeRemote.app/Contents/MacOS/VibeRemoteApp"
 cp "${BIN_DIR}/vibe-remote-probe" "${STAGE_DIR}/vibe-remote-probe"
 cp "${ROOT_DIR}/worker/asr_worker.py" "${STAGE_DIR}/VibeRemote.app/Contents/Resources/worker/asr_worker.py"
+cp "${ROOT_DIR}/worker/text_postprocess.py" "${STAGE_DIR}/VibeRemote.app/Contents/Resources/worker/text_postprocess.py"
 cp "${ROOT_DIR}/worker/codex_voice.py" "${STAGE_DIR}/VibeRemote.app/Contents/Resources/worker/codex_voice.py"
 cp "${ROOT_DIR}/worker/ir_protocols.py" "${STAGE_DIR}/VibeRemote.app/Contents/Resources/worker/ir_protocols.py"
 cp "${ROOT_DIR}/worker/device_fleet.py" "${STAGE_DIR}/VibeRemote.app/Contents/Resources/worker/device_fleet.py"

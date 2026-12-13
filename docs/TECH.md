@@ -5,7 +5,7 @@
 将 **Google Chromecast Voice Remote（型号 G9N9N，VID `0x18D1` / PID `0x9450`）** 改造为 Apple Silicon macOS（macOS 14+）上的 **Vibe Coding 语音与审批控制器**。
 
 - **纯原生 Swift 菜单栏控制面（`VibeRemoteApp`）+ 本地常驻 MLX ASR Worker（`worker/asr_worker.py`）**：
-  - 通过 CoreBluetooth 直连 G9N9N 的 ATVV（Android TV Voice）GATT 服务，解码 IMA-ADPCM 16kHz 单声道音频，直接经私有 `stdin/stdout` JSONL 管道送入本地离线 Qwen3-ASR 0.6B（默认路径 `~/.local/share/vibe-remote-asr/qwen-0.6b`，可用环境变量覆盖）。
+  - 通过 CoreBluetooth 直连 G9N9N 的 ATVV（Android TV Voice）GATT 服务，开启 `MIC_EXTEND`（`0x0E`）每 10 秒续期并在硬件超时 `AUDIO_STOP reason=8` 时无缝重开续录，解码 IMA-ADPCM 16kHz 单声道音频，短音频经私有 `stdin/stdout` JSONL 管道、长音频（>30s）经私有 `0600` 临时 WAV 传入本地离线 Qwen3-ASR 0.6B（35 秒静音边界切块、无时长上限，默认路径 `~/.local/share/vibe-remote-asr/qwen-0.6b`，可用环境变量覆盖），再经 `worker/text_postprocess.py` 离线去口语词与术语纠错（支持 `~/.local/share/vibe-remote/glossary.json` 热加载）及可选只读 Codex Terra 表达精修。
   - **零虚拟声卡驱动**：不安装 BlackHole，不修改系统默认麦克风与音频输出设置。
   - **5 分钟空闲自动卸载**：Worker 在空闲 300s 后卸载模型并清理 MLX cache；若本地 ASR 模型目录缺失，立即返回 `model-not-found` 并完整保留遥控器导航、AI 审批与按键功能。
 
@@ -47,7 +47,7 @@ AI 工具审批 Hook ──(Unix Socket 0600, UID 校验)───────�
 
 | 按键 | 短按 / 默认 | 长按 / 说明 |
 |---|---|---|
-| **Mic** | 非审批浮层、非选项导航状态下按住说话，松开转写并插入草稿（不自动发送）；审批浮层或选项导航模式下口令可发键/决策 | 可在菜单栏切为点按免提切换；兼容批次 60s 安全停麦保留草稿 |
+| **Mic** | 非审批浮层、非选项导航状态下按住说话，松开自动转写并插入草稿（不自动发送）；审批浮层或选项导航模式下口令可发键/决策 | 无时长限制（ATVV `MIC_EXTEND` + `reason=8` 无缝续录 + 35s 静音切块）；离线口语词/术语清洗（保护字面量路径与命令）+ 菜单栏可选 Codex Terra 智能润色（润色稿锁定 `allowCommandRouting=false` 防误触发指令） |
 | **Up / Down** | 滚动视图（终端应用发 `Shift+PageUp`/`Shift+PageDown` 防误入备用屏历史；可连发） | HUD 打开或进入 TUI 模式时改为上下方向键（不连发） |
 | **Left / Right** | 设备面板切分组 / HUD 内部切换 / 家庭语音模式下切歌 | 不向未打开浮层的前台编码窗口泄漏 |
 | **OK** | 浮层/审批确认（家庭免锁默认短按即批准，安全限制模式下 `elevated`/`high-risk` 需长按 `>=0.8s`）；「只听写」草稿后或 TUI 选项模式下发单次 `Return`；本机「问答／控机」无浮层时播放／暂停；外部设备目标下发设备确认 | 审批浮层内：安全限制模式下 `elevated`/`high-risk` 需长按 `>=0.8s` 见绿条松开批准。无审批浮层时：在已授辅助功能权限、非安全焦点且 Layer B 获准的本机窗口内长按 `>=0.8s` 见绿条松开，优先激活可验证的焦点/默认按钮，否则发送 `Return`（该通用前台确认不随安全限制模式关闭；只听写空闲态短按拦截防误触） |

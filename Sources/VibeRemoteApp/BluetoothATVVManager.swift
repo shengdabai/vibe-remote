@@ -20,8 +20,8 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
 
     private let bleQueue = DispatchQueue(label: "com.viberemote.ble")
     private var _targetPeripheralUUID: String?
-    private var _allowMicExtend: Bool = false
-    private var _maxSessionSeconds: TimeInterval = 60.0
+    private var _allowMicExtend: Bool = true
+    private var _maxSessionSeconds: TimeInterval? = nil
 
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
@@ -50,6 +50,8 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
     private var streamStartedAt: CFAbsoluteTime = 0
     private var firstPacketLatencyMs: Double?
     private var rawPacketCount: Int = 0
+    private var accumulatedDecodedFrames: Int = 0
+    private var accumulatedDroppedFrames: Int = 0
     private var micOpenTimeoutTimer: DispatchSourceTimer?
     private var keepaliveTimer: DispatchSourceTimer?
     private var maxDurationTimer: DispatchSourceTimer?
@@ -73,13 +75,14 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         super.init()
     }
 
-    public func configure(targetPeripheralUUID: String?, allowMicExtend: Bool = false, maxSessionSeconds: TimeInterval = 60.0) {
+    public func configure(targetPeripheralUUID: String?, allowMicExtend: Bool = true, maxSessionSeconds: TimeInterval? = nil) {
         bleQueue.async { [weak self] in
             guard let self else { return }
             let targetChanged = (self._targetPeripheralUUID != targetPeripheralUUID)
             self._targetPeripheralUUID = targetPeripheralUUID
             self._allowMicExtend = allowMicExtend
             self._maxSessionSeconds = maxSessionSeconds
+            self.coordinator.autoExtendOnTimeout = allowMicExtend
             guard targetChanged, let currentPeripheral = self.peripheral else { return }
             if targetPeripheralUUID == nil || currentPeripheral.identifier.uuidString != targetPeripheralUUID {
                 self.lifecycleGeneration &+= 1
@@ -580,10 +583,21 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
                 pcmSamples.removeAll(keepingCapacity: true)
                 activeSampleRate = sr
 
+            case .drainAssemblerRemainderIntoSamples:
+                if let rem = assembler.drainRemainder() {
+                    pcmSamples.append(contentsOf: rem.samples)
+                }
+                Self.log("hardware timeout reopen requested; preserved samples=\(pcmSamples.count)")
+
             case .beginActiveSession(_, let session, let codec, let sr, let resetAssembler):
                 activeCodec = codec
                 activeSampleRate = sr
                 beginVoiceSessionLocked(session: session, resetAssembler: resetAssembler, generation: gen)
+
+            case .continueActiveSession(_, _, let codec, let sr):
+                activeCodec = codec
+                activeSampleRate = sr
+                continueVoiceSessionLocked(generation: gen)
 
             case .replayBufferedEvents(let events):
                 for ev in events {
@@ -633,6 +647,38 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         }
     }
 
+    private func scheduleActiveSessionTimersLocked(generation gen: UInt64) {
+        if _allowMicExtend && capabilities.version >= 0x0100 {
+            let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+            timer.schedule(deadline: .now() + 10.0, repeating: 10.0)
+            timer.setEventHandler { [weak self] in
+                guard let self, self.lifecycleGeneration == gen, case .active = self.coordinator.voiceState, let p = self.peripheral, let tx = self.txChar else { return }
+                let sid = self.coordinator.activeSessionID
+                let ext = ATVVProtocol.microphoneExtend(version: self.capabilities.version, sessionID: sid)
+                if !ext.isEmpty {
+                    p.writeValue(ext, for: tx, type: .withoutResponse)
+                    let dur = Double(self.pcmSamples.count) / Double(max(1, self.activeSampleRate))
+                    Self.log("sent MIC_EXTEND sessionID=\(sid) duration=\(String(format: "%.1f", dur))s")
+                }
+            }
+            timer.resume()
+            keepaliveTimer = timer
+        }
+
+        if let maxSecs = _maxSessionSeconds, maxSecs > 0 {
+            let elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - streamStartedAt)
+            let remaining = max(0.05, maxSecs - elapsed)
+            let maxTimer = DispatchSource.makeTimerSource(queue: bleQueue)
+            maxTimer.schedule(deadline: .now() + remaining)
+            maxTimer.setEventHandler { [weak self] in
+                guard let self, self.lifecycleGeneration == gen, case .active = self.coordinator.voiceState else { return }
+                self.applyCoordinatorEffectsLocked(self.coordinator.handleMaxDurationTimeout(), generation: gen)
+            }
+            maxTimer.resume()
+            maxDurationTimer = maxTimer
+        }
+    }
+
     private func beginVoiceSessionLocked(session: VoiceSessionAuthorization, resetAssembler: Bool = true, generation gen: UInt64) {
         if resetAssembler {
             assembler.reset()
@@ -641,34 +687,23 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
         streamStartedAt = CFAbsoluteTimeGetCurrent()
         firstPacketLatencyMs = nil
         rawPacketCount = 0
+        accumulatedDecodedFrames = 0
+        accumulatedDroppedFrames = 0
 
-        if _allowMicExtend && capabilities.version >= 0x0100 {
-            let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-            timer.schedule(deadline: .now() + 10.0, repeating: 10.0)
-            timer.setEventHandler { [weak self] in
-                guard let self, self.lifecycleGeneration == gen, case .active = self.coordinator.voiceState, let p = self.peripheral, let tx = self.txChar else { return }
-                let ext = ATVVProtocol.microphoneExtend(version: self.capabilities.version, sessionID: self.coordinator.activeSessionID)
-                if !ext.isEmpty {
-                    p.writeValue(ext, for: tx, type: .withoutResponse)
-                }
-            }
-            timer.resume()
-            keepaliveTimer = timer
-        }
-
-        let maxTimer = DispatchSource.makeTimerSource(queue: bleQueue)
-        maxTimer.schedule(deadline: .now() + _maxSessionSeconds)
-        maxTimer.setEventHandler { [weak self] in
-            guard let self, self.lifecycleGeneration == gen, case .active = self.coordinator.voiceState else { return }
-            self.applyCoordinatorEffectsLocked(self.coordinator.handleMaxDurationTimeout(), generation: gen)
-        }
-        maxTimer.resume()
-        maxDurationTimer = maxTimer
+        scheduleActiveSessionTimersLocked(generation: gen)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isGenerationCurrent(gen) else { return }
             self.delegate?.bluetoothDidStartVoiceStream(session: session)
         }
+    }
+
+    private func continueVoiceSessionLocked(generation gen: UInt64) {
+        accumulatedDecodedFrames += assembler.decodedFrameCount
+        accumulatedDroppedFrames += assembler.totalDroppedFrames
+        assembler.reset()
+        Self.log("seamless voice stream resumed sessionID=\(coordinator.activeSessionID) preservedSamples=\(pcmSamples.count)")
+        scheduleActiveSessionTimersLocked(generation: gen)
     }
 
     private func decodeAudioChunkLocked(_ data: Data, generation gen: UInt64) {
@@ -700,8 +735,8 @@ public final class BluetoothATVVManager: NSObject, CBCentralManagerDelegate, CBP
 
         var stats = VoiceProbeStats()
         stats.packetCount = rawPacketCount
-        stats.frameCount = assembler.decodedFrameCount
-        stats.droppedFrames = assembler.totalDroppedFrames
+        stats.frameCount = accumulatedDecodedFrames + assembler.decodedFrameCount
+        stats.droppedFrames = accumulatedDroppedFrames + assembler.totalDroppedFrames
         stats.firstPacketLatencyMs = firstPacketLatencyMs
         stats.measuredDurationSeconds = Double(captured.count) / Double(max(1, sampleRate))
         stats.stopReason = reason

@@ -42,6 +42,7 @@ public enum ATVVVoiceState: Equatable, Sendable {
     case cancellingPendingOpen(attemptID: UInt64)
     case awaitingCloseAck(attemptID: UInt64, sessionID: UInt8)
     case active(attemptID: UInt64, session: VoiceSessionAuthorization)
+    case continuingAfterTimeout(attemptID: UInt64, session: VoiceSessionAuthorization, codec: UInt8)
     case awaitingRemoteSync(acceptsMicOpenError: Bool)
 
     public var diagnosticName: String {
@@ -53,6 +54,7 @@ public enum ATVVVoiceState: Equatable, Sendable {
         case .cancellingPendingOpen: return "cancelling_pending_open"
         case .awaitingCloseAck: return "awaiting_close_ack"
         case .active: return "active"
+        case .continuingAfterTimeout: return "continuing_after_timeout"
         case .awaitingRemoteSync: return "awaiting_remote_sync"
         }
     }
@@ -67,7 +69,9 @@ public enum ATVVCoordinatorEffect: Equatable, Sendable {
     case requestHostAuthorizationForSearch(attemptID: UInt64)
     case requestHostAuthorizationForRemoteStart(attemptID: UInt64)
     case resetAssemblerAndSamples(sampleRate: Int)
+    case drainAssemblerRemainderIntoSamples
     case beginActiveSession(attemptID: UInt64, session: VoiceSessionAuthorization, codec: UInt8, sampleRate: Int, resetAssembler: Bool)
+    case continueActiveSession(attemptID: UInt64, session: VoiceSessionAuthorization, codec: UInt8, sampleRate: Int)
     case replayBufferedEvents([PendingRemoteStreamEvent])
     case processSync(seq: UInt16, prev: Int16, step: UInt8)
     case processAudio(Data)
@@ -80,6 +84,8 @@ public enum ATVVCoordinatorEffect: Equatable, Sendable {
 /// Deterministic ATVV voice session state machine extracted for direct unit verification.
 public final class ATVVVoiceCoordinator {
     public static let maxBufferedEvents = 512
+
+    public var autoExtendOnTimeout: Bool = true
 
     public private(set) var voiceState: ATVVVoiceState = .idle
     public private(set) var nextVoiceAttemptID: UInt64 = 0
@@ -152,6 +158,19 @@ public final class ATVVVoiceCoordinator {
                     cancelled: cancel
                 )
             ]
+        case .continuingAfterTimeout(let attemptID, let session, _):
+            activeSessionID = 0
+            voiceState = .cancellingPendingOpen(attemptID: attemptID)
+            return [
+                .cancelTimers,
+                .sendMicClose(sessionID: 0),
+                .scheduleMicOpenTimeout(attemptID: attemptID, seconds: 1.5),
+                .finishActiveSession(
+                    session: session,
+                    reason: cancel ? "cancelled" : "host_stop",
+                    cancelled: cancel
+                )
+            ]
         }
     }
 
@@ -159,7 +178,7 @@ public final class ATVVVoiceCoordinator {
         switch voiceState {
         case .awaitingRemoteSync:
             return [.sendMicClose(sessionID: 0), .notifyState("ATVV 等待遥控器复位（请稍候或从菜单重置）")]
-        case .authorizingRemoteStart, .active:
+        case .authorizingRemoteStart, .active, .continuingAfterTimeout:
             return []
         case .idle:
             guard hasPeripheralAndTx else { return [] }
@@ -279,6 +298,39 @@ public final class ATVVVoiceCoordinator {
 
         case .active:
             return []
+
+        case .continuingAfterTimeout(let attemptID, let session, _):
+            if reason == 0x00 {
+                lastClosedSessionID = nil
+                activeSessionID = sessionID
+                activeCodec = codec
+                activeSampleRate = sr
+                voiceState = .active(attemptID: attemptID, session: session)
+                return [
+                    .cancelTimers,
+                    .continueActiveSession(attemptID: attemptID, session: session, codec: codec, sampleRate: sr)
+                ]
+            }
+            if reason == 0x01 || reason == 0x03 {
+                lastClosedSessionID = nil
+                activeSessionID = 0
+                var effects: [ATVVCoordinatorEffect] = [
+                    .cancelTimers,
+                    .finishActiveSession(session: session, reason: "remote_timeout_superseded", cancelled: false)
+                ]
+                effects.append(contentsOf: startRemoteAuthorization(codec: codec, sampleRate: sr, sessionID: sessionID, cancelTimerFirst: false))
+                return effects
+            }
+            nextVoiceAttemptID &+= 1
+            let closeAttemptID = nextVoiceAttemptID
+            activeSessionID = 0
+            enterAwaitingCloseAck(attemptID: closeAttemptID, sessionID: sessionID)
+            return [
+                .cancelTimers,
+                .finishActiveSession(session: session, reason: "remote_timeout_unexpected_start_\(reason)", cancelled: false),
+                .sendMicClose(sessionID: sessionID),
+                .scheduleMicOpenTimeout(attemptID: closeAttemptID, seconds: 1.5)
+            ]
         }
     }
 
@@ -419,7 +471,32 @@ public final class ATVVVoiceCoordinator {
         }
 
         switch voiceState {
-        case .active(_, let session):
+        case .active(let attemptID, let session):
+            if reason == 0x00 && pendingStaleCloseAckCount > 0 {
+                pendingStaleCloseAckCount -= 1
+                return []
+            }
+            if reason == 0x08 && autoExtendOnTimeout {
+                let reopenCodec = activeCodec
+                lastClosedSessionID = nil
+                activeSessionID = 0
+                voiceState = .continuingAfterTimeout(attemptID: attemptID, session: session, codec: reopenCodec)
+                return [
+                    .cancelTimers,
+                    .drainAssemblerRemainderIntoSamples,
+                    .sendMicOpen(codec: reopenCodec),
+                    .scheduleMicOpenTimeout(attemptID: attemptID, seconds: 1.5)
+                ]
+            }
+            lastClosedSessionID = nil
+            voiceState = .idle
+            activeSessionID = 0
+            return [
+                .cancelTimers,
+                .finishActiveSession(session: session, reason: "remote_stop_\(reason)", cancelled: false)
+            ]
+
+        case .continuingAfterTimeout(_, let session, _):
             if reason == 0x00 && pendingStaleCloseAckCount > 0 {
                 pendingStaleCloseAckCount -= 1
                 return []
@@ -491,6 +568,14 @@ public final class ATVVVoiceCoordinator {
             voiceState = .idle
             activeSessionID = 0
             return [.cancelMicOpenTimer, .notifySessionFailed(session: session, reason: "mic_open_error_\(code)")]
+        case .continuingAfterTimeout(_, let session, _):
+            lastClosedSessionID = nil
+            voiceState = .idle
+            activeSessionID = 0
+            return [
+                .cancelTimers,
+                .finishActiveSession(session: session, reason: "remote_timeout_reopen_error_\(code)", cancelled: false)
+            ]
         case .cancellingPendingOpen:
             lastClosedSessionID = nil
             voiceState = .idle
@@ -534,6 +619,15 @@ public final class ATVVVoiceCoordinator {
                 .notifyState("ATVV 响应超时，等待遥控器同步或菜单重置"),
                 .notifySessionFailed(session: session, reason: "mic_open_timeout")
             ]
+        case .continuingAfterTimeout(let currentID, let session, _) where currentID == attemptID:
+            voiceState = .awaitingRemoteSync(acceptsMicOpenError: true)
+            activeSessionID = 0
+            pendingStaleCloseAckCount += 1
+            return [
+                .cancelMicOpenTimer,
+                .sendMicClose(sessionID: 0),
+                .finishActiveSession(session: session, reason: "remote_timeout_reopen_timeout", cancelled: false)
+            ]
         case .cancellingPendingOpen(let currentID) where currentID == attemptID:
             voiceState = .awaitingRemoteSync(acceptsMicOpenError: true)
             activeSessionID = 0
@@ -560,7 +654,7 @@ public final class ATVVVoiceCoordinator {
         pendingStaleCloseAckCount = 0
         queuedRemoteStart = nil
         switch voiceState {
-        case .active(_, let session):
+        case .active(_, let session), .continuingAfterTimeout(_, let session, _):
             voiceState = .idle
             activeSessionID = 0
             return [

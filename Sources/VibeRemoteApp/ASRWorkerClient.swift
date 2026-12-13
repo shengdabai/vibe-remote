@@ -19,6 +19,7 @@ public final class ASRWorkerClient {
 
     private struct PendingRequest {
         let timer: DispatchSourceTimer
+        let isWarmup: Bool
         let completion: (ASRWorkerResponse) -> Void
     }
 
@@ -201,8 +202,10 @@ public final class ASRWorkerClient {
     }
 
     public func warmup() {
-        send(ASRWorkerRequest(id: UUID().uuidString, cmd: "warmup")) { _ in }
+        send(ASRWorkerRequest(id: UUID().uuidString, cmd: "warmup"), skipIfBusy: true) { _ in }
     }
+
+    private static let wavThresholdSamples = 16_000 * 30
 
     public func transcribe(
         pcm16Samples: [Int16],
@@ -210,24 +213,112 @@ public final class ASRWorkerClient {
         hotwords: [String]? = nil,
         completion: @escaping (ASRWorkerResponse) -> Void
     ) {
+        let safeRate = max(1, sampleRate)
+        let audioDuration = Double(pcm16Samples.count) / Double(safeRate)
+        let effectiveTimeout = min(600.0, max(requestTimeoutSeconds, audioDuration * 1.5 + 30.0))
+
         var pcmData = Data(capacity: pcm16Samples.count * 2)
         for s in pcm16Samples {
             var le = s.littleEndian
             withUnsafeBytes(of: &le) { pcmData.append(contentsOf: $0) }
         }
+
+        if pcm16Samples.count > Self.wavThresholdSamples,
+           let wavURL = Self.writePrivateTempWAV(pcm16Data: pcmData, sampleRate: safeRate) {
+            let req = ASRWorkerRequest(
+                id: UUID().uuidString,
+                cmd: "transcribe_wav",
+                sampleRate: safeRate,
+                wavPath: wavURL.path,
+                hotwords: hotwords
+            )
+            send(req, timeoutSeconds: effectiveTimeout) { resp in
+                try? FileManager.default.removeItem(at: wavURL)
+                completion(resp)
+            }
+            return
+        }
+
         let req = ASRWorkerRequest(
             id: UUID().uuidString,
             cmd: "transcribe_pcm",
-            sampleRate: sampleRate,
+            sampleRate: safeRate,
             pcmBase64: pcmData.base64EncodedString(),
             hotwords: hotwords
         )
-        send(req, completion: completion)
+        send(req, timeoutSeconds: effectiveTimeout, completion: completion)
     }
 
-    public func send(_ request: ASRWorkerRequest, completion: @escaping (ASRWorkerResponse) -> Void) {
+    private static func writePrivateTempWAV(pcm16Data: Data, sampleRate: Int) -> URL? {
+        let dir = FileManager.default.temporaryDirectory
+        let url = dir.appendingPathComponent("vibe-remote-asr-\(UUID().uuidString).wav")
+        let dataSize = UInt32(truncatingIfNeeded: pcm16Data.count)
+        let riffSize = UInt32(truncatingIfNeeded: 36 + pcm16Data.count)
+        let sr = UInt32(truncatingIfNeeded: sampleRate)
+        let byteRate = sr * 2
+
+        var wav = Data(capacity: 44 + pcm16Data.count)
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        var riffLE = riffSize.littleEndian
+        withUnsafeBytes(of: &riffLE) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        var fmtSize = UInt32(16).littleEndian
+        withUnsafeBytes(of: &fmtSize) { wav.append(contentsOf: $0) }
+        var audioFormat = UInt16(1).littleEndian
+        withUnsafeBytes(of: &audioFormat) { wav.append(contentsOf: $0) }
+        var channels = UInt16(1).littleEndian
+        withUnsafeBytes(of: &channels) { wav.append(contentsOf: $0) }
+        var srLE = sr.littleEndian
+        withUnsafeBytes(of: &srLE) { wav.append(contentsOf: $0) }
+        var brLE = byteRate.littleEndian
+        withUnsafeBytes(of: &brLE) { wav.append(contentsOf: $0) }
+        var blockAlign = UInt16(2).littleEndian
+        withUnsafeBytes(of: &blockAlign) { wav.append(contentsOf: $0) }
+        var bitsPerSample = UInt16(16).littleEndian
+        withUnsafeBytes(of: &bitsPerSample) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        var dataLE = dataSize.littleEndian
+        withUnsafeBytes(of: &dataLE) { wav.append(contentsOf: $0) }
+        wav.append(pcm16Data)
+
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        let written = wav.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < wav.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), wav.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        if !written {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return url
+    }
+
+    public func send(
+        _ request: ASRWorkerRequest,
+        timeoutSeconds: Double? = nil,
+        skipIfBusy: Bool = false,
+        completion: @escaping (ASRWorkerResponse) -> Void
+    ) {
         var orphaned: [(String, PendingRequest)] = []
         stateLock.lock()
+        if skipIfBusy && !pendingCallbacks.isEmpty {
+            stateLock.unlock()
+            return
+        }
         let startResult = ensureStartedLocked(failingOrphanedCallbacks: &orphaned)
         guard let (handle, activeGen) = startResult else {
             stateLock.unlock()
@@ -243,13 +334,18 @@ public final class ASRWorkerClient {
             return
         }
 
+        let effectiveTimeout = timeoutSeconds ?? requestTimeoutSeconds
         let timer = DispatchSource.makeTimerSource(queue: readQueue)
-        timer.schedule(deadline: .now() + requestTimeoutSeconds)
+        timer.schedule(deadline: .now() + effectiveTimeout)
         timer.setEventHandler { [weak self] in
             self?.handleTimeout(requestID: request.id, generation: activeGen)
         }
 
-        pendingCallbacks[request.id] = PendingRequest(timer: timer, completion: completion)
+        pendingCallbacks[request.id] = PendingRequest(
+            timer: timer,
+            isWarmup: request.cmd == "warmup",
+            completion: completion
+        )
         stateLock.unlock()
 
         for (oid, entry) in orphaned {
@@ -292,6 +388,10 @@ public final class ASRWorkerClient {
         expired.timer.cancel()
         callbackQueue.async {
             expired.completion(ASRWorkerResponse(v: 1, id: requestID, ok: false, text: nil, error: "timeout", message: "ASR request timed out", latencyMs: nil, modelLoaded: nil))
+        }
+        // Advisory warmup timeouts must never stop the worker generation (avoids racing with concurrently admitted transcriptions).
+        if expired.isWarmup {
+            return
         }
         // Recover only if still on the timed-out worker generation
         stopIfGeneration(generation)

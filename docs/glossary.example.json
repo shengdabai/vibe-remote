@@ -1,0 +1,21 @@
+{
+  "hotwords": [
+    "VibeRemote",
+    "Claude Code",
+    "Codex",
+    "Antigravity",
+    "MCP",
+    "Playwright",
+    "Cloudflare",
+    "Supabase",
+    "Next.js",
+    "TypeScript",
+    "Worktree"
+  ],
+  "replacements": {
+    "克劳德扣": "Claude Code",
+    "盖特哈布": "GitHub",
+    "麦西批": "MCP",
+    "普莱瑞特": "Playwright"
+  }
+}
