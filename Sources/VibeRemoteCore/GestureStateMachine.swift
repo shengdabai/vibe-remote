@@ -30,7 +30,7 @@ public struct GestureConfig: Equatable, Sendable {
     public var repeatInitialDelaySeconds: TimeInterval = 0.38
     public var repeatIntervalSeconds: TimeInterval = 0.11
     public var maxOrdinaryHoldSeconds: TimeInterval = 10.0
-    public var maxMicHoldSeconds: TimeInterval = 310.0
+    public var maxMicHoldSeconds: TimeInterval? = nil
 
     public init(
         debounceSeconds: TimeInterval = 0.03,
@@ -39,7 +39,7 @@ public struct GestureConfig: Equatable, Sendable {
         repeatInitialDelaySeconds: TimeInterval = 0.38,
         repeatIntervalSeconds: TimeInterval = 0.11,
         maxOrdinaryHoldSeconds: TimeInterval = 10.0,
-        maxMicHoldSeconds: TimeInterval = 310.0
+        maxMicHoldSeconds: TimeInterval? = nil
     ) {
         self.debounceSeconds = debounceSeconds
         self.longPressStandardSeconds = longPressStandardSeconds
@@ -55,7 +55,7 @@ public struct GestureConfig: Equatable, Sendable {
 /// Guarantees:
 /// - Switch-bounce suppression.
 /// - Mode/context generation invalidation: one physical press across mode changes never fires a second action.
-/// - `.mic` uses its own 310s ceiling instead of the 10s ordinary stuck-key timeout.
+/// - `.mic` supports unlimited push-to-talk hold by default (`maxMicHoldSeconds == nil`), while ordinary buttons keep the 10s stuck-key timeout.
 /// - Repeat is restricted strictly to buttons allowed in the current context (`repeatEnabled`).
 public final class GestureStateMachine {
     public let config: GestureConfig
@@ -222,9 +222,9 @@ public final class GestureStateMachine {
         for button in Array(activePresses.keys).sorted(by: { $0.rawValue < $1.rawValue }) {
             guard var press = activePresses[button] else { continue }
             let elapsed = now - press.downAt
-            let maxHold = (button == .mic) ? config.maxMicHoldSeconds : config.maxOrdinaryHoldSeconds
+            let maxHold: TimeInterval? = (button == .mic) ? config.maxMicHoldSeconds : config.maxOrdinaryHoldSeconds
 
-            if elapsed >= maxHold {
+            if let maxHold, elapsed >= maxHold {
                 activePresses.removeValue(forKey: button)
                 lastReleaseAt[button] = now
                 events.append(.upAfterCancel(button: button, source: press.source, generation: press.generation))

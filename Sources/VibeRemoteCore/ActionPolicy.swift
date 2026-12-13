@@ -1334,7 +1334,8 @@ public final class ActionPolicyEngine {
         sessionID: String,
         rawText: String,
         targetAtStart: TargetSnapshot,
-        focusGenerationAtStart: UInt64
+        focusGenerationAtStart: UInt64,
+        allowCommandRouting: Bool = true
     ) -> PolicyResult {
         let authorizedSession: VoiceSessionAuthorization?
         if let pending = pendingTranscriptionSessions.removeValue(forKey: sessionID) {
@@ -1351,7 +1352,7 @@ public final class ActionPolicyEngine {
         }
         let cleanedDraftFallback: String = {
             guard active.destination == .codingDraft else { return "" }
-            let effective = (activeControlTarget == .localMac && !active.tuiArrowModeAtStart)
+            let effective = (allowCommandRouting && activeControlTarget == .localMac && !active.tuiArrowModeAtStart)
                 ? (Self.extractDictateCommand(from: rawText) ?? rawText)
                 : rawText
             let startProfile = catalog[active.target.bundleID]
@@ -1512,7 +1513,7 @@ public final class ActionPolicyEngine {
             return PolicyResult(effects: [.homeVoiceAsk(text: cleaned), .updateHUD])
         }
 
-        if workMode != .codingOnly && (homeVoiceAvailable || deviceControlAvailable),
+        if allowCommandRouting && workMode != .codingOnly && (homeVoiceAvailable || deviceControlAvailable),
            let wakeCommand = Self.extractHomeVoiceWakeCommand(from: rawText) {
             return PolicyResult(effects: [
                 .homeVoiceAsk(text: wakeCommand),
@@ -1549,7 +1550,7 @@ public final class ActionPolicyEngine {
             )
         }
         let isTerminal = (profile?.isTerminal == true) || current.isTerminalInput
-        let effectiveText = (active.destination == .codingDraft && activeControlTarget == .localMac && !active.tuiArrowModeAtStart)
+        let effectiveText = (allowCommandRouting && active.destination == .codingDraft && activeControlTarget == .localMac && !active.tuiArrowModeAtStart)
             ? (Self.extractDictateCommand(from: rawText) ?? rawText)
             : rawText
         let cleaned = isTerminal

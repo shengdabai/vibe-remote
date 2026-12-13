@@ -48,16 +48,16 @@ final class GestureAndPolicyTests: XCTestCase {
             XCTFail("Expected longPressReleased")
         }
 
-        // Mic hold > 10s MUST NOT be killed by ordinary 10s stuck-key limit!
+        // Mic hold has NO default ceiling (e.g., 15 minutes continuous speech must stay active)
         _ = fsm.handleEdge(button: .mic, isDown: true, source: .coreBluetoothATVV)
-        now += 25.0
+        now += 900.0
         XCTAssertEqual(fsm.tick(), [])
         let micRel = fsm.handleEdge(button: .mic, isDown: false, source: .coreBluetoothATVV)
         if case .shortPress(let btn, _, _, let dur) = micRel[0] {
             XCTAssertEqual(btn, .mic)
-            XCTAssertEqual(dur, 25.0, accuracy: 0.001)
+            XCTAssertEqual(dur, 900.0, accuracy: 0.001)
         } else {
-            XCTFail("Expected mic shortPress after 25s hold, got \(micRel)")
+            XCTFail("Expected mic shortPress after 900s hold, got \(micRel)")
         }
 
         // Mode change invalidates active physical press so releasing Up does NOT fire a second action
@@ -72,6 +72,36 @@ final class GestureAndPolicyTests: XCTestCase {
 
         let composer = "第一行\n第二行\n"
         XCTAssertEqual(TextSanitizer.sanitizeForDesktopComposer(composer), "第一行\n第二行")
+        XCTAssertEqual(TextSanitizer.maxInsertionCharacters, 65536)
+    }
+
+    func testPolishedDictationWithCommandRoutingDisabledStaysDraft() {
+        now = 150.0
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.workMode = .auto
+        policy.accessibilityTrusted = true
+        policy.homeVoiceAvailable = true
+        let target = ghosttyTarget()
+        _ = policy.updateTarget(target)
+
+        guard let session = policy.authorizeIncomingVoiceStream() else {
+            return XCTFail("Expected voice session")
+        }
+        policy.beginVoiceTranscription(sessionID: session.sessionID)
+        // Rewritten text starts with "Codex，..." — must stay a draft when allowCommandRouting == false
+        let res = policy.handleCompletedTranscription(
+            sessionID: session.sessionID,
+            rawText: "Codex，请帮我把接口改成异步。",
+            targetAtStart: session.target,
+            focusGenerationAtStart: session.focusGeneration,
+            allowCommandRouting: false
+        )
+        XCTAssertFalse(res.effects.contains(where: { if case .homeVoiceAsk = $0 { return true }; return false }))
+        XCTAssertTrue(res.effects.contains(where: {
+            if case .insertDraft(_, let text, _) = $0 { return text == "Codex，请帮我把接口改成异步。" }
+            return false
+        }))
     }
 
     func testLayerAApprovalDownBindingLogDenialBlockAndModalIsolation() {
