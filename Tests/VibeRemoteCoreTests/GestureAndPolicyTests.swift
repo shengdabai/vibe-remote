@@ -842,6 +842,109 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertTrue(resultB.effects.contains(.homeVoiceAsk(text: "音量调大一点")))
     }
 
+    func testDirectConfirmObeysSafetySwitchesAndOptionModeDropsInFlightOK() {
+        now = 1000.0
+        let fsm = GestureStateMachine(clock: { self.now })
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.accessibilityTrusted = true
+        let term = TargetSnapshot(bundleID: "com.stablyai.orca", pid: 25827, windowTitle: "Orca",
+                                  focusedElementFingerprint: "", focusResolved: false, isSecureField: false)
+        _ = policy.updateTarget(term)
+
+        func holdOKSendsConfirm() -> Bool {
+            now += 0.10
+            for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+            now += 0.85
+            for ev in fsm.tick() { _ = policy.handleGesture(ev) }
+            var sent = false
+            for ev in fsm.applySnapshot([], source: .iohid) {
+                if policy.handleGesture(ev).effects.contains(.sendConfirmReturn(target: term)) { sent = true }
+            }
+            return sent
+        }
+
+        // Baseline: with defaults, a long press confirms directly.
+        XCTAssertTrue(holdOKSendsConfirm())
+        // Turning off "approve all" or enabling strict mode blocks the unverifiable direct confirm.
+        policy.allowAllRemoteApprovals = false
+        XCTAssertFalse(holdOKSendsConfirm())
+        policy.allowAllRemoteApprovals = true
+        policy.strictSafetyMode = true
+        XCTAssertFalse(holdOKSendsConfirm())
+        policy.strictSafetyMode = false
+
+        // An OK pressed before Left opens option mode must not confirm an option on release.
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.05
+        for ev in fsm.applySnapshot([.ok, .left], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.05
+        var invalidated = false
+        for ev in fsm.applySnapshot([.ok], source: .iohid) {
+            let res = policy.handleGesture(ev)
+            if res.effects.contains(.invalidateActiveGestures) { invalidated = true }
+            for effect in res.effects { if case .invalidateActiveGestures = effect { fsm.invalidateActiveGestures() } }
+        }
+        XCTAssertTrue(invalidated)
+        XCTAssertTrue(policy.tuiArrowMode)
+        now += 0.05
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            let res = policy.handleGesture(ev)
+            XCTAssertFalse(res.effects.contains(.sendReturn(target: term)))
+            XCTAssertFalse(res.effects.contains(.sendConfirmReturn(target: term)))
+        }
+        XCTAssertTrue(policy.tuiArrowMode)
+
+        // In option mode, a fresh OK under strict mode must not send Return either.
+        policy.strictSafetyMode = true
+        now += 0.10
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.10
+        for ev in fsm.applySnapshot([], source: .iohid) {
+            let res = policy.handleGesture(ev)
+            XCTAssertFalse(res.effects.contains(.sendReturn(target: term)))
+        }
+        policy.strictSafetyMode = false
+    }
+
+    func testSameFrameReleaseDropsOKInvalidatedByEarlierEventInBatch() {
+        now = 1000.0
+        let fsm = GestureStateMachine(clock: { self.now })
+        let policy = ActionPolicyEngine(clock: { self.now })
+        policy.qualificationTier = .native
+        policy.accessibilityTrusted = true
+        let term = TargetSnapshot(bundleID: "com.stablyai.orca", pid: 25827, windowTitle: "Orca",
+                                  focusedElementFingerprint: "", focusResolved: false, isSecureField: false)
+        _ = policy.updateTarget(term)
+        for ev in fsm.applySnapshot([.ok], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.05
+        for ev in fsm.applySnapshot([.ok, .left], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.05
+        // Release both in one frame; dispatch the way the app does, Left first.
+        let batch = fsm.applySnapshot([], source: .iohid).sorted { a, _ in
+            if case .shortPress(let b, _, _, _) = a { return b == .left }
+            return false
+        }
+        var sentReturn = false
+        for ev in batch {
+            if ev.isStaleAction(currentGeneration: fsm.currentGeneration) { continue }
+            let res = policy.handleGesture(ev)
+            for effect in res.effects {
+                if case .invalidateActiveGestures = effect { fsm.invalidateActiveGestures() }
+                if case .sendReturn = effect { sentReturn = true }
+                if case .sendConfirmReturn = effect { sentReturn = true }
+            }
+        }
+        XCTAssertTrue(policy.tuiArrowMode)
+        XCTAssertFalse(sentReturn)
+        // Without the stale check the same batch would confirm the option.
+        XCTAssertTrue(GestureEvent.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1)
+            .isStaleAction(currentGeneration: 2))
+        XCTAssertFalse(GestureEvent.upAfterCancel(button: .ok, source: .iohid, generation: 1)
+            .isStaleAction(currentGeneration: 2))
+    }
+
     func testAnytimeLongPressOKDirectTerminalConfirmAndGuards() {
         now = 1000.0
         let fsm = GestureStateMachine(clock: { self.now })

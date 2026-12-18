@@ -21,6 +21,17 @@ public extension GestureEvent {
             return source
         }
     }
+    /// True for an action event whose gesture was invalidated after the event was generated
+    /// (for example by an earlier event in the same snapshot batch). Cleanup events never count.
+    func isStaleAction(currentGeneration: UInt64) -> Bool {
+        switch self {
+        case .shortPress(_, _, let gen, _), .longPressTriggered(_, _, _, let gen),
+             .longPressReleased(_, _, _, let gen), .repeatTick(_, _, let gen):
+            return gen != currentGeneration
+        case .down, .upAfterCancel:
+            return false
+        }
+    }
 }
 
 public struct GestureConfig: Equatable, Sendable {
