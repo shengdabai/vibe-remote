@@ -907,14 +907,16 @@ public final class VibeRemoteAppDelegate: NSObject,
             case .sendConfirmReturn(let target):
                 guard logStillActive() else { break }
                 let pinKey = activeVoiceSessionIDForInsert ?? "direct-ok"
-                let pinOK = injector.verifyPinnedElement(forKey: pinKey, expectedTarget: target, consume: true)
+                // Checked here and again at the last moment before the key; consumed only afterwards.
+                let pinOK = injector.verifyPinnedElement(forKey: pinKey, expectedTarget: target, consume: false)
                 // In option mode the confirmation must also land on the control the mode began on.
                 let optionKey = optionModePinned ? Self.optionPinKey : nil
                 var ok = false
-                if !runLogGated({ ok = pinOK && injector.execute(eff, catalog: policy.catalog, pinnedKey: optionKey) }) {
-                    injector.unpinElement(forKey: pinKey)
-                    break
-                }
+                let ran = runLogGated({
+                    ok = pinOK && injector.execute(eff, catalog: policy.catalog, pinnedKey: optionKey, extraPins: [pinKey])
+                })
+                injector.unpinElement(forKey: pinKey)
+                if !ran { break }
                 logEvent("sendConfirmReturn target=\(target.bundleID) pid=\(target.pid) pinOK=\(pinOK) ok=\(ok)")
                 let name = policy.catalog[target.bundleID]?.displayName ?? (target.appDisplayName.isEmpty ? target.bundleID : target.appDisplayName)
                 latestToast = ok
@@ -977,7 +979,8 @@ public final class VibeRemoteAppDelegate: NSObject,
                 var sent = false
                 guard runLogGated({
                     sent = injector.execute(eff, catalog: policy.catalog,
-                                            pinnedKey: optionModePinned ? Self.optionPinKey : nil)
+                                            pinnedKey: optionModePinned ? Self.optionPinKey : nil,
+                                            extraPins: activeVoiceSessionIDForInsert.map { [$0] } ?? [])
                 }) else { break }
                 if !sent {
                     // Report the real result: the toast that follows must not claim the key went out.
@@ -1688,6 +1691,9 @@ public final class VibeRemoteAppDelegate: NSObject,
     }
 
     private func evaluateGestureWithPin(_ ev: GestureEvent) -> [PolicyEffect] {
+        // applySnapshot builds a whole batch before any effect runs; drop actions whose
+        // gesture an earlier event in the same batch invalidated (cleanup events still pass).
+        if ev.isStaleAction(currentGeneration: gestureFSM.currentGeneration) { return [] }
         let wasOptionMode = policy.tuiArrowMode
         let res = policy.handleGesture(ev)
         if !wasOptionMode && policy.tuiArrowMode {

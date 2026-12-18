@@ -1403,6 +1403,9 @@ public final class ActionPolicyEngine {
            let cmd = Self.parseStandaloneApprovalOrOptionCommand(from: rawText) {
             switch cmd {
             case .confirm:
+                guard unclassifiedConfirmAllowed else {
+                    return PolicyResult(effects: [.showToast(message: "安全模式下不遥控确认无审批浮层的提示，请回键盘确认")])
+                }
                 guard let target = verifiedAnyLocalAppTarget(),
                       target.focusResolved,
                       sameElementSession,
@@ -1577,6 +1580,10 @@ public final class ActionPolicyEngine {
             .updateHUD
         ])
     }
+
+    /// Confirms that cannot see the prompt's risk (no Hook overlay) follow the same switches
+    /// that block remote approval of high-risk requests.
+    var unclassifiedConfirmAllowed: Bool { allowAllRemoteApprovals && !strictSafetyMode }
 
     private func remoteApprovalPermission(for req: ApprovalRequest) -> (allowed: Bool, requiresHold: Bool, rejectToast: String) {
         if req.hookMode == "pre_tool_use" && !preToolUseApprovalEnabled {
@@ -2029,7 +2036,9 @@ public final class ActionPolicyEngine {
             let navKey: NavKey = (button == .left) ? .left : .right
             if !tuiArrowMode {
                 setTuiArrowMode(true, expiresAt: clock() + tuiArrowTimeoutSeconds, boundTarget: target, bindElement: true)
+                // An OK pressed before option mode opened must not confirm an option on release.
                 return PolicyResult(effects: [
+                    .invalidateActiveGestures,
                     .navKey(key: navKey, target: target),
                     .showToast(message: "🎯 选项/审批模式（↑↓←→选择 · OK确认 · Mic说决策 · Back退出）"),
                     .updateHUD
@@ -2047,6 +2056,9 @@ public final class ActionPolicyEngine {
 
         case .ok:
             if tuiArrowMode, let target = verifiedAnyLocalAppTarget() {
+                guard unclassifiedConfirmAllowed else {
+                    return PolicyResult(effects: [.showToast(message: "安全模式下不遥控确认无审批浮层的提示，请回键盘确认")])
+                }
                 guard matchesTuiBoundTarget(target) else {
                     setTuiArrowMode(false)
                     stagedDraft = nil
@@ -2154,6 +2166,9 @@ public final class ActionPolicyEngine {
                   bound.target.matchesSameBoundControl(current) else {
                 return PolicyResult(effects: [.showToast(message: "请重新长按 OK ≥0.8s 确认"), .updateHUD])
             }
+            guard unclassifiedConfirmAllowed else {
+                return PolicyResult(effects: [.showToast(message: "安全模式下不遥控确认无审批浮层的提示，请回键盘确认"), .updateHUD])
+            }
             boundDirectConfirmDown = (bound.target, bound.source, bound.gestureGen, bound.appGen, true)
             return PolicyResult(effects: [.showToast(message: "✓ 已达长按阈值，松开 OK 即向 \(displayName(current)) 发送确认/批准"), .updateHUD])
         }
@@ -2226,7 +2241,10 @@ public final class ActionPolicyEngine {
         if case .none = overlay, button == .ok, activeControlTarget == .localMac {
             let bound = boundDirectConfirmDown
             boundDirectConfirmDown = nil
+            // Direct terminal confirm cannot verify the prompt's risk, so it obeys the same
+            // switches that block remote approval of high-risk requests.
             guard armed, !secureInputActive,
+                  unclassifiedConfirmAllowed,
                   accessibilityTrusted,
                   isLayerBAllowed(source: source),
                   let current = verifiedAnyLocalAppTarget(),

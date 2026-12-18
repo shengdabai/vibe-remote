@@ -817,7 +817,10 @@ public final class TextInjector {
             return preserveTextOnClipboard(text) ? .copiedToClipboard : .failed
         }
 
-        let posted = postClipboardPasteKey(targetPID: recheckSnap.pid) { [self] in
+        let posted = postClipboardPasteKey(
+            targetPID: recheckSnap.pid,
+            expectedElement: recheckBeforePaste.element
+        ) { [self] in
             pasteLock.lock()
             defer { pasteLock.unlock() }
             return clipboardTransactionSeq == txSeq
@@ -918,9 +921,15 @@ public final class TextInjector {
     }
 
     private func verifyLiveTargetBeforeKey(_ target: TargetSnapshot, pinnedKey: String? = nil) -> Bool {
+        verifiedLiveElement(target, pinnedKey: pinnedKey) != nil
+    }
+
+    /// Verifies the live target and returns the focused element it was proven against
+    /// (`.some(nil)` when the app exposes no focused element but every other check passed).
+    private func verifiedLiveElement(_ target: TargetSnapshot, pinnedKey: String? = nil, extraPins: [String] = []) -> AXUIElement?? {
         guard !isSecureInputActive(),
               hasAccessibilityPermission(prompt: false) else {
-            return false
+            return nil
         }
         let frontApp = NSWorkspace.shared.frontmostApplication
         let cap = captureCurrentTargetWithElement()
@@ -930,9 +939,17 @@ public final class TextInjector {
             frontmostPID: frontApp?.processIdentifier,
             requireResolvedFocus: true
         ) else {
-            return false
+            return nil
         }
-        return pinnedKeyMatches(pinnedKey, liveElement: cap.element)
+        guard pinnedKeyMatches(pinnedKey, liveElement: cap.element),
+              extraPins.allSatisfy({ pinnedKeyMatches($0, liveElement: cap.element) }) else { return nil }
+        return .some(cap.element)
+    }
+
+    /// Verify, then post through the HID tap only if the same element is still focused.
+    private func verifiedKey(_ code: CGKeyCode, flags: CGEventFlags = [], target: TargetSnapshot, pinnedKey: String?) -> Bool {
+        guard let proven = verifiedLiveElement(target, pinnedKey: pinnedKey, extraPins: extraPinKeys) else { return false }
+        return postKeyVerified(virtualKey: code, flags: flags, targetPID: target.pid, expectedElement: proven)
     }
 
     /// The last check before a key: the element focused now must be the pinned AX element itself (CFEqual),
@@ -944,6 +961,18 @@ public final class TextInjector {
         pinLock.unlock()
         guard let pinned, let liveElement else { return false }
         return CFEqual(pinned.element, liveElement)
+    }
+
+    /// Bindings that must also hold at the final check (set only for the duration of one execute call).
+    private var extraPinKeys: [String] = []
+
+    /// `extraPins`: further pinned keys (direct-confirm or voice bindings) that the focused element must
+    /// still equal at the last check, so a binding verified earlier is not lost before the key is sent.
+    public func execute(_ effect: PolicyEffect, catalog: [String: AppSurfaceProfile], pinnedKey: String? = nil,
+                        extraPins: [String]) -> Bool {
+        extraPinKeys = extraPins
+        defer { extraPinKeys = [] }
+        return execute(effect, catalog: catalog, pinnedKey: pinnedKey)
     }
 
     /// `pinnedKey`: when set, every key is sent only while the focused element is that pinned AX element,
@@ -980,31 +1009,30 @@ public final class TextInjector {
             case .aborted:
                 return false
             case .notApplicable:
-                guard verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
-                return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
+                return verifiedKey(CGKeyCode(kVK_Return), target: target, pinnedKey: pinnedKey)
             }
 
         case .sendReturn(let target):
-            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
+            guard matchesFrontmostTarget(target) else { return false }
+            return verifiedKey(CGKeyCode(kVK_Return), target: target, pinnedKey: pinnedKey)
 
         case .sendEscape(let target):
-            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_Escape), flags: [], targetPID: target.pid, useHIDTap: true)
+            guard matchesFrontmostTarget(target) else { return false }
+            return verifiedKey(CGKeyCode(kVK_Escape), target: target, pinnedKey: pinnedKey)
 
         case .sendCtrlC(let target):
-            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target) else { return false }
-            return postKey(virtualKey: CGKeyCode(kVK_ANSI_C), flags: .maskControl, targetPID: target.pid, useHIDTap: true)
+            guard matchesFrontmostTarget(target) else { return false }
+            return verifiedKey(CGKeyCode(kVK_ANSI_C), flags: .maskControl, target: target, pinnedKey: nil)
 
         case .arrowKey(let direction, let target):
-            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
+            guard matchesFrontmostTarget(target) else { return false }
             let code = CGKeyCode(direction == .up ? kVK_UpArrow : kVK_DownArrow)
-            return postKey(virtualKey: code, flags: [], targetPID: target.pid, useHIDTap: true)
+            return verifiedKey(code, target: target, pinnedKey: pinnedKey)
 
         case .navKey(let key, let target):
-            guard matchesFrontmostTarget(target), verifyLiveTargetBeforeKey(target, pinnedKey: pinnedKey) else { return false }
+            guard matchesFrontmostTarget(target) else { return false }
             guard let code = virtualKey(for: key) else { return false }
-            return postKey(virtualKey: code, flags: [], targetPID: target.pid, useHIDTap: true)
+            return verifiedKey(code, target: target, pinnedKey: pinnedKey)
 
         case .scroll(let direction, let target, let useTerminalBinding):
             guard matchesFrontmostTarget(target, requireSameElement: false) else { return false }
@@ -1265,7 +1293,7 @@ public final class TextInjector {
               CFEqual(pinned.element, liveElem) else {
             return false
         }
-        return postKey(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, useHIDTap: true)
+        return postKeyVerified(virtualKey: CGKeyCode(kVK_Return), flags: [], targetPID: target.pid, expectedElement: liveElem)
     }
 
     private func pressFocusedOrDefaultButtonIfApplicable(target: TargetSnapshot, pinnedKey: String? = nil) -> ButtonConfirmResult {
@@ -1333,7 +1361,43 @@ public final class TextInjector {
         return AXUIElementPerformAction(btnElem, kAXPressAction as CFString) == .success ? .pressed : .aborted
     }
 
-    private func postClipboardPasteKey(targetPID: pid_t, lastCheck: () -> Bool = { true }) -> Bool {
+    /// The element focused in `pid` right now, read straight from AX (no snapshot reuse).
+    private func focusedElementNow(pid: pid_t) -> AXUIElement? {
+        var obj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString, &obj) == .success,
+              let obj, CFGetTypeID(obj) == AXUIElementGetTypeID() else { return nil }
+        return (obj as! AXUIElement)
+    }
+
+    /// HID-tap delivery goes to whichever app is frontmost, and Electron terminals ignore postToPid,
+    /// so the target is re-proven immediately before posting: same frontmost PID and, when an element
+    /// was verified, the same focused AX element (CFEqual). Down and up are posted back to back so both
+    /// events reach the same target; there is no gap in which focus can move between them.
+    private func postKeyVerified(virtualKey: CGKeyCode, flags: CGEventFlags, targetPID: pid_t, expectedElement: AXUIElement?,
+                                 lastCheck: () -> Bool = { true }) -> Bool {
+        // Build the events first so nothing slow sits between the final checks and the post.
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
+            return false
+        }
+        down.flags = flags
+        up.flags = flags
+        if let expectedElement {
+            guard let now = focusedElementNow(pid: targetPID), CFEqual(now, expectedElement) else { return false }
+        }
+        // Cheap checks last, immediately before the post.
+        guard lastCheck(), NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return false }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private func postClipboardPasteKey(
+        targetPID: pid_t,
+        expectedElement: AXUIElement? = nil,
+        lastCheck: () -> Bool = { true }
+    ) -> Bool {
         let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
         guard let source,
               let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
@@ -1342,6 +1406,9 @@ public final class TextInjector {
         }
         down.flags = .maskCommand
         up.flags = .maskCommand
+        if let expectedElement {
+            guard let now = focusedElementNow(pid: targetPID), CFEqual(now, expectedElement) else { return false }
+        }
         guard !isSecureInputActive(),
               lastCheck(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
@@ -1362,6 +1429,9 @@ public final class TextInjector {
         down.flags = flags
         up.flags = flags
         if useHIDTap {
+            // The HID tap delivers to whatever app is frontmost (postToPid does not reach
+            // Electron terminals), so re-check the frontmost PID right before posting.
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return false }
             down.post(tap: .cghidEventTap)
             usleep(15_000)
             up.post(tap: .cghidEventTap)
