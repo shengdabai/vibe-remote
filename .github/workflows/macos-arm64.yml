@@ -1,23 +1,13 @@
 name: macOS ARM64
 
 on:
-  push:
-    branches: [main, master]
-    paths:
-      - 'Package.swift'
-      - 'Sources/**'
-      - 'Tests/**'
-      - 'worker/**'
-      - 'scripts/**'
-      - '.github/workflows/macos-arm64.yml'
   pull_request:
     paths:
       - 'Package.swift'
       - 'Sources/**'
-      - 'Tests/**'
-      - 'worker/**'
-      - 'scripts/**'
-      - '.github/workflows/macos-arm64.yml'
+      - 'Resources/**'
+      - 'Tests/VibeRemoteCoreTests/**'
+      - 'Tests/VibeRemoteAppTests/**'
   workflow_dispatch:
 
 concurrency:
@@ -29,7 +19,7 @@ permissions:
 
 jobs:
   test-macos:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
