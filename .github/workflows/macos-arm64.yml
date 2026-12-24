@@ -1,9 +1,13 @@
 name: macOS ARM64
 
 on:
-  push:
-    branches: [main, master]
   pull_request:
+    paths:
+      - 'Package.swift'
+      - 'Sources/**'
+      - 'Resources/**'
+      - 'Tests/VibeRemoteCoreTests/**'
+      - 'Tests/VibeRemoteAppTests/**'
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +19,8 @@ permissions:
 
 jobs:
   test-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Run Swift tests
