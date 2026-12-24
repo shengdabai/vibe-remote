@@ -2765,6 +2765,8 @@ class DeviceFleetTests(unittest.TestCase):
             self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用吗？"), [])
             self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用会不会丢数据"), [])
             self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用的通知"), [])
+            self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用的锁屏通知"), [])
+            self.assertEqual(ctrl.parse_voice_commands("手机锁屏"), [("android_primary", "sleep", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机当前应用是什么？"), [("android_primary", "current_app", {})])
             self.assertEqual(ctrl.parse_voice_commands("查看设备状态"), [("system", "status", {})])
             self.assertEqual(ctrl.parse_voice_commands("设备在线吗？"), [("system", "status", {})])

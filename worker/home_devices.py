@@ -1975,16 +1975,17 @@ class HomeDevicesController:
         rem_without_target = re.sub(r"(?:一下|吧)$", "", rem_without_target)
 
         on_off = self._detect_on_off(lower)
-        if on_off == "off" and (
-            any(w in rem_without_target for w in ("锁屏", "息屏", "熄屏", "关屏", "休眠", "待机"))
-            or rem_without_target in ("关闭", "关掉", "关了", "关机", "关闭屏幕", "关掉屏幕", "关闭镜像", "关掉镜像")
+        if on_off == "off" and rem_without_target in (
+            "锁屏", "息屏", "熄屏", "关屏", "休眠", "待机",
+            "关闭", "关掉", "关了", "关机", "关闭屏幕", "关掉屏幕", "关闭镜像", "关掉镜像",
+            "把屏幕关掉", "把屏幕关闭", "把屏幕关了", "息屏锁屏", "熄屏锁屏",
         ):
             if is_iphone:
                 return [(target_id, "close", {})]
             return [(target_id, "sleep" if is_phone else "screen_off", {})]
-        if on_off == "on" and (
-            any(w in rem_without_target for w in ("亮屏", "唤醒", "开屏", "开机"))
-            or rem_without_target in ("打开", "开启", "打开屏幕", "打开镜像")
+        if on_off == "on" and rem_without_target in (
+            "亮屏", "唤醒", "开屏", "开机",
+            "打开", "开启", "打开屏幕", "开启屏幕", "打开镜像", "开启镜像", "唤醒屏幕", "点亮屏幕", "把屏幕打开",
         ):
             if is_iphone:
                 return [(target_id, "open", {})]
