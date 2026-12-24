@@ -1679,18 +1679,19 @@ class AndroidPhoneBackend:
             label = (text or app or "").strip()
             if not label or len(label) > 40 or any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
                 raise FleetError(f"请指定 {name} 屏幕上要点击的按钮文字")
-            dump_path = f"/sdcard/vr_tap_{uuid.uuid4().hex[:12]}.xml"
-            try:
-                dc, dout = self._cmd([ADB_BIN, "-s", serial, "shell", "uiautomator", "dump", dump_path], timeout=7.0)
-                if dc != 0 or "error" in dout.lower():
-                    raise FleetError(f"{name} 读取屏幕元素失败")
-                rc, xml_text = self._cmd([ADB_BIN, "-s", serial, "exec-out", "cat", dump_path], timeout=4.0)
-            finally:
-                try:
-                    self._cmd([ADB_BIN, "-s", serial, "shell", "rm", "-f", dump_path], timeout=3.0)
-                except FleetError:
-                    pass
-            if rc != 0 or "<hierarchy" not in xml_text:
+            dump_path = f"/data/local/tmp/vr_tap_{uuid.uuid4().hex[:12]}.xml"
+            dump_script = (
+                f'p="{dump_path}"; umask 077; '
+                'cleanup() { rm -f "$p" 2>/dev/null; }; '
+                'trap cleanup EXIT HUP INT TERM; '
+                'uiautomator dump "$p" >/dev/null 2>&1 || exit 2; '
+                'cat "$p" || exit 3; '
+                'rm -f "$p" && [ ! -e "$p" ] || exit 4'
+            )
+            dc, xml_text = self._cmd([ADB_BIN, "-s", serial, "shell", dump_script], timeout=9.0)
+            if dc == 4:
+                raise FleetError(f"{name} 清理临时屏幕结构文件失败，已取消点击")
+            if dc != 0 or "<hierarchy" not in xml_text:
                 raise FleetError(f"{name} 未获取到屏幕界面结构")
             try:
                 root = ET.fromstring(xml_text[xml_text.find("<hierarchy") :])
@@ -1700,15 +1701,13 @@ class AndroidPhoneBackend:
             exact_hits: list[tuple[int, int]] = []
             partial_hits: list[tuple[int, int]] = []
 
-            def _walk(elem: ET.Element, ancestor_actionable: bool) -> None:
+            def _walk(elem: ET.Element, ancestor_clickable: bool) -> None:
                 is_node = elem.tag == "node"
                 node_enabled = elem.attrib.get("enabled", "true").lower() != "false"
                 if is_node and not node_enabled:
                     return
-                clickable_attr = elem.attrib.get("clickable")
-                focusable_attr = elem.attrib.get("focusable")
-                own_actionable = (clickable_attr == "true") or (focusable_attr == "true")
-                actionable = ancestor_actionable or own_actionable or (clickable_attr is None and focusable_attr is None)
+                own_clickable = elem.attrib.get("clickable") == "true"
+                actionable = ancestor_clickable or own_clickable
                 if is_node and actionable:
                     bounds = elem.attrib.get("bounds", "")
                     m = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
@@ -1725,7 +1724,7 @@ class AndroidPhoneBackend:
                             elif any(target_low in v for v in vals):
                                 if pt not in partial_hits:
                                     partial_hits.append(pt)
-                next_anc = ancestor_actionable or own_actionable
+                next_anc = ancestor_clickable or own_clickable
                 for child in elem:
                     _walk(child, next_anc)
 

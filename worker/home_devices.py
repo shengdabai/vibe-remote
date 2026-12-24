@@ -1800,23 +1800,54 @@ class HomeDevicesController:
                 op_name = "shortcut" if is_iphone else "run_shortcut"
                 return [(target_id, op_name, {"app": sc_name})]
 
-        # 3b. Android status bar panels & safe close_app
+        target_cfg = phones.get(target_id) or computers.get(target_id) or {}
+        target_aliases = sorted(
+            [
+                re.sub(r"\s+", "", str(a)).lower()
+                for a in ([target_cfg.get("name") or ""] + list(target_cfg.get("aliases") or []))
+                if str(a or "").strip()
+            ],
+            key=len,
+            reverse=True,
+        )
+        action_rem = lower
+        if is_explicit_target:
+            for al in target_aliases:
+                if action_rem.startswith(al):
+                    action_rem = action_rem[len(al) :]
+                    break
+        action_rem = re.sub(r"^(?:的|上|里|里面|把|帮我|帮|请|麻烦|先|现在|直接)+", "", action_rem)
+        action_rem = re.sub(r"(?:一下|吧)$", "", action_rem)
+
+        # 3b. Android status bar panels & safe close_app (strictly anchored on action remainder)
         if is_phone and not is_iphone:
-            if any(w in lower for w in ("收起通知栏", "关闭通知栏", "关掉通知栏", "收起控制中心", "关闭控制中心")):
+            if action_rem in ("收起通知栏", "关闭通知栏", "关掉通知栏", "收起控制中心", "关闭控制中心"):
                 return [(target_id, "collapse_panels", {})]
-            if any(w in lower for w in ("控制中心", "快捷设置", "下拉设置")):
+            if action_rem in ("打开控制中心", "控制中心", "快捷设置", "下拉设置", "下拉控制中心"):
                 return [(target_id, "quick_settings", {})]
-            if any(w in lower for w in ("通知栏", "下拉通知", "看通知")):
+            if action_rem in ("打开通知栏", "通知栏", "下拉通知", "下拉通知栏", "看通知"):
                 return [(target_id, "notifications", {})]
-            if any(w in lower for w in ("关闭当前应用", "关掉当前应用", "退出当前应用", "强停当前应用", "杀掉当前应用")):
+            if action_rem in ("关闭当前应用", "关掉当前应用", "退出当前应用", "强停当前应用", "杀掉当前应用"):
                 return [(target_id, "close_app", {})]
-            m_close_app = re.search(
-                r"(?:关闭|关掉|退出|强停|杀掉)\s*(?P<app>[A-Za-z0-9_.\-\u4e00-\u9fff]{2,20}?)(?:应用|软件|app)?$",
-                raw_clause.strip(),
+            raw_rem = re.sub(r"[\s，,。!！?？、~～]+$", "", raw_clause.strip())
+            if is_explicit_target:
+                for al in target_aliases:
+                    if raw_rem.lower().startswith(al):
+                        raw_rem = raw_rem[len(al) :].lstrip(" 的上里把帮我请麻烦先现在直接")
+                        break
+            raw_rem = re.sub(r"^(?:请|帮我|帮|麻烦|把|先|现在|直接)+\s*", "", raw_rem)
+            m_close_app = re.fullmatch(
+                r"(?:关闭|关掉|退出|强停|杀掉)\s*(?P<app>[A-Za-z0-9_.\-\u4e00-\u9fff]{2,20}?)(?:应用|软件|app)?",
+                raw_rem,
+                flags=re.I,
             )
             if m_close_app:
                 c_app = m_close_app.group("app").strip()
-                if c_app and not any(x in c_app.lower() for x in ("屏幕", "手机", "电脑", "投屏", "镜像", "通知栏", "控制中心", "电源", "声音", "静音")):
+                if (
+                    c_app
+                    and "的" not in c_app
+                    and not any(x in c_app.lower() for x in ("屏幕", "手机", "电脑", "投屏", "镜像", "通知栏", "控制中心", "电源", "声音", "静音", "通知"))
+                ):
                     return [(target_id, "close_app", {"app": c_app})]
 
         # 4. Open app (extract from raw_clause after 打开/启动 to preserve case/spaces and package dots)
@@ -1840,7 +1871,9 @@ class HomeDevicesController:
             return [(target_id, "battery", {})]
         if ("截图" in lower or "截屏" in lower) and not is_iphone:
             return [(target_id, "screenshot", {})]
-        if any(w in lower for w in ("当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")):
+        if any(w in lower for w in ("当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")) and not re.search(
+            r"(?:关闭|关掉|退出|强停|杀掉|打开|开启|启动|删除|通知|权限|设置)", lower
+        ):
             return [(target_id, "current_app" if is_phone else "frontmost", {})]
 
         # 6. Volume & media
@@ -1902,7 +1935,7 @@ class HomeDevicesController:
             return [(target_id, "spotlight", {})]
         if any(w in lower for w in ("解锁", "亮屏上滑")):
             return [(target_id, "unlock_wake" if is_phone else "screen_on", {})]
-        if is_phone and not is_iphone and any(w in lower for w in ("双击点赞", "双击屏幕", "点赞", "双击")):
+        if is_phone and not is_iphone and action_rem in ("双击点赞", "双击屏幕", "点赞", "点个赞", "给个赞", "双击"):
             return [(target_id, "double_tap", {})]
         if any(w in lower for w in ("下滑", "往下滑", "向下滑", "下一页", "下翻", "往下翻", "下一集", "下一个视频", "下一个", "换一个", "跳过广告")):
             return [(target_id, "scroll_down", {})]
@@ -1932,12 +1965,27 @@ class HomeDevicesController:
         if is_phone and any(w in lower for w in ("切换导航", "方向键模式", "滑动模式")):
             return [(target_id, "toggle_nav", {})]
 
+        rem_without_target = lower
+        if is_explicit_target:
+            for al in target_aliases:
+                if al in rem_without_target:
+                    rem_without_target = rem_without_target.replace(al, "", 1)
+                    break
+        rem_without_target = re.sub(r"^(?:把|帮我|帮|请|麻烦|先|现在|直接)+", "", rem_without_target)
+        rem_without_target = re.sub(r"(?:一下|吧)$", "", rem_without_target)
+
         on_off = self._detect_on_off(lower)
-        if on_off == "off" and any(w in lower for w in ("锁屏", "息屏", "熄屏", "关屏", "休眠", "待机", "关闭", "关掉")):
+        if on_off == "off" and (
+            any(w in rem_without_target for w in ("锁屏", "息屏", "熄屏", "关屏", "休眠", "待机"))
+            or rem_without_target in ("关闭", "关掉", "关了", "关机", "关闭屏幕", "关掉屏幕", "关闭镜像", "关掉镜像")
+        ):
             if is_iphone:
                 return [(target_id, "close", {})]
             return [(target_id, "sleep" if is_phone else "screen_off", {})]
-        if on_off == "on" and any(w in lower for w in ("亮屏", "唤醒", "开屏", "开机", "打开")):
+        if on_off == "on" and (
+            any(w in rem_without_target for w in ("亮屏", "唤醒", "开屏", "开机"))
+            or rem_without_target in ("打开", "开启", "打开屏幕", "打开镜像")
+        ):
             if is_iphone:
                 return [(target_id, "open", {})]
             return [(target_id, "wake" if is_phone else "screen_on", {})]
@@ -2185,9 +2233,9 @@ class HomeDevicesController:
             for w in ("电量", "还有多少电", "多少电", "当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用", "设备状态", "设备在线")
         )
         if re.search(
-            r"(?:怎么|如何|为什么|为何|什么意思|原理|教程|实现|请解释|解释一下|什么是|区别|哪个好|代码示例|请别|不可以|不能|不要|不需要|不用|先别|千万别)",
+            r"(?:怎么|如何|为什么|为何|什么意思|原理|教程|实现|请解释|解释一下|什么是|区别|哪个好|代码示例|会不会|能否|是否|请别|不可以|不能|不要|不需要|不用|先别|千万别)",
             cleaned_l,
-        ) or re.search(r"(?<![特分告识区])别(?=[开关打调升降低切退锁息亮截点滑回进停静换设按发播暂])", cleaned_l):
+        ) or re.search(r"(?<![特分告识区])别(?=[开关打调升降低切退锁息亮截点滑回进停静换设按发播暂双赞取])", cleaned_l):
             return True
         if (
             raw_stripped.endswith(("?", "？"))

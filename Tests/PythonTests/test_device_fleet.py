@@ -2718,7 +2718,7 @@ class DeviceFleetTests(unittest.TestCase):
                 '</hierarchy>'
             ]
             fail_restore_box = [False]
-            fail_cat_box = [False]
+            fail_dump_rc_box = [0]
 
             def fake_run(argv: list[str], **_kwargs):
                 calls.append(list(argv))
@@ -2732,11 +2732,9 @@ class DeviceFleetTests(unittest.TestCase):
                     return _ok("128\n")
                 if "dumpsys" in argv and "activities" in argv:
                     return _ok("mResumedActivity: ActivityRecord{abc u0 com.phoenix.read/com.dragon.read.component.shortvideo.impl.ShortSeriesActivity t1}\n")
-                if "uiautomator" in argv and "dump" in argv:
-                    return _ok(f"UI hierchary dumped to: {argv[-1]}\n")
-                if "cat" in argv and any("/sdcard/vr_tap_" in a for a in argv):
-                    if fail_cat_box[0]:
-                        raise subprocess.TimeoutExpired(argv, 4.0)
+                if len(argv) >= 5 and argv[3] == "shell" and "/data/local/tmp/vr_tap_" in argv[4]:
+                    if fail_dump_rc_box[0]:
+                        return _ok(xml_dump_box[0], returncode=fail_dump_rc_box[0])
                     return _ok(xml_dump_box[0])
                 if "am" in argv and "start" in argv and fail_restore_box[0]:
                     raise subprocess.TimeoutExpired(argv, 4.0)
@@ -2752,6 +2750,8 @@ class DeviceFleetTests(unittest.TestCase):
             self.assertEqual(ctrl.parse_voice_commands("手机下一集"), [("android_primary", "scroll_down", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机上一集"), [("android_primary", "scroll_up", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机点赞"), [("android_primary", "double_tap", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机别双击"), [])
+            self.assertEqual(ctrl.parse_voice_commands("手机取消点赞"), [])
             self.assertEqual(ctrl.parse_voice_commands("手机点一下选集"), [("android_primary", "tap_text", {"text": "选集"})])
             self.assertEqual(ctrl.parse_voice_commands("手机点击确认"), [("android_primary", "tap_text", {"text": "确认"})])
             self.assertEqual(ctrl.parse_voice_commands("手机确认"), [("android_primary", "ok", {})])
@@ -2761,8 +2761,10 @@ class DeviceFleetTests(unittest.TestCase):
             self.assertEqual(ctrl.parse_voice_commands("手机调亮一点"), [("android_primary", "brightness_up", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用"), [("android_primary", "close_app", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机关闭微信应用"), [("android_primary", "close_app", {"app": "微信"})])
-            # Questions containing action verbs must NEVER execute force-stop; read-only status questions still match.
+            # Questions and settings phrases must NEVER execute force-stop; read-only status questions still match.
             self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用吗？"), [])
+            self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用会不会丢数据"), [])
+            self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用的通知"), [])
             self.assertEqual(ctrl.parse_voice_commands("手机当前应用是什么？"), [("android_primary", "current_app", {})])
             self.assertEqual(ctrl.parse_voice_commands("查看设备状态"), [("system", "status", {})])
             self.assertEqual(ctrl.parse_voice_commands("设备在线吗？"), [("system", "status", {})])
@@ -2774,38 +2776,42 @@ class DeviceFleetTests(unittest.TestCase):
             self.assertTrue(any("media" in c and "--set" in c for c in calls))
             self.assertFalse(any("keyevent" in c for c in calls))
 
-            # tap_text resolves unique clickable UI node center (200, 300), uses unique dump path, and always cleans up
+            # tap_text uses atomic /data/local/tmp dump with trap + verified rm, and resolves clickable node (200, 300)
             calls.clear()
             r_tap = ctrl.execute_action("android_primary", "tap_text", text="选集")
             self.assertTrue(r_tap["ok"])
             self.assertTrue(any("tap" in c and "200" in c and "300" in c for c in calls))
-            dump_paths = [c[-1] for c in calls if "uiautomator" in c and "dump" in c]
-            self.assertEqual(len(dump_paths), 1)
-            self.assertTrue(dump_paths[0].startswith("/sdcard/vr_tap_"))
-            self.assertTrue(any("rm" in c and dump_paths[0] in c for c in calls))
+            shell_dumps = [c[4] for c in calls if len(c) >= 5 and c[3] == "shell" and "/data/local/tmp/vr_tap_" in c[4]]
+            self.assertEqual(len(shell_dumps), 1)
+            self.assertIn("trap cleanup EXIT HUP INT TERM", shell_dumps[0])
+            self.assertNotIn("/sdcard/", shell_dumps[0])
 
-            # tap_text rejects ambiguous partial matches & disabled/non-actionable nodes
+            # tap_text rejects ambiguous matches, disabled nodes, focusable-only labels, and nodes without clickable=true
             xml_dump_box[0] = (
                 '<hierarchy rotation="0">'
                 '<node text="确认删除" clickable="true" enabled="true" bounds="[100,200][300,400]" />'
                 '<node text="确认付款" clickable="true" enabled="true" bounds="[400,200][600,400]" />'
                 '<node text="灰色按钮" clickable="true" enabled="false" bounds="[100,500][300,600]" />'
+                '<node text="纯标题" clickable="false" focusable="true" enabled="true" bounds="[100,700][300,800]" />'
+                '<node text="无属性节点" enabled="true" bounds="[100,900][300,1000]" />'
                 '</hierarchy>'
             )
-            with self.assertRaises(home_devices.DeviceError):
-                ctrl.execute_action("android_primary", "tap_text", text="确认")
-            with self.assertRaises(home_devices.DeviceError):
-                ctrl.execute_action("android_primary", "tap_text", text="灰色按钮")
+            for bad_label in ("确认", "灰色按钮", "纯标题", "无属性节点"):
+                with self.assertRaises(home_devices.DeviceError, msg=bad_label):
+                    ctrl.execute_action("android_primary", "tap_text", text=bad_label)
 
-            # tap_text cleans up unique dump file even if reading fails with timeout
+            # tap_text aborts without tapping if remote cleanup returns exit 4
             calls.clear()
-            fail_cat_box[0] = True
+            xml_dump_box[0] = (
+                '<hierarchy rotation="0">'
+                '<node text="选集" clickable="true" enabled="true" bounds="[100,200][300,400]" />'
+                '</hierarchy>'
+            )
+            fail_dump_rc_box[0] = 4
             with self.assertRaises(home_devices.DeviceError):
                 ctrl.execute_action("android_primary", "tap_text", text="选集")
-            fail_cat_box[0] = False
-            dump_paths_err = [c[-1] for c in calls if "uiautomator" in c and "dump" in c]
-            self.assertEqual(len(dump_paths_err), 1)
-            self.assertTrue(any("rm" in c and dump_paths_err[0] in c for c in calls))
+            fail_dump_rc_box[0] = 0
+            self.assertFalse(any("tap" in c for c in calls))
 
             # double_tap taps center twice
             calls.clear()
