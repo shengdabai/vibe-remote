@@ -913,6 +913,31 @@ class HomeDevicesController:
             "sweep_text": sweep_node.attrib.get("text", "").strip() if sweep_node is not None else "",
         }
 
+    def _capture_ir_bridge_foreground_component(self, serial: str) -> str | None:
+        code, act_out = self._cmd([ADB_BIN, "-s", serial, "shell", "dumpsys", "activity", "activities"], timeout=4.0)
+        if code != 0:
+            return None
+        m = re.search(r"ResumedActivity:.*?u\d+\s+([A-Za-z0-9._]+)/([A-Za-z0-9._$]+)", act_out)
+        if not m:
+            return None
+        pkg, act = m.group(1), m.group(2)
+        if pkg in ("com.duokan.phone.remotecontroller", "com.huawei.android.launcher", "com.android.systemui"):
+            return None
+        return f"{pkg}/{act}"
+
+    def _restore_ir_bridge_foreground_component(self, serial: str, component: str | None) -> bool:
+        if not component:
+            return False
+        try:
+            self.sleep(0.25)
+            code, _ = self._cmd(
+                [ADB_BIN, "-s", serial, "shell", "am", "start", "-f", "0x10020000", "-n", component],
+                timeout=4.0,
+            )
+            return code == 0
+        except DeviceError:
+            return False
+
     def _miremote_control_ac(
         self,
         ac_cfg: dict[str, Any],
@@ -931,96 +956,101 @@ class HomeDevicesController:
                 if self._fast_tap_cached_miremote(remote_name, button_id=fast_btn, activity_hint="ACRCActivity"):
                     verb = "升温 +1°C" if op == "temp_up" else "降温 -1°C"
                     return {"ok": True, "speech": f"❄️ {dev_name}：{verb}", "state": {"power": True}}
-            serial, root = self._open_miremote_panel(remote_name, expected_button_id="ac_command_power")
-            ui = self._read_ac_ui_state(root)
-
-            if op == "toggle":
-                if not self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.45):
-                    raise DeviceError(f"{dev_name} 电源按钮未响应")
-                root = self._adb_miremote_dump(serial)
+            prev_serial = self._android_serial_required()
+            prev_component = self._capture_ir_bridge_foreground_component(prev_serial)
+            try:
+                serial, root = self._open_miremote_panel(remote_name, expected_button_id="ac_command_power")
                 ui = self._read_ac_ui_state(root)
+
+                if op == "toggle":
+                    if not self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.45):
+                        raise DeviceError(f"{dev_name} 电源按钮未响应")
+                    root = self._adb_miremote_dump(serial)
+                    ui = self._read_ac_ui_state(root)
+                    if not ui["power"]:
+                        return {"ok": True, "speech": f"❄️ {dev_name}：已关机", "state": ui}
+                    return {
+                        "ok": True,
+                        "speech": f"❄️ {dev_name}：已开机（{ui['mode_text'] or '制冷'} {ui['temp'] or 26}°C）",
+                        "state": ui,
+                    }
+
+                if op == "off":
+                    if ui["power"]:
+                        self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
+                    else:
+                        self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
+                        self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
+                    return {"ok": True, "speech": f"❄️ {dev_name}：已关机", "state": {"power": False}}
+
                 if not ui["power"]:
-                    return {"ok": True, "speech": f"❄️ {dev_name}：已关机", "state": ui}
-                return {
-                    "ok": True,
-                    "speech": f"❄️ {dev_name}：已开机（{ui['mode_text'] or '制冷'} {ui['temp'] or 26}°C）",
-                    "state": ui,
-                }
-
-            if op == "off":
-                if ui["power"]:
-                    self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
-                else:
-                    self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
-                    self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.35)
-                return {"ok": True, "speech": f"❄️ {dev_name}：已关机", "state": {"power": False}}
-
-            if not ui["power"]:
-                if not self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.45):
-                    raise DeviceError(f"{dev_name} 开机失败")
-                root = self._adb_miremote_dump(serial)
-                ui = self._read_ac_ui_state(root)
-
-            if mode is not None:
-                want_label = _mode_label(mode)
-                for _ in range(5):
-                    if ui["mode_text"] == want_label:
-                        break
-                    if not self._tap_ui_node(serial, root, resource_id="ac_command_model", wait_after=0.30):
-                        break
+                    if not self._tap_ui_node(serial, root, resource_id="ac_command_power", wait_after=0.45):
+                        raise DeviceError(f"{dev_name} 开机失败")
                     root = self._adb_miremote_dump(serial)
                     ui = self._read_ac_ui_state(root)
 
-            if op == "temp_up":
-                self._tap_ui_node(serial, root, resource_id="ac_command_heat_up", wait_after=0.25)
-                root = self._adb_miremote_dump(serial)
-                ui = self._read_ac_ui_state(root)
-            elif op == "temp_down":
-                self._tap_ui_node(serial, root, resource_id="ac_command_heat_down", wait_after=0.25)
-                root = self._adb_miremote_dump(serial)
-                ui = self._read_ac_ui_state(root)
-            elif temp is not None:
-                cur_t = ui["temp"]
-                if cur_t is not None:
-                    delta = max(-16, min(16, int(temp) - cur_t))
-                    btn_id = "ac_command_heat_up" if delta > 0 else "ac_command_heat_down"
-                    for _ in range(abs(delta)):
-                        self._tap_ui_node(serial, root, resource_id=btn_id, wait_after=0.14)
-                    if delta != 0:
-                        self.sleep(0.20)
-                        root = self._adb_miremote_dump(serial)
-                        ui = self._read_ac_ui_state(root)
-
-            if fan is not None:
-                fan_map = {"auto": "自动", "low": "低", "medium": "中", "high": "高"}
-                if fan == "cycle" or fan not in fan_map:
-                    self._tap_ui_node(serial, root, resource_id="ac_command_wind_speed", wait_after=0.30)
-                    root = self._adb_miremote_dump(serial)
-                    ui = self._read_ac_ui_state(root)
-                else:
-                    want_fan = fan_map[fan]
-                    for _ in range(4):
-                        if want_fan in ui["fan_text"]:
+                if mode is not None:
+                    want_label = _mode_label(mode)
+                    for _ in range(5):
+                        if ui["mode_text"] == want_label:
                             break
-                        if not self._tap_ui_node(serial, root, resource_id="ac_command_wind_speed", wait_after=0.30):
+                        if not self._tap_ui_node(serial, root, resource_id="ac_command_model", wait_after=0.30):
                             break
                         root = self._adb_miremote_dump(serial)
                         ui = self._read_ac_ui_state(root)
 
-            if swing is not None:
-                if swing == "direct":
-                    self._tap_ui_node(serial, root, resource_id="ac_command_wind_direct", wait_after=0.30)
-                elif swing == "off":
-                    if any(k in ui["sweep_text"] for k in ("扫风", "上下", "左右")):
+                if op == "temp_up":
+                    self._tap_ui_node(serial, root, resource_id="ac_command_heat_up", wait_after=0.25)
+                    root = self._adb_miremote_dump(serial)
+                    ui = self._read_ac_ui_state(root)
+                elif op == "temp_down":
+                    self._tap_ui_node(serial, root, resource_id="ac_command_heat_down", wait_after=0.25)
+                    root = self._adb_miremote_dump(serial)
+                    ui = self._read_ac_ui_state(root)
+                elif temp is not None:
+                    cur_t = ui["temp"]
+                    if cur_t is not None:
+                        delta = max(-16, min(16, int(temp) - cur_t))
+                        btn_id = "ac_command_heat_up" if delta > 0 else "ac_command_heat_down"
+                        for _ in range(abs(delta)):
+                            self._tap_ui_node(serial, root, resource_id=btn_id, wait_after=0.14)
+                        if delta != 0:
+                            self.sleep(0.20)
+                            root = self._adb_miremote_dump(serial)
+                            ui = self._read_ac_ui_state(root)
+
+                if fan is not None:
+                    fan_map = {"auto": "自动", "low": "低", "medium": "中", "high": "高"}
+                    if fan == "cycle" or fan not in fan_map:
+                        self._tap_ui_node(serial, root, resource_id="ac_command_wind_speed", wait_after=0.30)
+                        root = self._adb_miremote_dump(serial)
+                        ui = self._read_ac_ui_state(root)
+                    else:
+                        want_fan = fan_map[fan]
+                        for _ in range(4):
+                            if want_fan in ui["fan_text"]:
+                                break
+                            if not self._tap_ui_node(serial, root, resource_id="ac_command_wind_speed", wait_after=0.30):
+                                break
+                            root = self._adb_miremote_dump(serial)
+                            ui = self._read_ac_ui_state(root)
+
+                if swing is not None:
+                    if swing == "direct":
+                        self._tap_ui_node(serial, root, resource_id="ac_command_wind_direct", wait_after=0.30)
+                    elif swing == "off":
+                        if any(k in ui["sweep_text"] for k in ("扫风", "上下", "左右")):
+                            self._tap_ui_node(serial, root, resource_id="ac_command_sweep_wind", wait_after=0.30)
+                    else:
                         self._tap_ui_node(serial, root, resource_id="ac_command_sweep_wind", wait_after=0.30)
-                else:
-                    self._tap_ui_node(serial, root, resource_id="ac_command_sweep_wind", wait_after=0.30)
-                root = self._adb_miremote_dump(serial)
-                ui = self._read_ac_ui_state(root)
+                    root = self._adb_miremote_dump(serial)
+                    ui = self._read_ac_ui_state(root)
 
-            parts = [p for p in [ui["mode_text"], f"{ui['temp']}°C" if ui["temp"] else "", ui["fan_text"], ui["sweep_text"]] if p]
-            summary = " · ".join(parts) if parts else "已调节"
-            return {"ok": True, "speech": f"❄️ {dev_name}：{summary}", "state": ui}
+                parts = [p for p in [ui["mode_text"], f"{ui['temp']}°C" if ui["temp"] else "", ui["fan_text"], ui["sweep_text"]] if p]
+                summary = " · ".join(parts) if parts else "已调节"
+                return {"ok": True, "speech": f"❄️ {dev_name}：{summary}", "state": ui}
+            finally:
+                self._restore_ir_bridge_foreground_component(prev_serial, prev_component)
 
     def _miremote_control_tv(self, remote_name: str, op: str) -> dict[str, Any]:
         btn_map = {
@@ -1047,11 +1077,16 @@ class HomeDevicesController:
         with self._adb_lock():
             if repeat == 1 and self._fast_tap_cached_miremote(remote_name, button_id=btn_id, activity_hint="TVStbActivity"):
                 return {"ok": True, "speech": f"📺 {speech}（万能遥控）"}
-            serial, root = self._open_miremote_panel(remote_name, expected_button_id="btn_power")
-            for _ in range(repeat):
-                if not self._tap_ui_node(serial, root, resource_id=btn_id, wait_after=0.18):
-                    raise DeviceError(f"电视遥控未找到按钮：{btn_id}")
-            return {"ok": True, "speech": f"📺 {speech}（万能遥控）"}
+            prev_serial = self._android_serial_required()
+            prev_component = self._capture_ir_bridge_foreground_component(prev_serial)
+            try:
+                serial, root = self._open_miremote_panel(remote_name, expected_button_id="btn_power")
+                for _ in range(repeat):
+                    if not self._tap_ui_node(serial, root, resource_id=btn_id, wait_after=0.18):
+                        raise DeviceError(f"电视遥控未找到按钮：{btn_id}")
+                return {"ok": True, "speech": f"📺 {speech}（万能遥控）"}
+            finally:
+                self._restore_ir_bridge_foreground_component(prev_serial, prev_component)
 
     # --- Smart TV (ADB + Android Mi Remote + Android IR) ---
 
@@ -1537,6 +1572,21 @@ class HomeDevicesController:
     ) -> dict[str, Any]:
         if target == "__local_betterdisplay__":
             return self._handle_local_betterdisplay_volume(op, output_name=text)
+        if target == "system" and op == "status":
+            st = self.status()
+            parts: list[str] = []
+            for cid, cinfo in (st.get("computers") or {}).items():
+                cname = str(cinfo.get("name") or cid)
+                parts.append(f"{cname}{'在线' if cinfo.get('online') else '离线'}")
+            for pid, pinfo in (st.get("phones") or {}).items():
+                pname = str(pinfo.get("name") or pid)
+                if pinfo.get("online"):
+                    batt = f" {pinfo['battery']}%" if pinfo.get("battery") is not None else ""
+                    parts.append(f"{pname}在线{batt}")
+                else:
+                    parts.append(f"{pname}离线")
+            summary = "，".join(parts) if parts else "暂无已配置设备"
+            return {"ok": True, "speech": f"设备状态：{summary}。", "status": st}
         if target == "control_target":
             if op != "switch":
                 raise DeviceError(f"不支持目标操作：{op}")
@@ -1750,11 +1800,61 @@ class HomeDevicesController:
                 op_name = "shortcut" if is_iphone else "run_shortcut"
                 return [(target_id, op_name, {"app": sc_name})]
 
+        target_cfg = phones.get(target_id) or computers.get(target_id) or {}
+        target_aliases = sorted(
+            [
+                re.sub(r"\s+", "", str(a)).lower()
+                for a in ([target_cfg.get("name") or ""] + list(target_cfg.get("aliases") or []))
+                if str(a or "").strip()
+            ],
+            key=len,
+            reverse=True,
+        )
+        action_rem = lower
+        if is_explicit_target:
+            for al in target_aliases:
+                if action_rem.startswith(al):
+                    action_rem = action_rem[len(al) :]
+                    break
+        action_rem = re.sub(r"^(?:的|上|里|里面|把|帮我|帮|请|麻烦|先|现在|直接)+", "", action_rem)
+        action_rem = re.sub(r"(?:一下|吧)$", "", action_rem)
+
+        # 3b. Android status bar panels & safe close_app (strictly anchored on action remainder)
+        if is_phone and not is_iphone:
+            if action_rem in ("收起通知栏", "关闭通知栏", "关掉通知栏", "收起控制中心", "关闭控制中心"):
+                return [(target_id, "collapse_panels", {})]
+            if action_rem in ("打开控制中心", "控制中心", "快捷设置", "下拉设置", "下拉控制中心"):
+                return [(target_id, "quick_settings", {})]
+            if action_rem in ("打开通知栏", "通知栏", "下拉通知", "下拉通知栏", "看通知"):
+                return [(target_id, "notifications", {})]
+            if action_rem in ("关闭当前应用", "关掉当前应用", "退出当前应用", "强停当前应用", "杀掉当前应用"):
+                return [(target_id, "close_app", {})]
+            raw_rem = re.sub(r"[\s，,。!！?？、~～]+$", "", raw_clause.strip())
+            if is_explicit_target:
+                for al in target_aliases:
+                    if raw_rem.lower().startswith(al):
+                        raw_rem = raw_rem[len(al) :].lstrip(" 的上里把帮我请麻烦先现在直接")
+                        break
+            raw_rem = re.sub(r"^(?:请|帮我|帮|麻烦|把|先|现在|直接)+\s*", "", raw_rem)
+            m_close_app = re.fullmatch(
+                r"(?:关闭|关掉|退出|强停|杀掉)\s*(?P<app>[A-Za-z0-9_.\-\u4e00-\u9fff]{2,20}?)(?:应用|软件|app)?",
+                raw_rem,
+                flags=re.I,
+            )
+            if m_close_app:
+                c_app = m_close_app.group("app").strip()
+                if (
+                    c_app
+                    and "的" not in c_app
+                    and not any(x in c_app.lower() for x in ("屏幕", "手机", "电脑", "投屏", "镜像", "通知栏", "控制中心", "电源", "声音", "静音", "通知"))
+                ):
+                    return [(target_id, "close_app", {"app": c_app})]
+
         # 4. Open app (extract from raw_clause after 打开/启动 to preserve case/spaces and package dots)
         m_app = re.search(r"(?:打开|启动|进入)\s*(?P<app>[A-Za-z0-9_.\-\u4e00-\u9fff]+(?:\s+[A-Za-z0-9_.\-\u4e00-\u9fff]+)?)", raw_clause.strip())
         if m_app:
             app_name = m_app.group("app").strip()
-            if app_name and not any(x in app_name.lower() for x in ("屏幕", "电脑", "手机", "亮屏", "遥控", "镜像", "投屏", "扫描", "扫风", "模式")):
+            if app_name and not any(x in app_name.lower() for x in ("屏幕", "电脑", "手机", "亮屏", "遥控", "镜像", "投屏", "扫描", "扫风", "模式", "通知栏", "控制中心")):
                 if is_explicit_target:
                     for cand in (
                         [str((phones.get(target_id) or computers.get(target_id) or {}).get("name") or "")]
@@ -1771,7 +1871,9 @@ class HomeDevicesController:
             return [(target_id, "battery", {})]
         if ("截图" in lower or "截屏" in lower) and not is_iphone:
             return [(target_id, "screenshot", {})]
-        if any(w in lower for w in ("当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")):
+        if any(w in lower for w in ("当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")) and not re.search(
+            r"(?:关闭|关掉|退出|强停|杀掉|打开|开启|启动|删除|通知|权限|设置)", lower
+        ):
             return [(target_id, "current_app" if is_phone else "frontmost", {})]
 
         # 6. Volume & media
@@ -1798,6 +1900,21 @@ class HomeDevicesController:
         if any(w in lower for w in ("上一首", "上首歌")):
             return [(target_id, "prev", {})]
 
+        # 6b. Android screen brightness
+        if is_phone and not is_iphone and ("亮度" in lower or "调亮" in lower or "调暗" in lower):
+            b_m = re.search(
+                r"亮度.*?(?:调到|调成|设为|到)?(?<![.\d])(?P<lvl>\d{1,3}|一百|[一二两三四五六七八九]?十[一二三四五六七八九]?)(?![.\d])[%％]?",
+                lower,
+            )
+            if b_m and not any(w in lower for w in ("高一点", "亮一点", "低一点", "暗一点", "加", "减")):
+                lvl = parse_spoken_int(b_m.group("lvl"))
+                if lvl is not None and 0 <= lvl <= 100:
+                    return [(target_id, "brightness", {"value": lvl})]
+            if any(w in lower for w in ("调亮", "亮一点", "高一点", "调高", "变亮", "亮些")):
+                return [(target_id, "brightness_up", {})]
+            if any(w in lower for w in ("调暗", "暗一点", "低一点", "调低", "变暗", "暗些")):
+                return [(target_id, "brightness_down", {})]
+
         # 7. Mac window actions
         if not is_phone:
             if "左屏" in lower:
@@ -1818,27 +1935,60 @@ class HomeDevicesController:
             return [(target_id, "spotlight", {})]
         if any(w in lower for w in ("解锁", "亮屏上滑")):
             return [(target_id, "unlock_wake" if is_phone else "screen_on", {})]
-        if any(w in lower for w in ("下滑", "往下滑", "向下滑", "下一页", "下翻", "往下翻")):
+        if is_phone and not is_iphone and action_rem in ("双击点赞", "双击屏幕", "点赞", "点个赞", "给个赞", "双击"):
+            return [(target_id, "double_tap", {})]
+        if any(w in lower for w in ("下滑", "往下滑", "向下滑", "下一页", "下翻", "往下翻", "下一集", "下一个视频", "下一个", "换一个", "跳过广告")):
             return [(target_id, "scroll_down", {})]
-        if any(w in lower for w in ("上滑", "往上滑", "向上滑", "上一页", "上翻", "往上翻")):
+        if any(w in lower for w in ("上滑", "往上滑", "向上滑", "上一页", "上翻", "往上翻", "上一集", "上一个视频", "上一个")):
             return [(target_id, "scroll_up", {})]
         if any(w in lower for w in ("左滑", "向左滑", "往左滑")):
             return [(target_id, "swipe_left", {})]
         if any(w in lower for w in ("右滑", "向右滑", "往右滑")):
             return [(target_id, "swipe_right", {})]
+        if is_phone and not is_iphone:
+            m_tap_txt = re.search(
+                r"(?:点击|点一下|按下|按一下|帮我点|去点|点按钮|点那个)\s*[「《\"“]?(?P<label>[A-Za-z0-9\u4e00-\u9fff_+-]{1,20})[」》\"”]?",
+                raw_clause.strip(),
+            )
+            if m_tap_txt:
+                lbl = m_tap_txt.group("label").strip()
+                if lbl and lbl not in ("屏幕", "屏幕中心", "中心", "一下", "赞", "播放", "暂停", "锁屏", "息屏", "亮屏"):
+                    return [(target_id, "tap_text", {"text": lbl})]
+        if any(w in lower for w in ("点击屏幕", "点一下屏幕", "点屏幕")):
+            return [(target_id, "tap", {})]
         if lower in ("返回", "回去", "退回", "上一级") or (is_explicit_target and "返回" in lower):
             return [(target_id, "back", {})]
-        if lower in ("确认", "确定", "点击", "点一下") or (is_explicit_target and any(w in lower for w in ("确认", "点击"))):
+        if lower in ("确认", "确定", "点击", "点一下") or (
+            is_explicit_target and (lower.endswith(("确认", "确定", "点击", "点一下")))
+        ):
             return [(target_id, "ok", {})]
         if is_phone and any(w in lower for w in ("切换导航", "方向键模式", "滑动模式")):
             return [(target_id, "toggle_nav", {})]
 
+        rem_without_target = lower
+        if is_explicit_target:
+            for al in target_aliases:
+                if al in rem_without_target:
+                    rem_without_target = rem_without_target.replace(al, "", 1)
+                    break
+        rem_without_target = re.sub(r"^(?:把|帮我|帮|请|麻烦|先|现在|直接|的)+", "", rem_without_target)
+        rem_without_target = re.sub(r"(?:一下|吧)$", "", rem_without_target)
+
         on_off = self._detect_on_off(lower)
-        if on_off == "off" and any(w in lower for w in ("锁屏", "息屏", "熄屏", "关屏", "休眠", "待机", "关闭", "关掉")):
+        if on_off == "off" and rem_without_target in (
+            "锁屏", "息屏", "熄屏", "关屏", "休眠", "待机",
+            "屏幕锁屏", "屏幕息屏", "屏幕熄屏", "屏幕关屏", "屏幕休眠", "屏幕待机", "屏幕关闭", "屏幕关掉",
+            "关闭", "关掉", "关了", "关机", "关闭屏幕", "关掉屏幕", "关闭镜像", "关掉镜像",
+            "把屏幕关掉", "把屏幕关闭", "把屏幕关了", "息屏锁屏", "熄屏锁屏",
+        ):
             if is_iphone:
                 return [(target_id, "close", {})]
             return [(target_id, "sleep" if is_phone else "screen_off", {})]
-        if on_off == "on" and any(w in lower for w in ("亮屏", "唤醒", "开屏", "开机", "打开")):
+        if on_off == "on" and rem_without_target in (
+            "亮屏", "唤醒", "开屏", "开机",
+            "屏幕亮屏", "屏幕唤醒", "屏幕开屏", "屏幕打开", "屏幕开启",
+            "打开", "开启", "打开屏幕", "开启屏幕", "打开镜像", "开启镜像", "唤醒屏幕", "点亮屏幕", "把屏幕打开",
+        ):
             if is_iphone:
                 return [(target_id, "open", {})]
             return [(target_id, "wake" if is_phone else "screen_on", {})]
@@ -2075,14 +2225,20 @@ class HomeDevicesController:
     def _is_question_or_negation(raw_text: str, normalized_lower: str) -> bool:
         raw_stripped = raw_text.strip()
         cleaned_l = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", raw_stripped).lower()
-        is_status_query = any(
+        has_mutating_verb = bool(
+            re.search(
+                r"(?:关闭|关掉|退出|强停|杀掉|打开|开启|启动|删除|锁屏|息屏|熄屏|关屏|休眠|点击|点一下|滑动|调大|调小|调亮|调暗|静音|播放|暂停|输入|打字)",
+                normalized_lower,
+            )
+        )
+        is_status_query = (not has_mutating_verb) and any(
             w in normalized_lower
-            for w in ("电量", "还有多少电", "多少电", "当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")
+            for w in ("电量", "还有多少电", "多少电", "当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用", "设备状态", "设备在线")
         )
         if re.search(
-            r"(?:怎么|如何|为什么|为何|什么意思|原理|教程|实现|请解释|解释一下|什么是|区别|哪个好|代码示例|请别|不可以|不能|不要|不需要|不用|先别|千万别)",
+            r"(?:怎么|如何|为什么|为何|什么意思|原理|教程|实现|请解释|解释一下|什么是|区别|哪个好|代码示例|会不会|能否|是否|请别|不可以|不能|不要|不需要|不用|先别|千万别)",
             cleaned_l,
-        ) or re.search(r"(?<![特分告识区])别(?=[开关打调升降低切退锁息亮截点滑回进停静换设按发播暂])", cleaned_l):
+        ) or re.search(r"(?<![特分告识区])别(?=[开关打调升降低切退锁息亮截点滑回进停静换设按发播暂双赞取])", cleaned_l):
             return True
         if (
             raw_stripped.endswith(("?", "？"))
@@ -2152,7 +2308,9 @@ class HomeDevicesController:
         if self._is_question_or_negation(effective_raw, lower):
             return []
 
-        # 0. Target-switching commands
+        # 0. Target-switching & status commands
+        if lower in ("设备状态", "查看设备状态", "检查设备状态", "全屋设备状态", "所有设备状态", "设备在线吗", "看下设备状态"):
+            return [("system", "status", {})]
         if any(w in lower for w in ("退出手机", "退出设备", "切回本机", "切回电脑", "回到本机", "回到电脑", "回本机", "切回localmac", "回到localmac")):
             return [("control_target", "switch", {"text": "local"})]
         if re.search(r"^(?:开始)?(?:控制|遥控|接管|切到|切换到|操作)", lower) and not any(w in lower for w in ("电视", "空调")):

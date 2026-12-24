@@ -441,10 +441,15 @@ final class GestureAndPolicyTests: XCTestCase {
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .ok, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.localMedia(.playPause)))
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .volumeUp, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.localMedia(.volumeUp)))
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .mute, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.localMedia(.mute)))
+        XCTAssertTrue(policy.handleGesture(.shortPress(button: .power, source: .iohid, generation: 1, holdDuration: 0.1)).effects.isEmpty)
+        policy.powerButtonControlsDevice = true
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .power, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
         policy.powerButtonControlsDevice = false
+        policy.allowPowerButtonFarFieldToggle = true
         XCTAssertTrue(policy.handleGesture(.shortPress(button: .power, source: .iohid, generation: 1, holdDuration: 0.1)).effects.contains(.homeVoiceToggleFarFieldPause))
+        policy.allowPowerButtonFarFieldToggle = false
         policy.powerButtonControlsDevice = true
+        now += 6.0
         let longPower = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 1))
         XCTAssertTrue(longPower.effects.contains(.deviceControl(command: "tv:power", title: "电视电源开关")))
         let backHome = policy.handleGesture(.shortPress(button: .back, source: .iohid, generation: 1, holdDuration: 0.1))

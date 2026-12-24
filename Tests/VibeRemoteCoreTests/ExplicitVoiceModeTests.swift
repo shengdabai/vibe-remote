@@ -154,7 +154,62 @@ final class ExplicitVoiceModeTests: XCTestCase {
         policy.qualificationTier = .native
         XCTAssertEqual(policy.handleGesture(press(.volumeUp)).effects, [.localMedia(.volumeUp)])
         XCTAssertEqual(policy.handleGesture(press(.mute)).effects, [.localMedia(.mute)])
-        XCTAssertTrue(policy.handleGesture(press(.power)).effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+        // Power button must never trigger IR/device control in dictation mode (anti-ghost guard).
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.isEmpty)
+        policy.powerButtonControlsDevice = true
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.isEmpty)
+        XCTAssertTrue(policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 1)).effects.isEmpty)
+    }
+
+    func testPowerButtonAntiGhostGuardDefaultOffAndCooldown() {
+        var now: TimeInterval = 500
+        let gestures = GestureStateMachine(clock: { now })
+        let policy = ActionPolicyEngine(clock: { now })
+        policy.qualificationTier = .native
+        policy.workMode = .homeVoice
+        // Default: powerButtonControlsDevice is false -> stray Power presses never trigger AC/TV IR.
+        XCTAssertFalse(policy.powerButtonControlsDevice)
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.isEmpty)
+        XCTAssertTrue(policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 1)).effects.isEmpty)
+
+        // When explicitly enabled in homeVoice mode, 5s anti-chatter cooldown prevents burst toggles.
+        policy.powerButtonControlsDevice = true
+        let first = policy.handleGesture(press(.power))
+        XCTAssertTrue(first.effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+        now += 1.0
+        let chatter = policy.handleGesture(press(.power))
+        XCTAssertFalse(chatter.effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+        now += 4.5
+        let afterCooldown = policy.handleGesture(press(.power))
+        XCTAssertTrue(afterCooldown.effects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+
+        // Holding Power past 0.80s triggers longPressTriggered and does NOT emit shortPress on release.
+        now += 6.0
+        for ev in gestures.applySnapshot([.power], source: .iohid) { _ = policy.handleGesture(ev) }
+        now += 0.85
+        let tickEvents = gestures.tick()
+        XCTAssertTrue(tickEvents.contains(where: { if case .longPressTriggered(button: .power, _, _, _) = $0 { return true }; return false }))
+        let tickEffects = tickEvents.flatMap { policy.handleGesture($0).effects }
+        XCTAssertTrue(tickEffects.contains(.deviceControl(command: "tv:power", title: "电视电源开关")))
+        now += 0.1
+        let releaseEffects = gestures.applySnapshot([], source: .iohid).flatMap { policy.handleGesture($0).effects }
+        XCTAssertFalse(releaseEffects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+
+        // External target selected: Power short press respects opt-in + cooldown, and long press never toggles TV.
+        _ = policy.setControlTarget(.device(id: "android_primary", name: "Primary Android", kind: "android"))
+        now += 6.0
+        policy.powerButtonControlsDevice = false
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.isEmpty)
+        XCTAssertTrue(policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 2)).effects.isEmpty)
+        policy.powerButtonControlsDevice = true
+        let extFirst = policy.handleGesture(press(.power))
+        XCTAssertTrue(extFirst.effects.contains(.deviceControl(command: "android_primary:power", title: "Primary Android 电源")))
+        now += 1.0
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.isEmpty)
+        now += 5.0
+        let extLong = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 2))
+        XCTAssertFalse(extLong.effects.contains(.deviceControl(command: "tv:power", title: "电视电源开关")))
+        XCTAssertTrue(extLong.effects.isEmpty)
     }
 
     func testLegacyProcessCheckExcludesSelfAndRejectsOldSeizers() {

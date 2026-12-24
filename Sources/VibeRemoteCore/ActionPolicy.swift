@@ -688,7 +688,9 @@ public final class ActionPolicyEngine {
     public var workMode: RemoteWorkMode = .auto
     public var homeVoiceAvailable: Bool = true
     public var deviceControlAvailable: Bool = true
-    public var powerButtonControlsDevice: Bool = true
+    public var powerButtonControlsDevice: Bool = false
+    public var allowPowerButtonFarFieldToggle: Bool = false
+    public var powerDeviceCooldownSeconds: TimeInterval = 5.0
     public var accessibilityTrusted: Bool = true
     public private(set) var preToolUseApprovalEnabled: Bool = true
     public var qualificationTier: QualificationTier = .notQualified
@@ -734,6 +736,16 @@ public final class ActionPolicyEngine {
     private var boundDirectConfirmDown: (target: TargetSnapshot, source: InputSourceKind, gestureGen: UInt64, appGen: UInt64, thresholdMet: Bool)?
     private var boundMuteVoiceStop: (source: InputSourceKind, gestureGen: UInt64)?
     private var tuiArrowBoundTarget: (bundleID: String, pid: Int32, windowID: UInt32?, boundElement: TargetSnapshot?)?
+    private var lastPowerDeviceTriggerAt: TimeInterval?
+
+    private func consumePowerDeviceCooldown() -> Bool {
+        let now = clock()
+        if let last = lastPowerDeviceTriggerAt, (now - last) < powerDeviceCooldownSeconds {
+            return false
+        }
+        lastPowerDeviceTriggerAt = now
+        return true
+    }
 
     private func setTuiArrowMode(_ enabled: Bool, expiresAt: TimeInterval? = nil, boundTarget: TargetSnapshot? = nil, bindElement: Bool = false) {
         if tuiArrowMode != enabled {
@@ -1946,6 +1958,9 @@ public final class ActionPolicyEngine {
             case .mute:
                 return PolicyResult(effects: [.deviceControl(command: "\(devID):mute", title: "\(devName) 静音")])
             case .power:
+                guard powerButtonControlsDevice, consumePowerDeviceCooldown() else {
+                    return PolicyResult()
+                }
                 return PolicyResult(effects: [.deviceControl(command: "\(devID):power", title: "\(devName) 电源")])
             default:
                 return PolicyResult()
@@ -1962,10 +1977,13 @@ public final class ActionPolicyEngine {
         case .volumeDown: return PolicyResult(effects: [.localMedia(.volumeDown)])
         case .mute: return PolicyResult(effects: [.localMedia(.mute)])
         case .power:
+            // Anti-ghost guard: Power never controls home devices during dictation mode or unless explicitly enabled.
+            guard workMode != .codingOnly else { return PolicyResult() }
             if deviceControlAvailable && powerButtonControlsDevice {
+                guard consumePowerDeviceCooldown() else { return PolicyResult() }
                 return PolicyResult(effects: [.deviceControl(command: "power:toggle", title: "电源开关")])
             }
-            guard homeVoiceAvailable else { return PolicyResult() }
+            guard allowPowerButtonFarFieldToggle, homeVoiceAvailable else { return PolicyResult() }
             return PolicyResult(effects: [.homeVoiceToggleFarFieldPause])
         default: break
         }
@@ -2143,7 +2161,14 @@ public final class ActionPolicyEngine {
 
         guard isLayerBAllowed(source: source) else { return PolicyResult() }
 
-        if button == .power && threshold >= 0.75 && deviceControlAvailable {
+        if button == .power && threshold >= 0.75 {
+            guard activeControlTarget == .localMac,
+                  workMode != .codingOnly,
+                  deviceControlAvailable,
+                  powerButtonControlsDevice,
+                  consumePowerDeviceCooldown() else {
+                return PolicyResult()
+            }
             return PolicyResult(effects: [
                 .invalidateActiveGestures,
                 .deviceControl(command: "tv:power", title: "电视电源开关")

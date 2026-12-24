@@ -98,7 +98,7 @@ public final class GestureStateMachine {
         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         longPressThresholdProvider: @escaping (RemoteButton) -> TimeInterval? = { button in
             switch button {
-            case .ok, .back, .mute, .input: return 0.80
+            case .ok, .back, .mute, .input, .power: return 0.80
             case .netflix: return 0.55
             default: return nil
             }

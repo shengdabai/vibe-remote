@@ -40,6 +40,7 @@ public final class VibeRemoteAppDelegate: NSObject,
     private static let strictSafetyPrefKey = "VibeRemoteStrictSafetyMode"
     private static let workModePrefKey = "VibeRemoteWorkMode"
     private static let dictationPolishPrefKey = "VibeRemoteDictationPolishEnabled"
+    private static let powerButtonControlsDevicePrefKey = "VibeRemotePowerButtonControlsDevice"
     private var dictationPolishEnabled: Bool = true
     private var activePolishSessionID: String?
     private var approvalHookModes: [String: String] = [:]
@@ -75,7 +76,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         policy.strictSafetyMode = envStrictSafety || savedStrictSafety
         policy.remoteLockGestureEnabled = envLockGesture || policy.strictSafetyMode
         policy.deviceControlAvailable = true
-        policy.powerButtonControlsDevice = true
+        let envPowerDevice = ProcessInfo.processInfo.environment["VIBE_REMOTE_POWER_BUTTON_CONTROLS_DEVICE"] == "1"
+        let savedPowerDevice = UserDefaults.standard.object(forKey: Self.powerButtonControlsDevicePrefKey) as? Bool ?? false
+        policy.powerButtonControlsDevice = envPowerDevice || savedPowerDevice
+        policy.allowPowerButtonFarFieldToggle = false
         let savedWorkModeRaw = UserDefaults.standard.string(forKey: Self.workModePrefKey)
         let initialWorkMode = RemoteWorkMode.explicitPreference(savedWorkModeRaw)
         policy.workMode = initialWorkMode
@@ -432,6 +436,13 @@ public final class VibeRemoteAppDelegate: NSObject,
         strictItem.target = self
         menu.addItem(strictItem)
 
+        let powerGuardTitle = policy.powerButtonControlsDevice
+            ? "✓ 允许 Power 键直控空调/电视（仅问答模式 · 5s 冷却）"
+            : "Power 键防误触已保护（点此开启直控空调/电视）"
+        let powerGuardItem = NSMenuItem(title: powerGuardTitle, action: #selector(togglePowerButtonControlsDevice), keyEquivalent: "")
+        powerGuardItem.target = self
+        menu.addItem(powerGuardItem)
+
         let logOptInTitle = policy.logRecoveryLayerBOptIn ? "✓ 已允许日志恢复批次控制交互按键" : "允许日志恢复批次控制交互按键"
         let logItem = NSMenuItem(title: logOptInTitle, action: #selector(toggleLogRecoveryOptIn), keyEquivalent: "")
         logItem.target = self
@@ -587,6 +598,16 @@ public final class VibeRemoteAppDelegate: NSObject,
             _ = policy.setArmed(true)
         }
         let toast = policy.strictSafetyMode ? "已开启安全限制模式（高危需长按 OK）" : "已关闭安全限制（家中免锁、单按 OK 直接批准）"
+        hud.refresh(policy: policy, toast: toast)
+        rebuildMenu()
+    }
+
+    @objc private func togglePowerButtonControlsDevice() {
+        policy.powerButtonControlsDevice.toggle()
+        UserDefaults.standard.set(policy.powerButtonControlsDevice, forKey: Self.powerButtonControlsDevicePrefKey)
+        let toast = policy.powerButtonControlsDevice
+            ? "已开启 Power 键直控空调/电视（仅问答模式有效，5 秒冷却防抖）"
+            : "🛡️ 已开启 Power 键防误触保护（空调/电视请用语音或长按 Input 面板）"
         hud.refresh(policy: policy, toast: toast)
         rebuildMenu()
     }
@@ -1671,10 +1692,10 @@ public final class VibeRemoteAppDelegate: NSObject,
         syncGestureRepeatEnabled()
         let events = gestureFSM.applySnapshot(buttons, source: .iohid, eventTimestamp: eventTimestamp)
         for ev in events {
-            if case .longPressTriggered(let btn, _, _, _) = ev, btn == .ok || btn == .back {
-                logEvent("hid gesture=\(btn.rawValue)_long overlay=\(policy.overlay == .none ? "none" : "modal") target=\(policy.currentTarget?.bundleID ?? "none")")
-            } else if case .shortPress(let btn, _, _, _) = ev, btn == .ok || btn == .back || btn == .netflix {
-                logEvent("hid gesture=\(btn.rawValue)_short overlay=\(policy.overlay == .none ? "none" : "modal") tui=\(policy.tuiArrowMode) target=\(policy.currentTarget?.bundleID ?? "none")")
+            if case .longPressTriggered(let btn, _, _, _) = ev, btn == .ok || btn == .back || btn == .power || btn == .input {
+                logEvent("hid gesture=\(btn.rawValue)_long overlay=\(policy.overlay == .none ? "none" : "modal") mode=\(policy.workMode.rawValue) target=\(policy.currentTarget?.bundleID ?? "none")")
+            } else if case .shortPress(let btn, _, _, _) = ev, btn == .ok || btn == .back || btn == .netflix || btn == .power || btn == .input {
+                logEvent("hid gesture=\(btn.rawValue)_short overlay=\(policy.overlay == .none ? "none" : "modal") mode=\(policy.workMode.rawValue) tui=\(policy.tuiArrowMode) target=\(policy.currentTarget?.bundleID ?? "none")")
             }
             handleGestureWithPin(ev)
         }
@@ -1804,6 +1825,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             "codex_available": codexVoice.isAvailable,
             "ai_backend": shouldUseCodexAsDefaultAI ? "codex" : "homevoice",
             "device_control_available": policy.deviceControlAvailable,
+            "power_button_controls_device": policy.powerButtonControlsDevice,
             "hid_seized": hidMonitor.isSeized,
             "hid_seize_requested": hidMonitor.isSeizeRequested,
             "ble_status": statusText,
