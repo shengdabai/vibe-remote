@@ -2707,6 +2707,92 @@ class DeviceFleetTests(unittest.TestCase):
         self.assertEqual(res["orcaUnreadablePaneSubmit"], {"pasted": True, "submitted": False, "reason": "focus_changed"})
         self.assertEqual(res["orcaUnreadablePaneEvents"], ["ks:v"])
 
+    def test_android_voice_enhancements_and_miremote_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            calls: list[list[str]] = []
+            xml_dump = (
+                '<hierarchy rotation="0">'
+                '<node text="选集" content-desc="" bounds="[100,200][300,400]" />'
+                '<node text="跳过" content-desc="" bounds="[800,100][1000,200]" />'
+                '</hierarchy>'
+            )
+
+            def fake_run(argv: list[str], **_kwargs):
+                calls.append(list(argv))
+                if argv[-1] == "devices":
+                    return _ok("List of devices attached\nSER-A\tdevice\n")
+                if "ro.product.model" in argv:
+                    return _ok("MODEL-A\n")
+                if "media" in argv and "--set" in argv:
+                    return _ok("[v] Connecting to AudioService\n[v] will set volume\n")
+                if "screen_brightness" in argv and "get" in argv:
+                    return _ok("128\n")
+                if "dumpsys" in argv and "activities" in argv:
+                    return _ok("mResumedActivity: ActivityRecord{abc u0 com.phoenix.read/com.dragon.read.component.shortvideo.impl.ShortSeriesActivity t1}\n")
+                if "cat" in argv and "/sdcard/vr_tap_dump.xml" in argv:
+                    return _ok(xml_dump)
+                return _ok("OK\n")
+
+            ctrl = self._make_ctrl(tmp, fake_run)
+            ctrl.config["phones"]["android_primary"]["aliases"].append("手机")
+            ctrl.config["phones"]["android_primary"]["apps"]["红果短剧"] = "com.phoenix.read"
+
+            # Natural phone aliases beat generic fallback while iPhone still wins by longest match
+            self.assertEqual(ctrl.parse_voice_commands("手机打开红果短剧"), [("android_primary", "open_app", {"app": "红果短剧"})])
+            self.assertEqual(ctrl.parse_voice_commands("苹果手机打开微信"), [("iphone", "open_app", {"app": "微信"})])
+            self.assertEqual(ctrl.parse_voice_commands("手机下一集"), [("android_primary", "scroll_down", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机上一集"), [("android_primary", "scroll_up", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机点赞"), [("android_primary", "double_tap", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机点一下选集"), [("android_primary", "tap_text", {"text": "选集"})])
+            self.assertEqual(ctrl.parse_voice_commands("手机打开通知栏"), [("android_primary", "notifications", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机收起通知栏"), [("android_primary", "collapse_panels", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机亮度调到 60"), [("android_primary", "brightness", {"value": 60})])
+            self.assertEqual(ctrl.parse_voice_commands("手机调亮一点"), [("android_primary", "brightness_up", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用"), [("android_primary", "close_app", {})])
+            self.assertEqual(ctrl.parse_voice_commands("查看设备状态"), [("system", "status", {})])
+
+            # Fast media volume uses single ADB call instead of 30 keyevents
+            calls.clear()
+            r_vol = ctrl.execute_action("android_primary", "set_volume", value=40)
+            self.assertTrue(r_vol["ok"])
+            self.assertTrue(any("media" in c and "--set" in c for c in calls))
+            self.assertFalse(any("keyevent" in c for c in calls))
+
+            # tap_text resolves UI node center (200, 300) and taps it
+            calls.clear()
+            r_tap = ctrl.execute_action("android_primary", "tap_text", text="选集")
+            self.assertTrue(r_tap["ok"])
+            self.assertTrue(any("tap" in c and "200" in c and "300" in c for c in calls))
+
+            # double_tap taps center twice
+            calls.clear()
+            r_dt = ctrl.execute_action("android_primary", "double_tap")
+            self.assertTrue(r_dt["ok"])
+            self.assertEqual(sum(1 for c in calls if "tap" in c), 2)
+
+            # Brightness set & relative increase
+            calls.clear()
+            r_b = ctrl.execute_action("android_primary", "brightness", value=50)
+            self.assertTrue(r_b["ok"])
+            self.assertTrue(any("screen_brightness" in c and "128" in c for c in calls))
+
+            # Safe close_app refuses protected packages and stops normal foreground app
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("android_primary", "close_app", app="com.android.systemui")
+            calls.clear()
+            r_close = ctrl.execute_action("android_primary", "close_app")
+            self.assertTrue(r_close["ok"])
+            self.assertTrue(any("force-stop" in c and "com.phoenix.read" in c for c in calls))
+
+            # MiRemote foreground capture & restore
+            ctrl.config["android_ir_serial"] = "SER-A"
+            comp = ctrl._capture_ir_bridge_foreground_component("SER-A")
+            self.assertEqual(comp, "com.phoenix.read/com.dragon.read.component.shortvideo.impl.ShortSeriesActivity")
+            calls.clear()
+            ctrl._restore_ir_bridge_foreground_component("SER-A", comp)
+            self.assertTrue(any("am" in c and "start" in c and comp in c for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

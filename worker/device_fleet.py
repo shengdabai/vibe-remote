@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
@@ -59,6 +60,17 @@ ANDROID_APP_ALIASES: dict[str, str] = {
     "抖音": "com.ss.android.ugc.aweme",
     "douyin": "com.ss.android.ugc.aweme",
     "tiktok": "com.zhiliaoapp.musically",
+    "红果短剧": "com.phoenix.read",
+    "红果免费短剧": "com.phoenix.read",
+    "红果": "com.phoenix.read",
+    "短剧": "com.phoenix.read",
+    "汽水音乐": "com.luna.music",
+    "汽水": "com.luna.music",
+    "豆包": "com.larus.nova",
+    "豆包ai": "com.larus.nova",
+    "豆包爱学": "com.larus.doubaom",
+    "蚂蚁健康": "com.antgroup.aijk.android",
+    "mixin": "one.mixin.messenger",
     "小红书": "com.xingin.xhs",
     "xhs": "com.xingin.xhs",
     "b站": "tv.danmaku.bili",
@@ -74,7 +86,22 @@ ANDROID_APP_ALIASES: dict[str, str] = {
     "图库": "com.android.gallery3d",
     "相册": "com.android.gallery3d",
     "浏览器": "com.android.browser",
+    "华为浏览器": "com.huawei.browser",
     "browser": "com.android.browser",
+    "备忘录": "com.example.android.notepad",
+    "记事本": "com.example.android.notepad",
+    "文件管理": "com.huawei.filemanager",
+    "时钟": "com.android.deskclock",
+    "闹钟": "com.android.deskclock",
+    "日历": "com.android.calendar",
+    "短信": "com.android.mms",
+    "信息": "com.android.mms",
+    "联系人": "com.android.contacts",
+    "通讯录": "com.android.contacts",
+    "计算器": "com.huawei.calculator",
+    "天气": "com.huawei.android.totemweather",
+    "录音机": "com.android.soundrecorder",
+    "录音": "com.android.soundrecorder",
     "飞书": "com.ss.android.lark",
     "lark": "com.ss.android.lark",
     "chrome": "com.android.chrome",
@@ -86,6 +113,17 @@ ANDROID_APP_ALIASES: dict[str, str] = {
     "高德地图": "com.autonavi.minimap",
     "网易云音乐": "com.netease.cloudmusic",
     "qq音乐": "com.tencent.qqmusic",
+}
+
+PROTECTED_ANDROID_PACKAGES: set[str] = {
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.phone",
+    "com.huawei.android.launcher",
+    "com.huawei.systemmanager",
+    "com.huawei.ohos.inputmethod",
+    "com.viberemote.ir",
 }
 
 MAC_APP_ALIASES: dict[str, str] = {
@@ -1627,6 +1665,117 @@ class AndroidPhoneBackend:
                 raise FleetError(f"{name} 点击失败")
             return {"ok": True, "speech": f"📱 {name} 已点击屏幕中心"}
 
+        if op == "double_tap":
+            w, h = self._screen_size(serial, cfg)
+            cx, cy = str(w // 2), str(h // 2)
+            c1, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "input", "tap", cx, cy], timeout=4.0)
+            self.sleep(0.08)
+            c2, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "input", "tap", cx, cy], timeout=4.0)
+            if c1 != 0 or c2 != 0:
+                raise FleetError(f"{name} 双击失败")
+            return {"ok": True, "speech": f"📱 {name} 已双击屏幕"}
+
+        if op == "tap_text":
+            label = (text or app or "").strip()
+            if not label or len(label) > 40 or any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
+                raise FleetError(f"请指定 {name} 屏幕上要点击的按钮文字")
+            dump_path = "/sdcard/vr_tap_dump.xml"
+            dc, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "uiautomator", "dump", dump_path], timeout=7.0)
+            if dc != 0:
+                raise FleetError(f"{name} 读取屏幕元素失败")
+            rc, xml_text = self._cmd([ADB_BIN, "-s", serial, "exec-out", "cat", dump_path], timeout=4.0)
+            self._cmd([ADB_BIN, "-s", serial, "shell", "rm", "-f", dump_path], timeout=3.0)
+            if rc != 0 or "<hierarchy" not in xml_text:
+                raise FleetError(f"{name} 未获取到屏幕界面结构")
+            try:
+                root = ET.fromstring(xml_text[xml_text.find("<hierarchy") :])
+            except ET.ParseError as exc:
+                raise FleetError(f"{name} 解析屏幕元素失败") from exc
+            target_low = label.lower()
+            exact_hit: tuple[int, int] | None = None
+            partial_hit: tuple[int, int] | None = None
+            for node in root.iter("node"):
+                bounds = node.attrib.get("bounds", "")
+                m = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+                if not m:
+                    continue
+                cx = (int(m.group(1)) + int(m.group(3))) // 2
+                cy = (int(m.group(2)) + int(m.group(4))) // 2
+                txt = (node.attrib.get("text") or "").strip()
+                desc = (node.attrib.get("content-desc") or "").strip()
+                vals = [v.lower() for v in (txt, desc) if v]
+                if not vals:
+                    continue
+                if any(v == target_low for v in vals):
+                    exact_hit = (cx, cy)
+                    break
+                if partial_hit is None and any(target_low in v for v in vals):
+                    partial_hit = (cx, cy)
+            hit = exact_hit or partial_hit
+            if hit is None:
+                raise FleetError(f"{name} 当前屏幕未找到「{label}」")
+            tc, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "input", "tap", str(hit[0]), str(hit[1])], timeout=4.0)
+            if tc != 0:
+                raise FleetError(f"{name} 点击「{label}」失败")
+            return {"ok": True, "speech": f"📱 {name} 已点击「{label}」"}
+
+        if op == "notifications":
+            c, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "cmd", "statusbar", "expand-notifications"], timeout=4.0)
+            if c != 0:
+                raise FleetError(f"{name} 打开通知栏失败")
+            return {"ok": True, "speech": f"📱 {name} 已打开通知栏"}
+
+        if op == "quick_settings":
+            c, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "cmd", "statusbar", "expand-settings"], timeout=4.0)
+            if c != 0:
+                raise FleetError(f"{name} 打开控制中心失败")
+            return {"ok": True, "speech": f"📱 {name} 已打开控制中心"}
+
+        if op == "collapse_panels":
+            c, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "cmd", "statusbar", "collapse"], timeout=4.0)
+            if c != 0:
+                raise FleetError(f"{name} 收起通知栏失败")
+            return {"ok": True, "speech": f"📱 {name} 已收起通知栏"}
+
+        if op in ("brightness", "brightness_up", "brightness_down"):
+            cur_val: int | None = None
+            if op in ("brightness_up", "brightness_down"):
+                gc, gout = self._cmd([ADB_BIN, "-s", serial, "shell", "settings", "get", "system", "screen_brightness"], timeout=3.0)
+                if gc == 0 and gout.strip().isdigit():
+                    cur_val = int(gout.strip())
+                cur_pct = round((cur_val if cur_val is not None else 128) * 100 / 255)
+                pct = max(5, min(100, cur_pct + (20 if op == "brightness_up" else -20)))
+            else:
+                if value is None:
+                    raise FleetError(f"请指定 {name} 亮度百分比（0-100）")
+                pct = max(0, min(100, int(value)))
+            raw_b = max(1, min(255, round(pct * 255 / 100))) if pct > 0 else 1
+            self._cmd([ADB_BIN, "-s", serial, "shell", "settings", "put", "system", "screen_brightness_mode", "0"], timeout=3.0)
+            c, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "settings", "put", "system", "screen_brightness", str(raw_b)], timeout=3.0)
+            if c != 0:
+                raise FleetError(f"{name} 亮度调节失败")
+            return {"ok": True, "speech": f"🔆 {name} 亮度已调至 {pct}%"}
+
+        if op == "close_app":
+            if app or text:
+                pkg = self._resolve_package(app or text or "", cfg)
+                label = app or pkg
+            else:
+                c_act, out_act = self._cmd([ADB_BIN, "-s", serial, "shell", "dumpsys", "activity", "activities"], timeout=4.0)
+                if c_act != 0:
+                    raise FleetError(f"{name} 读取前台应用失败")
+                m_act = re.search(r"ResumedActivity:.*?u\d+\s+([A-Za-z0-9._]+)/([A-Za-z0-9._$]+)", out_act)
+                if not m_act:
+                    raise FleetError(f"{name} 当前无前台应用可关闭")
+                pkg = m_act.group(1)
+                label = pkg
+            if pkg in PROTECTED_ANDROID_PACKAGES or pkg.startswith(("com.huawei.android.", "com.android.system")):
+                raise FleetError(f"{name} 为保护系统与投屏稳定，拒绝强停 {pkg}")
+            c_stop, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "am", "force-stop", pkg], timeout=4.0)
+            if c_stop != 0:
+                raise FleetError(f"{name} 关闭 {label} 失败")
+            return {"ok": True, "speech": f"📱 {name} 已关闭 {label}"}
+
         if op == "ok" and nav_mode == "swipe":
             w, h = self._screen_size(serial, cfg)
             c, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "input", "tap", str(w // 2), str(h // 2)], timeout=4.0)
@@ -1712,6 +1861,12 @@ class AndroidPhoneBackend:
         if op == "set_volume" and value is not None:
             pct = max(0, min(100, int(value)))
             steps = round(pct * 15 / 100)
+            mc, mout = self._cmd(
+                [ADB_BIN, "-s", serial, "shell", "media", "volume", "--stream", "3", "--set", str(steps)],
+                timeout=3.5,
+            )
+            if mc == 0 and ("will set volume" in mout or "Connecting to AudioService" in mout):
+                return {"ok": True, "speech": f"🔊 {name} 音量已调至约 {pct}%"}
             for _ in range(15):
                 c, _ = self._cmd([ADB_BIN, "-s", serial, "shell", "input", "keyevent", "25"], timeout=2.0)
                 if c != 0:

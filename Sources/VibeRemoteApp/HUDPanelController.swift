@@ -197,7 +197,7 @@ struct HUDOverlayView: View {
                     .font(.system(size: 11))
                 Text("短按 Input：切换语音模式 · 菜单栏可停止语音")
                     .font(.system(size: 11))
-                Text("Power：短按开关空调/主设备 · 长按开关电视 · 长按 Input：全屋设备面板")
+                Text("Power：默认防误触关闭（菜单栏可开启） · 长按 Input：全屋设备面板")
                     .font(.system(size: 11))
                 Text("跨设备：Input→📱手机/💻电脑 接管手机或远程 Mac · 长按 Back 退回")
                     .font(.system(size: 11))
