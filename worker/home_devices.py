@@ -925,14 +925,18 @@ class HomeDevicesController:
             return None
         return f"{pkg}/{act}"
 
-    def _restore_ir_bridge_foreground_component(self, serial: str, component: str | None) -> None:
+    def _restore_ir_bridge_foreground_component(self, serial: str, component: str | None) -> bool:
         if not component:
-            return
-        self.sleep(0.25)
-        self._cmd(
-            [ADB_BIN, "-s", serial, "shell", "am", "start", "-f", "0x10020000", "-n", component],
-            timeout=4.0,
-        )
+            return False
+        try:
+            self.sleep(0.25)
+            code, _ = self._cmd(
+                [ADB_BIN, "-s", serial, "shell", "am", "start", "-f", "0x10020000", "-n", component],
+                timeout=4.0,
+            )
+            return code == 0
+        except DeviceError:
+            return False
 
     def _miremote_control_ac(
         self,
@@ -1807,7 +1811,7 @@ class HomeDevicesController:
             if any(w in lower for w in ("关闭当前应用", "关掉当前应用", "退出当前应用", "强停当前应用", "杀掉当前应用")):
                 return [(target_id, "close_app", {})]
             m_close_app = re.search(
-                r"(?:关闭|关掉|退出|强停|杀掉)\s*(?P<app>[A-Za-z0-9_.\-\u4e00-\u9fff]{2,20})(?:应用|软件|app)?$",
+                r"(?:关闭|关掉|退出|强停|杀掉)\s*(?P<app>[A-Za-z0-9_.\-\u4e00-\u9fff]{2,20}?)(?:应用|软件|app)?$",
                 raw_clause.strip(),
             )
             if m_close_app:
@@ -1915,13 +1919,15 @@ class HomeDevicesController:
             )
             if m_tap_txt:
                 lbl = m_tap_txt.group("label").strip()
-                if lbl and lbl not in ("屏幕", "屏幕中心", "中心", "一下", "确认", "确定", "赞", "播放", "暂停", "锁屏", "息屏", "亮屏"):
+                if lbl and lbl not in ("屏幕", "屏幕中心", "中心", "一下", "赞", "播放", "暂停", "锁屏", "息屏", "亮屏"):
                     return [(target_id, "tap_text", {"text": lbl})]
         if any(w in lower for w in ("点击屏幕", "点一下屏幕", "点屏幕")):
             return [(target_id, "tap", {})]
         if lower in ("返回", "回去", "退回", "上一级") or (is_explicit_target and "返回" in lower):
             return [(target_id, "back", {})]
-        if lower in ("确认", "确定", "点击", "点一下") or (is_explicit_target and any(w in lower for w in ("确认", "点击"))):
+        if lower in ("确认", "确定", "点击", "点一下") or (
+            is_explicit_target and (lower.endswith(("确认", "确定", "点击", "点一下")))
+        ):
             return [(target_id, "ok", {})]
         if is_phone and any(w in lower for w in ("切换导航", "方向键模式", "滑动模式")):
             return [(target_id, "toggle_nav", {})]
@@ -2168,9 +2174,15 @@ class HomeDevicesController:
     def _is_question_or_negation(raw_text: str, normalized_lower: str) -> bool:
         raw_stripped = raw_text.strip()
         cleaned_l = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", raw_stripped).lower()
-        is_status_query = any(
+        has_mutating_verb = bool(
+            re.search(
+                r"(?:关闭|关掉|退出|强停|杀掉|打开|开启|启动|删除|锁屏|息屏|熄屏|关屏|休眠|点击|点一下|滑动|调大|调小|调亮|调暗|静音|播放|暂停|输入|打字)",
+                normalized_lower,
+            )
+        )
+        is_status_query = (not has_mutating_verb) and any(
             w in normalized_lower
-            for w in ("电量", "还有多少电", "多少电", "当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用")
+            for w in ("电量", "还有多少电", "多少电", "当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用", "设备状态", "设备在线")
         )
         if re.search(
             r"(?:怎么|如何|为什么|为何|什么意思|原理|教程|实现|请解释|解释一下|什么是|区别|哪个好|代码示例|请别|不可以|不能|不要|不需要|不用|先别|千万别)",

@@ -194,6 +194,22 @@ final class ExplicitVoiceModeTests: XCTestCase {
         now += 0.1
         let releaseEffects = gestures.applySnapshot([], source: .iohid).flatMap { policy.handleGesture($0).effects }
         XCTAssertFalse(releaseEffects.contains(.deviceControl(command: "power:toggle", title: "电源开关")))
+
+        // External target selected: Power short press respects opt-in + cooldown, and long press never toggles TV.
+        _ = policy.setControlTarget(.device(id: "android_primary", name: "Primary Android", kind: "android"))
+        now += 6.0
+        policy.powerButtonControlsDevice = false
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.isEmpty)
+        XCTAssertTrue(policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 2)).effects.isEmpty)
+        policy.powerButtonControlsDevice = true
+        let extFirst = policy.handleGesture(press(.power))
+        XCTAssertTrue(extFirst.effects.contains(.deviceControl(command: "android_primary:power", title: "Primary Android 电源")))
+        now += 1.0
+        XCTAssertTrue(policy.handleGesture(press(.power)).effects.isEmpty)
+        now += 5.0
+        let extLong = policy.handleGesture(.longPressTriggered(button: .power, threshold: 0.80, source: .iohid, generation: 2))
+        XCTAssertFalse(extLong.effects.contains(.deviceControl(command: "tv:power", title: "电视电源开关")))
+        XCTAssertTrue(extLong.effects.isEmpty)
     }
 
     func testLegacyProcessCheckExcludesSelfAndRejectsOldSeizers() {

@@ -1958,6 +1958,9 @@ public final class ActionPolicyEngine {
             case .mute:
                 return PolicyResult(effects: [.deviceControl(command: "\(devID):mute", title: "\(devName) 静音")])
             case .power:
+                guard powerButtonControlsDevice, consumePowerDeviceCooldown() else {
+                    return PolicyResult()
+                }
                 return PolicyResult(effects: [.deviceControl(command: "\(devID):power", title: "\(devName) 电源")])
             default:
                 return PolicyResult()
@@ -2159,7 +2162,8 @@ public final class ActionPolicyEngine {
         guard isLayerBAllowed(source: source) else { return PolicyResult() }
 
         if button == .power && threshold >= 0.75 {
-            guard workMode != .codingOnly,
+            guard activeControlTarget == .localMac,
+                  workMode != .codingOnly,
                   deviceControlAvailable,
                   powerButtonControlsDevice,
                   consumePowerDeviceCooldown() else {

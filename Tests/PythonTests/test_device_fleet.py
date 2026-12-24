@@ -2711,12 +2711,14 @@ class DeviceFleetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s)
             calls: list[list[str]] = []
-            xml_dump = (
+            xml_dump_box = [
                 '<hierarchy rotation="0">'
-                '<node text="选集" content-desc="" bounds="[100,200][300,400]" />'
-                '<node text="跳过" content-desc="" bounds="[800,100][1000,200]" />'
+                '<node text="选集" content-desc="" clickable="true" enabled="true" bounds="[100,200][300,400]" />'
+                '<node text="跳过" content-desc="" clickable="true" enabled="true" bounds="[800,100][1000,200]" />'
                 '</hierarchy>'
-            )
+            ]
+            fail_restore_box = [False]
+            fail_cat_box = [False]
 
             def fake_run(argv: list[str], **_kwargs):
                 calls.append(list(argv))
@@ -2730,8 +2732,14 @@ class DeviceFleetTests(unittest.TestCase):
                     return _ok("128\n")
                 if "dumpsys" in argv and "activities" in argv:
                     return _ok("mResumedActivity: ActivityRecord{abc u0 com.phoenix.read/com.dragon.read.component.shortvideo.impl.ShortSeriesActivity t1}\n")
-                if "cat" in argv and "/sdcard/vr_tap_dump.xml" in argv:
-                    return _ok(xml_dump)
+                if "uiautomator" in argv and "dump" in argv:
+                    return _ok(f"UI hierchary dumped to: {argv[-1]}\n")
+                if "cat" in argv and any("/sdcard/vr_tap_" in a for a in argv):
+                    if fail_cat_box[0]:
+                        raise subprocess.TimeoutExpired(argv, 4.0)
+                    return _ok(xml_dump_box[0])
+                if "am" in argv and "start" in argv and fail_restore_box[0]:
+                    raise subprocess.TimeoutExpired(argv, 4.0)
                 return _ok("OK\n")
 
             ctrl = self._make_ctrl(tmp, fake_run)
@@ -2745,12 +2753,19 @@ class DeviceFleetTests(unittest.TestCase):
             self.assertEqual(ctrl.parse_voice_commands("手机上一集"), [("android_primary", "scroll_up", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机点赞"), [("android_primary", "double_tap", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机点一下选集"), [("android_primary", "tap_text", {"text": "选集"})])
+            self.assertEqual(ctrl.parse_voice_commands("手机点击确认"), [("android_primary", "tap_text", {"text": "确认"})])
+            self.assertEqual(ctrl.parse_voice_commands("手机确认"), [("android_primary", "ok", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机打开通知栏"), [("android_primary", "notifications", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机收起通知栏"), [("android_primary", "collapse_panels", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机亮度调到 60"), [("android_primary", "brightness", {"value": 60})])
             self.assertEqual(ctrl.parse_voice_commands("手机调亮一点"), [("android_primary", "brightness_up", {})])
             self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用"), [("android_primary", "close_app", {})])
+            self.assertEqual(ctrl.parse_voice_commands("手机关闭微信应用"), [("android_primary", "close_app", {"app": "微信"})])
+            # Questions containing action verbs must NEVER execute force-stop; read-only status questions still match.
+            self.assertEqual(ctrl.parse_voice_commands("手机关闭当前应用吗？"), [])
+            self.assertEqual(ctrl.parse_voice_commands("手机当前应用是什么？"), [("android_primary", "current_app", {})])
             self.assertEqual(ctrl.parse_voice_commands("查看设备状态"), [("system", "status", {})])
+            self.assertEqual(ctrl.parse_voice_commands("设备在线吗？"), [("system", "status", {})])
 
             # Fast media volume uses single ADB call instead of 30 keyevents
             calls.clear()
@@ -2759,11 +2774,38 @@ class DeviceFleetTests(unittest.TestCase):
             self.assertTrue(any("media" in c and "--set" in c for c in calls))
             self.assertFalse(any("keyevent" in c for c in calls))
 
-            # tap_text resolves UI node center (200, 300) and taps it
+            # tap_text resolves unique clickable UI node center (200, 300), uses unique dump path, and always cleans up
             calls.clear()
             r_tap = ctrl.execute_action("android_primary", "tap_text", text="选集")
             self.assertTrue(r_tap["ok"])
             self.assertTrue(any("tap" in c and "200" in c and "300" in c for c in calls))
+            dump_paths = [c[-1] for c in calls if "uiautomator" in c and "dump" in c]
+            self.assertEqual(len(dump_paths), 1)
+            self.assertTrue(dump_paths[0].startswith("/sdcard/vr_tap_"))
+            self.assertTrue(any("rm" in c and dump_paths[0] in c for c in calls))
+
+            # tap_text rejects ambiguous partial matches & disabled/non-actionable nodes
+            xml_dump_box[0] = (
+                '<hierarchy rotation="0">'
+                '<node text="确认删除" clickable="true" enabled="true" bounds="[100,200][300,400]" />'
+                '<node text="确认付款" clickable="true" enabled="true" bounds="[400,200][600,400]" />'
+                '<node text="灰色按钮" clickable="true" enabled="false" bounds="[100,500][300,600]" />'
+                '</hierarchy>'
+            )
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("android_primary", "tap_text", text="确认")
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("android_primary", "tap_text", text="灰色按钮")
+
+            # tap_text cleans up unique dump file even if reading fails with timeout
+            calls.clear()
+            fail_cat_box[0] = True
+            with self.assertRaises(home_devices.DeviceError):
+                ctrl.execute_action("android_primary", "tap_text", text="选集")
+            fail_cat_box[0] = False
+            dump_paths_err = [c[-1] for c in calls if "uiautomator" in c and "dump" in c]
+            self.assertEqual(len(dump_paths_err), 1)
+            self.assertTrue(any("rm" in c and dump_paths_err[0] in c for c in calls))
 
             # double_tap taps center twice
             calls.clear()
@@ -2785,13 +2827,16 @@ class DeviceFleetTests(unittest.TestCase):
             self.assertTrue(r_close["ok"])
             self.assertTrue(any("force-stop" in c and "com.phoenix.read" in c for c in calls))
 
-            # MiRemote foreground capture & restore
+            # MiRemote foreground capture & restore (and restore timeout never raises out of finally)
             ctrl.config["android_ir_serial"] = "SER-A"
             comp = ctrl._capture_ir_bridge_foreground_component("SER-A")
             self.assertEqual(comp, "com.phoenix.read/com.dragon.read.component.shortvideo.impl.ShortSeriesActivity")
             calls.clear()
-            ctrl._restore_ir_bridge_foreground_component("SER-A", comp)
+            self.assertTrue(ctrl._restore_ir_bridge_foreground_component("SER-A", comp))
             self.assertTrue(any("am" in c and "start" in c and comp in c for c in calls))
+            fail_restore_box[0] = True
+            self.assertFalse(ctrl._restore_ir_bridge_foreground_component("SER-A", comp))
+            fail_restore_box[0] = False
 
 
 if __name__ == "__main__":
