@@ -8,6 +8,7 @@ on:
       - 'Resources/**'
       - 'Tests/VibeRemoteCoreTests/**'
       - 'Tests/VibeRemoteAppTests/**'
+      - '.github/workflows/macos-arm64.yml'
   workflow_dispatch:
 
 concurrency:
@@ -22,7 +23,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run Swift tests
         run: VIBE_REMOTE_DISABLE_PRETOOL=1 swift test
       - name: Run Python integration tests
