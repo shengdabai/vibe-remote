@@ -1908,6 +1908,8 @@ class AndroidPhoneBackend:
 class MacComputerBackend:
     """Controls local macOS and SSH-accessible remote Macs without shell=True."""
 
+    _MUTE_TARGETS = {"mute": None, "mute_on": True, "unmute": False}
+
     def __init__(
         self,
         *,
@@ -2101,11 +2103,13 @@ class MacComputerBackend:
                     if c2 != 0 or "Failed" in out2:
                         raise FleetError("显示器音量设置失败")
             return {"ok": True, "speech": f"🔊 {name}（{disp}）音量 {lvl}%", "volume": lvl}
-        if op == "mute":
-            cur_muted = self._get_betterdisplay_mute_only(disp, deadline)
-            if cur_muted is None:
-                raise FleetError(f"无法读取 {disp} 当前静音状态，已取消切换")
-            target_muted = not cur_muted
+        if op in self._MUTE_TARGETS:
+            target_muted = self._MUTE_TARGETS[op]
+            if target_muted is None:
+                cur_muted = self._get_betterdisplay_mute_only(disp, deadline)
+                if cur_muted is None:
+                    raise FleetError(f"无法读取 {disp} 当前静音状态，已取消切换")
+                target_muted = not cur_muted
             nxt = "on" if target_muted else "off"
             c, out = self._cmd(
                 [BETTER_DISPLAY_BIN, "set", f"-name={disp}", f"-mute={nxt}"],
@@ -2244,9 +2248,8 @@ class MacComputerBackend:
             new_lvl = self._set_volume(cfg, value)
             return {"ok": True, "speech": f"🔊 {name} 音量已调到 {new_lvl}%", "volume": new_lvl}
 
-        if op in ("mute", "unmute"):
-            desired = False if op == "unmute" else None
-            now_muted = self._set_mute(cfg, desired)
+        if op in self._MUTE_TARGETS:
+            now_muted = self._set_mute(cfg, self._MUTE_TARGETS[op])
             return {"ok": True, "speech": f"🔇 {name} {'已静音' if now_muted else '已取消静音'}"}
 
         if op in ("play_pause", "next", "prev"):

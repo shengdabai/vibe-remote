@@ -225,6 +225,56 @@ class DeviceFleetTests(unittest.TestCase):
                 ctrl.execute_action("android_primary", "home")
             self.assertIn("型号校验不匹配", ctx.exception.speech)
 
+    def test_mac_mute_operations_respect_requested_state(self):
+        import shlex
+        from unittest.mock import patch
+
+        for route in ("local", "ssh", "betterdisplay_fallback", "betterdisplay_direct"):
+            for initially_muted in (True, False):
+                for op, expected in (("mute_on", True), ("unmute", False), ("mute", not initially_muted)):
+                    with self.subTest(route=route, initially_muted=initially_muted, op=op):
+                        muted = initially_muted
+                        writes = []
+
+                        def run(argv, **_kwargs):
+                            nonlocal muted
+                            if route == "ssh":
+                                self.assertEqual(argv[0], device_fleet.SSH_BIN)
+                                self.assertIn("test-mac", argv)
+                                argv = shlex.split(argv[-1])
+                            if argv[0] == device_fleet.BETTER_DISPLAY_BIN:
+                                if argv[-1] == "-volume":
+                                    return _ok("0.50")
+                                if argv[-1] == "-mute":
+                                    return _ok("on" if muted else "off")
+                                self.assertIn(argv[-1], ("-mute=on", "-mute=off"))
+                                muted = argv[-1] == "-mute=on"
+                            else:
+                                self.assertEqual(argv[0], device_fleet.OSASCRIPT_BIN)
+                                script = argv[-1]
+                                if "get volume settings" in script:
+                                    if route == "betterdisplay_fallback":
+                                        return _ok("missing value|false")
+                                    return _ok(f"50|{str(muted).lower()}")
+                                self.assertIn(script, ("set volume output muted true", "set volume output muted false"))
+                                muted = script.endswith(" true")
+                            writes.append(muted)
+                            return _ok()
+
+                        backend = device_fleet.MacComputerBackend(run=run)
+                        cfg = {"backend": "ssh" if route == "ssh" else "local", "ssh_host": "test-mac"}
+                        if route == "betterdisplay_fallback":
+                            cfg["volume_display"] = "Test Display"
+                        for _ in range(1 if op == "mute" else 2):
+                            with patch.object(device_fleet, "_ensure_private_dir"):
+                                if route == "betterdisplay_direct":
+                                    reply = backend.execute_betterdisplay_volume("Test Mac", "Test Display", op)
+                                else:
+                                    reply = backend.execute("test_mac", cfg, op)
+                            self.assertTrue(reply["ok"])
+                            self.assertEqual(muted, expected)
+                            self.assertEqual(writes[-1], expected)
+
     def test_mac_local_betterdisplay_volume_fallback_and_ssh_remote(self):
         calls: list[tuple[list[str], bytes | str | None]] = []
         with tempfile.TemporaryDirectory() as td:
