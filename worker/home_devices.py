@@ -1952,6 +1952,7 @@ class HomeDevicesController:
         lower: str,
         *,
         is_explicit_target: bool,
+        audio_subject: str | None = None,
     ) -> list[tuple[str, str, dict[str, Any]]]:
         phones = self.config.get("phones") or {}
         computers = self.config.get("computers") or {}
@@ -2014,7 +2015,8 @@ class HomeDevicesController:
                 if level:
                     value = parse_spoken_int(level[1])
                     return [(target_id, "set_volume", {"value": value})] if value is not None and 0 <= value <= 100 else []
-                states = {self._mute_destination(part, prefix) for part in re.split(r"并且?|同时|和", end)}
+                subject = prefix if audio_subject is None else audio_subject
+                states = {self._mute_destination(part, subject) for part in re.split(r"并且?|同时|和", end)}
                 if len(states) != 1 or None in states:
                     return []
                 return [(target_id, states.pop(), {})]
@@ -3351,14 +3353,17 @@ class HomeDevicesController:
                 # discard a refusal or a second device before the transition.
                 prefix = text[:change.start()]
                 polite = r"(?:请你?|麻烦你?|帮我|给我|现在|立刻|马上|先|直接|稍微|把|将|在|用)*"
-                if not re.fullmatch(
+                scope = re.fullmatch(
                     rf"{polite}{name}(?:上)?(?:的)?[，,]?{polite}"
-                    rf"(?:(?:声音|音量){polite}(?=从|由))?"
-                    r"(?:(?:从|由)?(?:正常)?(?:非静音|静音|有声音?|声音|音量)(?:模式|开关|状态)?)?", prefix,
-                ):
+                    rf"(?:(?P<object>声音|音量){polite}(?=从|由))?"
+                    r"(?:(?P<source>从|由)?(?:正常)?(?P<label>非静音|静音|有声音?|声音|音量)(?:模式|开关|状态)?)?", prefix,
+                )
+                if scope is None:
                     return []
+                subject = scope["object"] if scope["source"] else scope["label"]
                 command = self._parse_fleet_action_for_target(
                     target, clause, self._strip_zh_filler(text), is_explicit_target=True,
+                    audio_subject=subject or "",
                 )
                 return [cmd for cmd in command if cmd[1] in ("mute_on", "unmute", "set_volume")]
             return None
@@ -3504,6 +3509,14 @@ class HomeDevicesController:
             raw_subs = self._split_voice_clauses(clause, hard=False)
             sub_clauses: list[str] = []
             for sc in raw_subs:
+                if sub_clauses and "静音" in sc and self._MAC_AUDIO_CHANGE.search(sc):
+                    # Keep a pause immediately after a computer name only
+                    # when the entire pair is a validated audio transition.
+                    joined = sub_clauses[-1] + "，" + sc
+                    audio = self._named_mac_command(joined)
+                    if audio and audio[0][1] in ("mute_on", "unmute", "set_volume"):
+                        sub_clauses[-1] = joined
+                        continue
                 if _tag_q_re.match(sc) and sub_clauses:
                     sub_clauses[-1] = f"{sub_clauses[-1]}，{sc}"
                 else:

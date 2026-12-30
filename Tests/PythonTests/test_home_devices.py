@@ -1112,6 +1112,28 @@ class HomeDevicesControllerTests(unittest.TestCase):
             ctrl.handle_voice("本机，请从静音切换到音量50%")
             ctrl.execute_action.assert_called_once_with("local_mac", "set_volume", value=50)
 
+    def test_audio_subject_ignores_device_alias_and_polite_modifiers(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["computers"]["local_mac"]["aliases"].extend(["自由", "从容"])
+            for strict in (False, True):
+                for alias in ("自由", "从容"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("本机静音；" + alias + "的静音开关切换到关闭状态", require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call("local_mac", "mute_on"), call("local_mac", "unmute")])
+                for modifier in ("请你", "麻烦你", "先"):
+                    for state, op in (("打开", "unmute"), ("关闭", "mute_on")):
+                        ctrl.execute_action.reset_mock()
+                        text = "本机的声音" + modifier + "从静音切换到" + state + "状态"
+                        ctrl.handle_voice(text, require_complete=strict)
+                        ctrl.execute_action.assert_called_once_with("local_mac", op)
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机，请从静音切换到音量50%", require_complete=strict)
+                ctrl.execute_action.assert_called_once_with("local_mac", "set_volume", value=50)
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
