@@ -1457,6 +1457,31 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.handle_voice(phrase, active_target="android_primary", require_complete=strict)
                     ctrl.execute_action.assert_called_once_with(target, "unmute")
 
+    def test_paused_owner_is_available_after_display_grouping(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["phones"]["android_secondary"]["aliases"].append("声音")
+            ctrl.config["phones"]["android_secondary"].setdefault("apps", {})["和平精英"] = "org.example.game"
+            for strict in (False, True):
+                for phrase, expected in (
+                        ("手机，打开静音", [call("android_primary", "mute_on")]),
+                        ("手机，关闭声音", [call("android_primary", "mute_on")]),
+                        ("本机，打开声音", [call("local_mac", "unmute")]),
+                        ("电视，打开声音", [call("tv", "unmute")]),
+                        ("手机，静音，打开电视", [call("android_primary", "mute_on"), call("tv", "on")]),
+                        ("手机，静音，然后打开电视", [call("android_primary", "mute_on"), call("tv", "on")]),
+                        ("声音电量", [call("android_secondary", "battery")]),
+                        ("声音返回", [call("android_secondary", "back")]),
+                        ("声音锁屏", [call("android_secondary", "sleep")]),
+                        ("声音打开和平精英", [call("android_secondary", "open_app", app="和平精英")]),
+                        ("声音执行快捷指令再出发", [call("android_secondary", "run_shortcut", app="再出发")]),
+                        ("关闭双屏，调大音量", []), ("关闭横屏和竖屏，调大音量", [])):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, active_target="android_primary", require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, expected, phrase)
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

@@ -2732,9 +2732,11 @@ class HomeDevicesController:
                 # a device for a non-audio action, e.g. “声音截图”.
                 suffix = cleaned_lower.removeprefix(alias[2])
                 single = re.fullmatch(
-                    r"截图|截屏|(?:打开|启动|进入|(?:执行|运行)快捷指令)([a-z0-9_.\-一-龥]+)", suffix)
+                    r"截图|截屏|电量|返回|锁屏|回主页|回桌面|回首页|多任务|上滑|下滑|左滑|右滑|确认|确定|"
+                    r"(?:打开|启动|进入|(?:执行|运行)快捷指令)([a-z0-9_.\-一-龥]+)", suffix)
                 if (suffix != cleaned_lower and single and
-                        not re.search(r"静音|声音|音量|并|和|及|再|顺便|然后|接着|同时|另外|以及|还有|截图|截屏|打开|关闭|切换|执行|运行",
+                        not re.search(r"静音|声音|音量|截图|截屏|打开|关闭|切换|执行|运行|"
+                                      r"(?:并且?|和|及|再|顺便|然后|接着|同时|另外|还有)(?:调|关|开|启动|进入|电量|返回|锁屏|回|滑|点|按)",
                                       single[1] or "")):
                     direct = self._parse_fleet_action_for_target(alias[0], effective_raw, lower, is_explicit_target=True)
                     if direct and all(cmd[1] not in ("mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down")
@@ -3492,6 +3494,38 @@ class HomeDevicesController:
         compact = self._strip_zh_filler("".join(part.split()))
         return self._DISPLAY_COUNT.match(compact) is not None
 
+    def _paused_audio(self, first: str, second: str) -> list[_VoiceCommand] | None:
+        """Bind a free-standing device name and one complete audio predicate."""
+        subject = "".join(first.split()).lower()
+        predicate = "".join(second.split()).rstrip("。！!")
+        if not re.fullmatch(
+            r"静音|打开静音|打开声音|关闭声音|关掉声音|关闭静音|关掉静音|取消静音|解除静音|恢复声音|"
+            r"(?:调大|调小|调高|调低)(?:音量|声音)|(?:音量|声音)(?:调大|调小|调高|调低)", predicate
+        ):
+            return None
+        named = self._match_fleet_target(subject, audio=True)
+        if re.fullmatch(r"(?:小米|红米)?电视机?", subject):
+            target = "tv"
+        elif named and named[2] == subject:
+            target = named[0]
+            if named[1] == "phone":
+                phone = self.config["phones"][target]
+                if phone.get("backend") != "android_adb":
+                    return []
+                if predicate.startswith("打开") and predicate[2:] in (phone.get("apps") or {}):
+                    return [(target, "open_app", {"app": predicate[2:]})]
+        else:
+            return None
+        if predicate in ("静音", "打开静音", "关闭声音", "关掉声音"):
+            if target == "tv" and predicate != "静音":
+                return []  # The TV key is a toggle.
+            op = "mute" if target == "tv" else "mute_on"
+        elif "调" in predicate:
+            op = "volume_up" if re.search(r"调大|调高", predicate) else "volume_down"
+        else:
+            op = "unmute"
+        return [(target, op, {})]
+
     def _display_batches(self, parts: list[str], clause: str) -> Iterator[tuple[str, list[_VoiceCommand] | None, bool]]:
         """Bind a single predicate to its list without rebuilding the spoken text."""
         # A list delimiter binds more closely than a pause between actions.
@@ -3541,6 +3575,17 @@ class HomeDevicesController:
                         closed = bool(numbers)
                         break
             if j == i + 1:
+                # Only bind names left over after resolving display lists.
+                if j < len(parts) and breaks[j] in ("，", ","):
+                    audio = self._paused_audio(first, parts[j])
+                    if audio is not None:
+                        before = self._power_phrase(self._strip_zh_filler(parts[i - 1])) if i else ""
+                        if not audio or "、" in breaks[i] or self._DISPLAY_JOIN.search(before):
+                            yield first, None, False
+                            return
+                        yield first + breaks[j] + parts[j], audio, False
+                        i = j + 1
+                        continue
                 yield first, [], False
             else:
                 group = parts[i:j]
@@ -3559,32 +3604,6 @@ class HomeDevicesController:
         if self._VOICE_CHOICE.search(raw):
             state.rejection = "请选定一个要执行的操作，本次没有执行。"
             return []
-        # A single paused request is self-contained. Bind its complete
-        # predicate directly, never splice it into a larger list or feed
-        # the device name to a volume or power heuristic.
-        paused = re.fullmatch(
-            r"([^，,、；;。！？!?\n]+)[，,](静音|关闭静音|关掉静音|取消静音|解除静音|恢复声音|"
-            r"(?:调大|调小|调高|调低)(?:音量|声音)|(?:音量|声音)(?:调大|调小|调高|调低))[。！!]?",
-            "".join(raw.split()).lower())
-        if paused:
-            subject, predicate = paused.groups()
-            named = self._match_fleet_target(subject, audio=True)
-            if re.fullmatch(r"(?:小米|红米)?电视机?", subject):
-                target = "tv"
-            elif named and named[2] == subject:
-                target = named[0]
-                if named[1] == "phone" and self.config["phones"][target].get("backend") != "android_adb":
-                    return []
-            else:
-                target = None
-            if target:
-                if predicate == "静音":
-                    op = "mute" if target == "tv" else "mute_on"
-                elif "调" in predicate:
-                    op = "volume_up" if re.search(r"调大|调高", predicate) else "volume_down"
-                else:
-                    op = "unmute"
-                return [(target, op, {})]
         # A soft pause in an audio sequence must not let the legacy CLI
         # combine distinct devices or interpret a shortcut name as a TV verb.
         if re.search(r"[，,、]", raw) and re.search(r"静音|声音|音量", raw):
@@ -3691,6 +3710,9 @@ class HomeDevicesController:
                     state.rejection = "请确认每组屏幕的数量和操作，本次没有执行。"
                     return []
                 cleaned = self._strip_zh_filler(chunk)
+                if audio_target and re.match(r"^(?:切换|切|换|调|设|设置|改)[到成至为](?:打开|关闭|恢复)?(?:静音|声音|音量)", cleaned):
+                    state.rejection = "请把声音切换的目标和操作连在一起说。"
+                    return []
                 if count_closed:
                     named, rest = self._display_fragment(chunk)
                     if named and not rest:
@@ -3791,7 +3813,7 @@ class HomeDevicesController:
                     if not may_follow_up and (state.strict or not allow_display_followup):
                         named, remainder = self._display_fragment(chunk)
                         state.display_fragment |= bool(named) and not remainder
-                follows_display_list = len(previous_display) > 1
+                follows_display_list = len(set(self._physical_displays([cmd[0] for cmd in previous_display]))) > 1
                 previous_display = [cmd for cmd in parsed if cmd[1] in ("on", "off", "brightness") and (
                     cmd[0] == self._LOCAL_DISPLAY_GROUP or cmd[0] in self.config.get("displays", {}))]
                 count_closed = closed_group
