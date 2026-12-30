@@ -1301,6 +1301,36 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.handle_voice(text, active_target="android_primary", require_complete=strict)
                     ctrl.execute_action.assert_not_called()
 
+    def test_audio_history_changes_only_on_dispatched_actions(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for strict in (False, True):
+                for phrase in ("电视静音，取消静音", "电视静音，静音"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, active_target="android_primary", require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                for phrase in ("关闭静音", "关掉静音", "静音关闭", "静音开关关闭", "打开声音"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("手机静音；手机" + phrase, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [call("android_primary", "mute"), call("android_primary", "unmute")])
+                for phrase, op in (("打开声音", "unmute"), ("打开静音", "mute")):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("电视静音，手机" + phrase, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [call("tv", "mute"), call("android_primary", op)])
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机音量调到50%；本机执行快捷指令调低音量；本机音量调到50%", require_complete=strict)
+                level = call("local_mac", "set_volume", value=50)
+                self.assertEqual(ctrl.execute_action.call_args_list, [level, call("local_mac", "run_shortcut", app="调低音量"), level])
+                for pause in ("；", "，"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(pause.join(["远程Mac静音开关切换"] * 2), require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [call("remote_mac", "mute")] * 2)
+            ctrl.execute_action.reset_mock()
+            ctrl.handle_voice("电视开机；电视静音；电视开机；电视静音", require_complete=True)
+            self.assertEqual(ctrl.execute_action.call_args_list, [call("tv", "on"), call("tv", "mute")])
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

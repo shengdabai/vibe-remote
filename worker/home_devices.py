@@ -2021,6 +2021,11 @@ class HomeDevicesController:
                     return []
                 return [(target_id, states.pop(), {})]
 
+        if is_phone and not is_iphone and ("静音" in action_rem or "声音" in action_rem):
+            requested = self._mute_destination(action_rem, "")
+            if requested:
+                return [(target_id, "mute" if requested == "mute_on" else "unmute", {})]
+
         # 3b. Android status bar panels & safe close_app (strictly anchored on action remainder)
         if is_phone and not is_iphone:
             if action_rem in ("收起通知栏", "关闭通知栏", "关掉通知栏", "收起控制中心", "关闭控制中心"):
@@ -3344,6 +3349,11 @@ class HomeDevicesController:
         target, _, alias = hit
         name = re.escape(alias)
         verb = r"打开|开启|启动|关闭|关掉|退出|(?:执行|运行)(?=快捷指令)"
+        if hit[1] == "computer" and re.fullmatch(
+            rf"(?:请|麻烦|帮我|给我|把|将|在|用)*{name}(?:上|的)?(?:静音(?:开关)?切换|切换静音(?:开关)?)",
+            self._strip_zh_filler(text),
+        ):
+            return [(target, "mute", {})]
         audio = re.fullmatch(
             rf"(?:请|麻烦|帮我|给我|把|将|在|用)*{name}(?:上|的)?(?:把|将)?"
             r"(静音(?:模式|开关)?|声音)(打开|开启|关闭|关掉|恢复|取消|解除|开|关)吧?", text,
@@ -3525,6 +3535,7 @@ class HomeDevicesController:
         # Track the last requested state per physical target. A group command
         # can invalidate a prior individual command and vice versa.
         last_audio: dict[str, tuple[str, str, str]] = {}
+        audio_target: str | None = None
         recent_state: dict[str, tuple[str, str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
@@ -3715,15 +3726,20 @@ class HomeDevicesController:
                         if last_switch == nxt:
                             continue
                         last_switch = nxt
+                        audio_target = None
                         commands.append(cmd)
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
                     target, op, args = key
-                    if op in ("on", "off", "toggle", "sleep", "wake"):
-                        last_audio.pop(target, None)
                     if (target == "tv" or target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
                         "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
                     ):
+                        if audio_target and target != audio_target and target != "tv" and not self._match_fleet_target(
+                            "".join(chunk.split()).lower()
+                        ):
+                            state.rejection = "请说清后续声音操作的设备，本次没有执行。"
+                            return []
+                        audio_target = target
                         # A repeated request for the same state must not
                         # send two toggle keys. Keep intentional key presses.
                         relative = op in ("volume_up", "volume_down") or (op == "mute" and "切换" in chunk)
@@ -3749,9 +3765,13 @@ class HomeDevicesController:
                             continue
                         for k in devices:
                             recent_state[k] = effect
+                        if op in ("on", "off", "toggle"):
+                            last_audio.pop(target, None)
                         commands.append(cmd)
                     elif key not in seen:
                         seen.add(key)
+                        if op in ("on", "off", "toggle", "sleep", "wake", "run_shortcut", "shortcut"):
+                            last_audio.pop(target, None)
                         commands.append(cmd)
         if commands and state.unresolved_refusal:
             state.rejection = "请把不执行的操作和要执行的操作分开说，本次没有执行。"
