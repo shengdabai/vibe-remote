@@ -1554,6 +1554,38 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.handle_voice("声音执行快捷指令早安并" + tail, active_target="android_primary", require_complete=strict)
                     ctrl.execute_action.assert_not_called()
 
+    def test_local_app_input_needs_an_explicit_switch_and_shortcut_words_are_preserved(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            phone = ctrl.config["phones"]["android_secondary"]
+            phone["aliases"].append("声音")
+            for strict in (False, True):
+                for current in ("local", None, "local_mac"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("声音返回，然后打开微信输入：测试", active_target=current, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                for phrase, calls in (
+                        ("声音返回，然后在本机输入：测试", [call("local_mac", "input_text", text="测试")]),
+                        ("声音返回，然后切到本机，然后打开微信输入：测试",
+                         [call("control_target", "switch", text="local"), call("local_mac", "app_input_text", app="WeChat", text="测试")])):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, active_target="local", require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [call("android_secondary", "back")] + calls)
+            phone["aliases"].remove("声音")
+            ios = next(k for k, c in ctrl.config["phones"].items() if c["backend"] == "iphone_mirroring")
+            ctrl.config["phones"][ios]["aliases"].append("声音")
+            for strict in (False, True):
+                for name in ("早安并回顾", "出门和回家"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("声音执行快捷指令" + name, require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with(ios, "shortcut", app=name)
+                for action in ("回主页", "回桌面", "回首页", "回去", "返回键"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("声音执行快捷指令早安并" + action, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

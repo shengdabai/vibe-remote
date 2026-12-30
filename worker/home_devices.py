@@ -3345,7 +3345,11 @@ class HomeDevicesController:
                         command = (target, "app_input_text", {"app": str(args["app"]), "text": body})
                         return head_commands[:-1] + [command]
             if command is not None:
-                if state.needs_device_name(command[0]) and self._voice_input(tail_raw, None)[1] != command:
+                # App names select a local application, not a machine.
+                # Only an explicit literal prefix resolves without a fallback.
+                if state.needs_device_name(command[0]) and (
+                    status != "literal" or self._parse_literal_input_clause(tail_raw, None)[1] != command
+                ):
                     state.rejection = "请明确说出输入文字的设备，本次没有执行。"
                     return []
                 return head_commands + [command]
@@ -3361,7 +3365,7 @@ class HomeDevicesController:
         for join in re.finditer(self._DISPLAY_LINK + r"|并且?|及|再|顺便|同时|接着|然后|另外", name):
             raw = name[join.end():]
             for tail in dict.fromkeys((raw, self._strip_zh_filler(raw))):
-                if re.match(r"点|按|滑|返回|回|调|关|开|启动|进入|电量|锁屏", tail):
+                if re.match(r"点|按|滑|返回|回(?:主页|桌面|首页|去)|调|关|开|启动|进入|电量|锁屏", tail):
                     return True
                 if tail and self._parse_fleet_action_for_target(target, tail, tail, is_explicit_target=False):
                     return True
