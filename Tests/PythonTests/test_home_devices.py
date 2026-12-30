@@ -1159,6 +1159,20 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertEqual(ctrl.execute_action.call_args_list,
                              [call("primary", "off"), call("remote_mac", "off"), call("remote_mac", "set_volume", value=50)])
 
+    def test_display_list_pause_never_transfers_mac_audio_to_a_phone(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for strict in (False, True):
+                for prefix in ("关闭横屏和，远程Mac，", "关闭横屏还有，远程Mac，", "关闭横屏、竖屏和，远程Mac，",
+                               "关闭横屏，远程Mac、", "关闭横屏、远程Mac、", "关闭横屏、远程Mac，"):
+                    for tail in ("音量50%", "打开声音"):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(prefix + "从静音切换到" + tail, active_target="android_primary",
+                                          require_complete=strict)
+                        ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

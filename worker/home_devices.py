@@ -3520,10 +3520,14 @@ class HomeDevicesController:
                     # after a list delimiter still belongs to that list.
                     joined = clause[previous_start:cursor]
                     audio = self._named_mac_command(joined)
+                    before = "".join(sub_clauses[-2].split()) if len(sub_clauses) >= 2 else ""
+                    if audio is not None and not self._match_fleet_target(sc.lower()) and (
+                        "、" in previous_separator or separator not in ("，", ",")
+                        or self._DISPLAY_JOIN.search(before)
+                    ):
+                        state.rejection = "请分别说清屏幕列表和音量操作的电脑。"
+                        return []
                     if audio and audio[0][1] in ("mute_on", "unmute", "set_volume"):
-                        if "、" in previous_separator:
-                            state.rejection = "请分别说清屏幕列表和音量操作的电脑。"
-                            return []
                         sub_clauses[-1] = joined
                         continue
                 previous_start, previous_separator = start, separator
