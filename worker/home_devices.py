@@ -2643,11 +2643,6 @@ class HomeDevicesController:
                 or self._VOICE_NEGATIVE_PREFIX.match(lower)):
             return []
 
-        # Without a conjunction, keep a navigation destination out of
-        # the power parser for this individual clause as well.
-        if "快捷指令" not in lower and re.search(r"(?:打开|启动|进入).+回(?:到)?主屏", lower):
-            return []
-
         # The CLI also uses this clause parser without strict mode. Give
         # explicit Mac audio requests the same full validation in both paths.
         if "快捷指令" not in cleaned_lower and re.search(r"静音|声音", cleaned_lower):
@@ -3527,6 +3522,35 @@ class HomeDevicesController:
         compact = self._strip_zh_filler("".join(part.split()))
         return self._DISPLAY_COUNT.match(compact) is not None
 
+    def _home_screen_action(self, chunk: str, active: str | None) -> list[_VoiceCommand]:
+        text = "".join(chunk.split()).lower().rstrip("。！!")
+        nav = r"返?回到?主屏(?:幕)?"
+        # Only a whole shortcut name is eligible. Leave its exact spelling
+        # to the existing shortcut parser, including optional colon syntax.
+        shortcut = re.fullmatch(
+            rf"(.+?)(?:执行|运行|打开)?快捷指令[:：]?((?:{nav}))", text)
+        if shortcut:
+            owner = self._strip_zh_filler(shortcut[1])
+            hit = self._match_fleet_target(owner)
+            if not hit or hit[2] != owner:
+                return []
+            if hit[1] == "computer":
+                return self._named_mac_command(chunk) or []
+            if self.config["phones"][hit[0]].get("backend") == "iphone_mirroring":
+                return self._parse_fleet_action_for_target(hit[0], chunk, text, is_explicit_target=True)
+            return []
+        action = re.fullmatch(rf"(.*?)(?:{nav})", self._strip_zh_filler(text))
+        if not action:
+            return []
+        if action[1]:
+            hit = self._match_fleet_target(action[1])
+            if not hit or hit[1] != "phone" or hit[2] != action[1]:
+                return []
+            active = hit[0]
+        if active and active in self.config.get("phones", {}):
+            return [(active, "home", {})]
+        return []
+
     def _paused_audio(self, first: str, second: str) -> list[_VoiceCommand] | None:
         """Bind a free-standing device name and one complete audio predicate."""
         subject = "".join(first.split()).lower()
@@ -3637,13 +3661,10 @@ class HomeDevicesController:
         if self._VOICE_CHOICE.search(raw):
             state.rejection = "请选定一个要执行的操作，本次没有执行。"
             return []
-        # Reject ambiguous app + home-screen navigation before any
-        # conjunction can split it into a partial app or display action.
-        compact_action = self._strip_zh_filler(re.sub(r"[\s，,、]", "", raw.lower()))
-        join = self._DISPLAY_LINK + r"|并且?|再|顺便|同时|接着|然后"
-        if re.search(rf"(?:打开|启动|进入|快捷指令)[^；;。]+(?:{join})回(?:到)?主屏", compact_action):
-            state.rejection = "请把应用操作和回到主屏幕分开说，本次没有执行。"
-            return []
+        # Use the regular clause scanner for every navigation sequence.
+        # The CLI must not execute the first half of an unresolved pair.
+        if re.search(r"回到?主屏", re.sub(r"[\s，,、]", "", raw)):
+            state.strict = True
         # A soft pause in an audio sequence must not let the legacy CLI
         # combine distinct devices or interpret a shortcut name as a TV verb.
         if re.search(r"[，,、]", raw) and re.search(r"静音|声音|音量", raw):
@@ -3803,7 +3824,14 @@ class HomeDevicesController:
                 if display_action is None:
                     state.rejection = "屏幕数量或范围与已点名的屏幕不一致，请逐一说出。"
                     return []
-                if (continuation in ("恢复声音", "恢复音量") and audio_target
+                if re.search(r"回到?主屏", continuation):
+                    # Only a complete, explicitly owned navigation command
+                    # may use this phrase. Never fall back to display power.
+                    mac_command = self._home_screen_action(chunk, provisional_target if may_follow_up else None)
+                    if not mac_command:
+                        state.rejection = "请说清回到主屏幕的手机或完整快捷指令名，本次没有执行。"
+                        return []
+                elif (continuation in ("恢复声音", "恢复音量") and audio_target
                         and audio_target == state.previous_device == provisional_target
                         and self.config.get("phones", {}).get(audio_target, {}).get("backend") == "android_adb"):
                     mac_command = [(audio_target, "unmute", {})]
