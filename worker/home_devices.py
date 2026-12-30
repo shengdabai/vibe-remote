@@ -1734,8 +1734,12 @@ class HomeDevicesController:
     _DISPLAY_COUNT = re.compile(r"([一二两三四五六七八九十\d]+)(?:个|块)")
     _DISPLAY_NUMBERED_NOUN = re.compile(r"([一二两三四五六七八九十\d]+)([个块])(?:显示器|屏幕?)")
     _DISPLAY_POWER = re.compile(r"开|打开|开启|唤醒|开机|点亮|亮屏|关|关闭|关掉|关上|关了|熄屏|息屏|关机|待机")
-    _DISPLAY_JOIN = re.compile(r"(?:还有|以及|连同|另外|和|与)$")
-    _EXPLICIT_DISPLAY_GROUP = re.compile(r"全屋屏幕|所有屏幕|全部屏幕|本机双屏|双屏|电脑屏幕")
+    _DISPLAY_LINK = r"(?:还有|以及|连同|另外|加上|和|与|及|跟)"
+    _DISPLAY_JOIN = re.compile(_DISPLAY_LINK + r"$")
+    _EXPLICIT_DISPLAY_GROUP = re.compile(
+        r"(?:本机|(?:mac)?studio)(?:电脑)?(?:双屏|(?:所有|全部)?(?:显示器|屏幕?))"
+        r"|全屋屏幕|所有屏幕|全部屏幕|双屏|电脑屏幕"
+    )
     _WHOLE_DISPLAY_GROUPS = {"全屋屏幕", "所有屏幕", "全部屏幕"}
 
     def _display_parts(
@@ -1794,7 +1798,7 @@ class HomeDevicesController:
             added += len(group)
         counts = {parse_spoken_int(value) for value in self._DISPLAY_COUNT.findall(rest)}
         rest = self._DISPLAY_COUNT.sub("", rest)
-        rest = re.sub(r"(?:还有|以及|连同|另外|和|与|全部|所有|一起|显示器|屏幕|屏)", "", rest)
+        rest = re.sub(self._DISPLAY_LINK + r"|(?:全部|所有|一起|显示器|屏幕|屏)", "", rest)
         return list(dict.fromkeys(named)), rest, counts, ambiguous
 
     def _display_fragment(self, clause: str) -> tuple[list[str], str]:
@@ -3285,14 +3289,25 @@ class HomeDevicesController:
                 if state.strict and self._is_ambiguous_voice_clause(chunk):
                     state.rejection = "没有执行，请逐条说清每项操作和目标设备。"
                     return []
-                parsed = shared_display or self._parse_single_clause(
+                # The entire list may contain multiple independent actions.
+                # A single fragment still uses the strict display grammar.
+                display_action = shared_display or (self._shared_display_action([chunk]) if state.strict else [])
+                if display_action is None:
+                    state.rejection = "屏幕数量或范围与已点名的屏幕不一致，请逐一说出。"
+                    return []
+                parsed = display_action or self._parse_single_clause(
                     chunk, active_target=provisional_target,
                     allow_followup=may_follow_up,
                 )
-                if state.strict and parsed and not shared_display:
+                if state.strict and parsed and not display_action:
                     displays = [target for target, _, _ in parsed
                                 if target in self.config.get("displays", {}) or target == self._LOCAL_DISPLAY_GROUP]
-                    named, _, counts, ambiguous = self._display_parts(chunk)
+                    named, rest, counts, ambiguous = self._display_parts(chunk)
+                    if (named and any(op in ("on", "off") for _, op, _ in parsed)
+                            and (not displays or (re.search(self._DISPLAY_LINK, cleaned)
+                                                 and not self._DISPLAY_POWER.fullmatch(rest)))):
+                        state.rejection = "请把屏幕和其他设备的操作分开说，本次没有执行。"
+                        return []
                     physical = set(self._physical_displays(displays))
                     if displays and (
                         ambiguous or (counts and counts != {len(physical)})
@@ -3305,6 +3320,9 @@ class HomeDevicesController:
                     if not may_follow_up and (state.strict or not allow_display_followup):
                         named, remainder = self._display_fragment(chunk)
                         state.display_fragment |= bool(named) and not remainder
+                # Later clauses can deliberately undo and repeat a power
+                # command. Only collapse duplicates within this clause.
+                power_seen = set()
                 for cmd in parsed:
                     if cmd[0] == "control_target" and cmd[1] == "switch":
                         nxt = str(cmd[2].get("text") or "local")
@@ -3315,8 +3333,9 @@ class HomeDevicesController:
                         commands.append(cmd)
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
-                    if key not in seen:
-                        seen.add(key)
+                    unique = power_seen if state.strict and cmd[1] in ("on", "off") else seen
+                    if key not in unique:
+                        unique.add(key)
                         commands.append(cmd)
         if commands and state.unresolved_refusal:
             state.rejection = "请把不执行的操作和要执行的操作分开说，本次没有执行。"
