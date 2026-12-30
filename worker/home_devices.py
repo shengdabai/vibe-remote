@@ -2004,7 +2004,7 @@ class HomeDevicesController:
 
         # A requested audio state may itself include “打开”. Resolve it
         # before the generic application parser can consume that verb.
-        if not is_phone and "静音" in lower:
+        if (not is_phone or audio_subject is not None) and "静音" in lower:
             change = self._MAC_AUDIO_CHANGE.search(lower)
             if change:
                 prefix, end = lower[:change.start()], lower[change.end():]
@@ -3330,10 +3330,13 @@ class HomeDevicesController:
         text = "".join(original.split()).lower()
         target_text = text.partition("快捷指令")[0]
         change = self._MAC_AUDIO_CHANGE.search(target_text)
-        if change and "静音" in target_text:
+        transition = change and "静音" in target_text and "快捷指令" not in text
+        if transition:
             target_text = target_text[:change.start()]
         hit = self._match_fleet_target(target_text)
-        if not hit or hit[1] != "computer":
+        if not hit:
+            return [] if transition else None
+        if hit[1] != "computer" and not transition:
             return None
         target, _, alias = hit
         name = re.escape(alias)
@@ -3369,6 +3372,11 @@ class HomeDevicesController:
                     target, clause, self._strip_zh_filler(text), is_explicit_target=True,
                     audio_subject=subject or "",
                 )
+                if hit[1] == "phone":
+                    # Android has a toggle, not an idempotent mute-on key.
+                    if self.config["phones"][target].get("backend") != "android_adb":
+                        return []
+                    return [cmd for cmd in command if cmd[1] in ("unmute", "set_volume")]
                 return [cmd for cmd in command if cmd[1] in ("mute_on", "unmute", "set_volume")]
             return None
         raw_app = match[3]
@@ -3490,6 +3498,12 @@ class HomeDevicesController:
         if self._VOICE_CHOICE.search(raw):
             state.rejection = "请选定一个要执行的操作，本次没有执行。"
             return []
+        # A soft pause in an audio sequence must not let the legacy CLI
+        # combine distinct devices or interpret a shortcut name as a TV verb.
+        if "静音" in raw and re.search(r"[，,、]", raw) and (
+            "快捷指令" in raw or self._MAC_AUDIO_CHANGE.search(raw)
+        ):
+            state.strict = True
         raw_hard = self._split_voice_clauses(raw, hard=True)
         hard_clauses: list[str] = []
         _tag_q_re = re.compile(
@@ -3525,8 +3539,12 @@ class HomeDevicesController:
                 # A partial “从静音…” is not an action for the active phone.
                 if ("快捷指令" not in compact and not change
                         and re.search(r"(?:从|由)(?:正常)?(?:非静音|静音|有声音?|声音|音量)", self._strip_zh_filler(compact))):
-                    state.rejection = "请把设备名称和完整的声音切换操作连在一起说。"
-                    return []
+                    opening = re.fullmatch(r"(?:请|帮我|给我)*(?:打开|开启|启动)(.+)", compact)
+                    known_app = opening and self._resolve_local_mac_app_alias(opening[1])
+                    named = self._named_mac_command(sc) if not known_app else None
+                    if not known_app and not (named and named[0][1] == "open_app"):
+                        state.rejection = "请把设备名称和完整的声音切换操作连在一起说。"
+                        return []
                 if sub_clauses and "静音" in compact and change and "快捷指令" not in compact:
                     # Retain the original offsets and separators. A device
                     # after a list delimiter still belongs to that list.
@@ -3848,7 +3866,7 @@ class HomeDevicesController:
         input_ops = {"input_text", "app_input_text"}
         if state.rejection:
             return {"matched": True, "ok": False, "speech": state.rejection}
-        if require_complete and state.unmatched and (cmds or state.display_fragment):
+        if state.strict and state.unmatched and (cmds or state.display_fragment):
             # Partial matches must not do anything before another executor sees the full request.
             result = {"matched": False, "partial": True, "contains_input": any(op in input_ops for _, op, _ in cmds)}
             if (

@@ -1218,6 +1218,35 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.handle_voice("关闭横屏还有啊，远程Mac，从静音切换到" + tail, require_complete=True)
                 ctrl.execute_action.assert_not_called()
 
+    def test_phone_transition_uses_the_explicit_owner_and_entire_destination(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["phones"]["android_secondary"]["aliases"].extend(["音量50%", "打开声音"])
+            ctrl.config["computers"]["local_mac"].setdefault("apps", {})["从音量到音质"] = "MyApp"
+            for strict in (False, True):
+                base = "关闭横屏、远程Mac，手机从静音切换到"
+                for suffix, command in (("打开声音", call("android_primary", "unmute")),
+                                        ("非静音", call("android_primary", "unmute")),
+                                        ("音量50%", call("android_primary", "set_volume", value=50))):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(base + suffix + "，打开电视", require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call("primary", "off"), call("remote_mac", "off"), command, call("tv", "on")])
+                for text in (base, base + "音量180%", base + "，打开声音", "从静音切换到远程Mac打开声音",
+                             "从静音切换到关闭远程Mac静音", base + "不明确"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(text, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机执行快捷指令从静音，打开电视", require_complete=strict)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("local_mac", "run_shortcut", app="从静音"), call("tv", "on")])
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("打开从音量到音质", require_complete=strict)
+                ctrl.execute_action.assert_called_once_with("local_mac", "open_app", app="MyApp")
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
