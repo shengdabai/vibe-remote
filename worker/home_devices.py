@@ -1932,7 +1932,13 @@ class HomeDevicesController:
             value, label = match[1] or match[4], match[2] or match[3]
         elif state in ("静音", "静音模式"):
             return "mute_on"
-        elif re.fullmatch(switch, state) and (label_match := re.search(rf"({noun})$", prefix)):
+        elif re.fullmatch(switch, state):
+            # A source introduced by 从/由 is not the switch being set.
+            subject = re.split(r"[从由]", prefix, maxsplit=1)[0]
+            subject = re.sub(r"(?:先|直接|稍微|现在|立刻|马上)+$", "", subject)
+            label_match = re.search(rf"({noun}|音量)$", subject)
+            if not label_match:
+                return None
             value, label = state, label_match[1]
         else:
             return None
@@ -3344,10 +3350,10 @@ class HomeDevicesController:
                 # One named computer and at most one source state. Never
                 # discard a refusal or a second device before the transition.
                 prefix = text[:change.start()]
-                polite = r"(?:请你?|麻烦你?|帮我|给我|现在|立刻|马上|先|把|将|在|用)*"
+                polite = r"(?:请你?|麻烦你?|帮我|给我|现在|立刻|马上|先|直接|稍微|把|将|在|用)*"
                 if not re.fullmatch(
-                    rf"{polite}{name}(?:上)?(?:的)?{polite}"
-                    r"(?:(?:声音|音量)(?=从|由))?"
+                    rf"{polite}{name}(?:上)?(?:的)?[，,]?{polite}"
+                    rf"(?:(?:声音|音量){polite}(?=从|由))?"
                     r"(?:(?:从|由)?(?:正常)?(?:非静音|静音|有声音?|声音|音量)(?:模式|开关|状态)?)?", prefix,
                 ):
                     return []

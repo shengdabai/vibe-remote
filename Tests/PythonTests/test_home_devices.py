@@ -1088,6 +1088,30 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 self.assertEqual(ctrl.execute_action.call_args_list,
                                  [call("remote_mac", "set_volume", value=50), call("remote_mac", "set_volume", value=20)])
 
+    def test_audio_subject_is_distinct_from_the_starting_state(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for strict in (False, True):
+                for phrase, op in (("声音从静音切换到打开状态", "unmute"),
+                                   ("声音从静音切换到关闭状态", "mute_on"),
+                                   ("静音开关切换到关闭状态", "unmute"), ("直接切换到静音", "mute_on")):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("本机的" + phrase, require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with("local_mac", op)
+                for modifier in ("直接", "稍微", "的音量先", "的声音现在"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("本机" + modifier + "从静音切换到音量50%", require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with("local_mac", "set_volume", value=50)
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机静音；本机直接从静音切换到音量50%", require_complete=strict)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("local_mac", "mute_on"), call("local_mac", "set_volume", value=50)])
+            ctrl.execute_action.reset_mock()
+            ctrl.handle_voice("本机，请从静音切换到音量50%")
+            ctrl.execute_action.assert_called_once_with("local_mac", "set_volume", value=50)
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
