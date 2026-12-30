@@ -1583,7 +1583,8 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.execute_action.assert_called_once_with(ios, "shortcut", app=name)
                 for action in ("回主页", "回桌面", "回首页", "回去", "返回键", "回到主页", "回到桌面",
                                "回到首页", "回到上一级", "回上一级", "回退", "回车", "回车键", "回车一下吧",
-                               "回车键确认", "回到主屏幕"):
+                               "回车键确认", "回到主屏幕", "回车两次", "回车一次", "回车两下", "回车3次",
+                               "回车键按一下", "回车键确认提交", "回车提交表单"):
                     for prefix in ("声音执行快捷指令早安并", "声音打开微信并"):
                         ctrl.execute_action.reset_mock()
                         ctrl.handle_voice(prefix + action, require_complete=strict)
@@ -1599,6 +1600,26 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.handle_voice(phrase, require_complete=strict)
                     self.assertTrue(ctrl.execute_action.called, phrase)
                     self.assertTrue(all(c.args[1] == "on" for c in ctrl.execute_action.call_args_list))
+
+    def test_home_screen_navigation_stays_with_its_own_action(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ios = next(k for k, c in ctrl.config["phones"].items() if c["backend"] == "iphone_mirroring")
+            for strict in (False, True):
+                for phrase in ("打开微信并回到，主屏幕", "打开微信并回、到主屏幕", "打开微信并回到主，屏幕",
+                               "打开微信回到主屏幕", "打开微信，回到主屏幕"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                for phrase, expected in (
+                        ("打开电视，然后iPhone回到主屏幕", [call("tv", "on"), call(ios, "home")]),
+                        ("打开主屏；iPhone回到主屏幕", [call("primary", "on"), call(ios, "home")]),
+                        ("本机执行快捷指令：回到主屏幕", [call("local_mac", "run_shortcut", app="回到主屏幕")])):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, expected, phrase)
 
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
