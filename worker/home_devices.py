@@ -3362,7 +3362,7 @@ class HomeDevicesController:
 
     def _has_fleet_action_tail(self, target: str, name: str) -> bool:
         """Check actions specific to the named phone, without dispatching them."""
-        for join in re.finditer(self._DISPLAY_LINK + r"|并且?|及|再|顺便|同时|接着|然后|另外", name):
+        for join in re.finditer(self._DISPLAY_LINK + r"|并且?|及|再|顺便|同时|接着|然后|另外|后", name):
             raw = name[join.end():]
             for tail in dict.fromkeys((raw, self._strip_zh_filler(raw))):
                 if re.match(r"点|按|滑|返回|调|关|开|启动|进入|电量|锁屏|"
@@ -3541,19 +3541,25 @@ class HomeDevicesController:
             return []
         if shortcut:
             name = shortcut[2]
+            connector = self._DISPLAY_LINK + r"|并且?|再|顺便|同时|接着|然后|后"
             if (len(re.findall(nav, name)) != 1 or self._compound_shortcut(name)
-                    or self._has_fleet_action_tail(active, name)):
+                    or self._has_fleet_action_tail(active, name)
+                    or re.search(rf"(?:{connector})(?:返|返?回(?:到?主?)?)?$", name)):
                 return []
             if active in self.config.get("computers", {}):
-                expected = "run_shortcut"
-            elif self.config.get("phones", {}).get(active, {}).get("backend") == "iphone_mirroring":
-                expected = "shortcut"
-            else:
+                # Preserve application aliases for 打开 and exact names
+                # for 执行, using the existing Mac verb precedence.
+                parsed = self._named_mac_command(chunk)
+                return parsed if (parsed and parsed[0][0] == active
+                                  and parsed[0][1] in ("open_app", "run_shortcut")) else []
+            if self.config.get("phones", {}).get(active, {}).get("backend") != "iphone_mirroring":
                 return []
-            # Keep the exact original name and require a shortcut action,
-            # even if its title happens to contain some other device verb.
-            parsed = self._parse_fleet_action_for_target(active, chunk, text, is_explicit_target=bool(owner))
-            return parsed if parsed and parsed[0][1] == expected else []
+            # Once ownership and action are known, the title must not
+            # be reinterpreted as mirror, power or navigation commands.
+            title = re.search(r"快\s*捷\s*指\s*令\s*[:：]?\s*(.+)$", chunk.rstrip(" 。！!"))
+            if not title or "".join(title[1].split()).lower() != name:
+                return []
+            return [(active, "shortcut", {"app": title[1]})]
         return [(active, "home", {})] if active in self.config.get("phones", {}) else []
 
     def _paused_audio(self, first: str, second: str) -> list[_VoiceCommand] | None:
@@ -3697,6 +3703,7 @@ class HomeDevicesController:
         last_audio: dict[str, tuple[str, str, str]] = {}
         audio_target: str | None = None
         recent_state: dict[str, tuple[str, str, str]] = {}
+        last_front: dict[str, tuple[str, str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
         switched_phone: str | None = None
@@ -3918,6 +3925,7 @@ class HomeDevicesController:
                         switched_phone = nxt if nxt in self.config.get("phones", {}) else None
                         audio_target = None
                         state.previous_device = None
+                        last_front.pop(nxt, None)
                         if last_switch == nxt:
                             continue
                         last_switch = nxt
@@ -3984,8 +3992,17 @@ class HomeDevicesController:
                         if op in ("on", "off", "toggle"):
                             last_audio.pop(target, None)
                         commands.append(cmd)
+                    elif (op in ("home", "open_app", "close_app", "shortcut", "run_shortcut")
+                          and (target in self.config.get("phones", {}) or target in self.config.get("computers", {}))):
+                        if last_front.get(target) == key:
+                            continue
+                        last_front[target] = key
+                        if op in ("shortcut", "run_shortcut"):
+                            last_audio.pop(target, None)
+                        commands.append(cmd)
                     elif key not in seen:
                         seen.add(key)
+                        last_front.pop(target, None)
                         if op in ("on", "off", "toggle", "sleep", "wake", "run_shortcut", "shortcut"):
                             last_audio.pop(target, None)
                         commands.append(cmd)

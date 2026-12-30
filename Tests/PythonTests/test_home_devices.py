@@ -1668,6 +1668,36 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.handle_voice(phrase, require_complete=strict)
                     self.assertEqual(ctrl.execute_action.call_args_list, expected, phrase)
 
+    def test_home_screen_shortcut_ownership_and_repeated_navigation(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ios = next(k for k, c in ctrl.config["phones"].items() if c["backend"] == "iphone_mirroring")
+            apps = ctrl.config["computers"]["local_mac"].setdefault("apps", {})
+            apps.update({"快捷指令回到主屏幕": "Calendar", "快捷指令：回到主屏幕": "Calendar"})
+            for strict in (False, True):
+                for title in ("回到主屏幕并", "回到主屏幕并回到主", "回到主屏幕后关闭电视", "回到主屏幕后打开微信"):
+                    for owner in ("本机", "在iPhone上", "切到iPhone，然后"):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(owner + "执行快捷指令：" + title, require_complete=strict)
+                        ctrl.execute_action.assert_not_called()
+                for phrase, end in (
+                        ("本机打开快捷指令回到主屏幕", call("local_mac", "open_app", app="Calendar")),
+                        ("本机打开快捷指令：回到主屏幕", call("local_mac", "open_app", app="Calendar")),
+                        ("本机执行快捷指令：回到主屏幕", call("local_mac", "run_shortcut", app="回到主屏幕")),
+                        ("在iPhone上打开快捷指令：回到主屏幕镜像", call(ios, "shortcut", app="回到主屏幕镜像"))):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [end], phrase)
+                for word, step in (("回到主屏幕", call(ios, "home")),
+                                   ("打开快捷指令：回到主屏幕镜像", call(ios, "shortcut", app="回到主屏幕镜像"))):
+                    ctrl.execute_action.reset_mock()
+                    action = "切到iPhone，然后" + word
+                    ctrl.handle_voice(action + "，然后打开微信，然后" + action, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [
+                        call("control_target", "switch", text=ios), step, call(ios, "open_app", app="微信"), step])
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
