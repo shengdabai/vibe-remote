@@ -994,6 +994,29 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 self.assertEqual(ctrl.execute_action.call_args_list,
                                  [call("primary", "off"), call("secondary", "on"), call("remote_mac", "on")])
 
+    def test_separate_non_power_action_and_spoken_audio_states(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase, op in (("切换为静音状态", "mute_on"), ("从静音切换到有声音", "unmute"),
+                               ("从静音切换到声音模式", "unmute"), ("静音开关切换到关闭状态", "unmute"),
+                               ("从静音切换到打开声音", "unmute"), ("切换到打开静音", "mute_on")):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机" + phrase, require_complete=True)
+                ctrl.execute_action.assert_called_once_with("local_mac", op)
+            for tail, expected in (("打开日历", call("remote_mac", "open_app", app="Calendar")),
+                                   ("亮度调到60%", call("remote_mac", "brightness", value=60)),
+                                   ("静音", call("remote_mac", "mute_on"))):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("关闭横屏、竖屏，远程Mac" + tail, require_complete=True)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("primary", "off"), call("secondary", "off"), expected])
+            for particle in ("哦", "呀", "一下哦", "呗", "啦"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机执行快捷指令早安和控制远程Mac" + particle, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

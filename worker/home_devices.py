@@ -1920,7 +1920,8 @@ class HomeDevicesController:
     def _mute_destination(text: str, prefix: str) -> str | None:
         """Interpret the whole requested state. A bare switch value needs a named switch."""
         state = text.rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢")
-        if re.fullmatch(r"(?:正常)?(?:非静音(?:模式)?|有声(?:模式)?|声音|音量)", state):
+        state = state.removesuffix("状态").removesuffix("模式")
+        if re.fullmatch(r"(?:正常)?(?:非静音|有声音?|声音|音量)", state):
             return "unmute"
         switch = r"打开|开启|开|关闭|关掉|关|取消|解除|启用|禁用"
         noun = r"静音(?:模式|开关)?|声音(?:开关)?"
@@ -1991,6 +1992,17 @@ class HomeDevicesController:
                     break
         action_rem = re.sub(r"^(?:的|上|里|里面|把|帮我|帮|请|麻烦|先|现在|直接)+", "", action_rem)
         action_rem = re.sub(r"(?:一下|吧)$", "", action_rem)
+
+        # A requested audio state may itself include “打开”. Resolve it
+        # before the generic application parser can consume that verb.
+        if not is_phone and "静音" in lower:
+            change = re.search(r"(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?|切换(?=(?:正常)?(?:声音|音量|有声|非静音))", lower)
+            if change:
+                prefix, end = lower[:change.start()], lower[change.end():]
+                states = {self._mute_destination(part, prefix) for part in re.split(r"并且?|同时|和", end)}
+                if len(states) != 1 or None in states:
+                    return []
+                return [(target_id, states.pop(), {})]
 
         # 3b. Android status bar panels & safe close_app (strictly anchored on action remainder)
         if is_phone and not is_iphone:
@@ -2066,13 +2078,6 @@ class HomeDevicesController:
             return [(target_id, "unmute", {})]
         if "静音" in lower:
             if not is_phone:
-                change = re.search(r"(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?|切换(?=(?:正常)?(?:声音|音量|有声|非静音))", lower)
-                if change:
-                    prefix, end = lower[:change.start()], lower[change.end():]
-                    states = {self._mute_destination(part, prefix) for part in re.split(r"并且?|同时|和", end)}
-                    if len(states) != 1 or None in states:
-                        return []
-                    return [(target_id, states.pop(), {})]
                 if re.search(r"(?:关闭|关掉|关)静音|静音(?:模式|开关)?(?:关闭|关掉|关|取消|解除)", lower):
                     return [(target_id, "unmute", {})]
                 if "切换" not in lower:
@@ -3278,9 +3283,10 @@ class HomeDevicesController:
         for join in re.finditer(self._DISPLAY_LINK + r"|并|再|顺便|同时|接着|然后", compact):
             tail = compact[join.end():]
             # Parse the suffix without executing it. Do not recurse on a nested shortcut.
-            if "快捷指令" in tail or (tail and self._parse_single_clause(tail, allow_followup=False)):
-                return True
-            action = self._strip_zh_filler(tail).rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢")
+            action = self._power_phrase(self._strip_zh_filler(tail)).rstrip("了")
+            for candidate in dict.fromkeys((tail, action)):
+                if "快捷指令" in candidate or (candidate and self._parse_single_clause(candidate, allow_followup=False)):
+                    return True
             if self._VOICE_REFUSED_ACTION.search(tail) or self._detect_on_off(tail) or self._detect_on_off(action) or re.search(
                 r"启动|运行|切到|切换|切歌|切屏|切回|回到本机|回到电脑|调|静音|休眠|锁屏|播放|暂停|[上下](?:一)?(?:首|曲|首歌)", tail,
             ):
@@ -3387,8 +3393,10 @@ class HomeDevicesController:
                     predicate = bool(self._DISPLAY_POWER.fullmatch(tail))
                     if unclear or (tail and not predicate):
                         if j > i + 1 and named and has_verb:
-                            yield parts[i], None, False
-                            return
+                            pauses = [k for k in range(i + 1, j + 1) if breaks[k] in ("，", ",")]
+                            if pauses != [j]:
+                                yield parts[i], None, False
+                                return
                         break
                     if predicate and has_verb:
                         # Decide ownership of intermediate names before
