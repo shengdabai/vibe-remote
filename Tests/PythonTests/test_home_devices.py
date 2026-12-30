@@ -1043,6 +1043,29 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.handle_voice("本机执行快捷指令早安和控制远程Mac" + tail, require_complete=True)
                 ctrl.execute_action.assert_not_called()
 
+    def test_one_audio_target_and_consecutive_volume_settings(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for text in ("远程Mac不要从静音切换到打开声音", "远程Mac别从静音切换到音量50%", "远程Mac别恢复静音",
+                         "本机不从静音切换到音量50%", "本机和远程Mac从静音切换到打开声音",
+                         "打开电视和远程Mac切换到静音", "关闭横屏和远程Mac从静音切换到音量50%"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice(text, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+            for name, target in (("本机", "local_mac"), ("远程Mac", "remote_mac")):
+                for level in ("50%了", "50%哦了", "百分之五十"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(name + "从静音切换到音量" + level, require_complete=True)
+                    ctrl.execute_action.assert_called_once_with(target, "set_volume", value=50)
+                for prefix in ("从静音切换到音量", "音量调到"):
+                    ctrl.execute_action.reset_mock()
+                    text = "，".join(name + prefix + str(value) + "%" for value in (50, 50, 20, 50))
+                    ctrl.handle_voice(text, require_complete=True)
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call(target, "set_volume", value=v) for v in (50, 20, 50)])
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

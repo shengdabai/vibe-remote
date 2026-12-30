@@ -2002,8 +2002,8 @@ class HomeDevicesController:
             if change:
                 prefix, end = lower[:change.start()], lower[change.end():]
                 level = re.fullmatch(
-                    r"(?:音量|声音)(?:调到|调成|设为|到)?(\d{1,3}|一百|[一二两三四五六七八九]?十[一二三四五六七八九]?)[%％]?",
-                    self._power_phrase(end),
+                    r"(?:音量|声音)(?:调到|调成|设为|到)?(?:百分之)?([\d零〇一二两三四五六七八九十百]{1,3})[%％]?",
+                    end.rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢喔~～"),
                 )
                 if level:
                     value = parse_spoken_int(level[1])
@@ -3332,7 +3332,16 @@ class HomeDevicesController:
         if not match:
             # A remote computer can also name its display. An audio
             # transition must not fall through to the display power parser.
-            if "静音" in text and "快捷指令" not in text and self._MAC_AUDIO_CHANGE.search(text):
+            change = self._MAC_AUDIO_CHANGE.search(text)
+            if "静音" in text and "快捷指令" not in text and change:
+                # One named computer and at most one source state. Never
+                # discard a refusal or a second device before the transition.
+                prefix = text[:change.start()]
+                if not re.fullmatch(
+                    rf"(?:请|麻烦|帮我|给我|请你|现在|先|把|将|在|用)*{name}(?:上)?(?:的)?"
+                    r"(?:(?:从|由|把|将)?(?:正常)?(?:非静音|静音|有声音?|声音|音量)(?:模式|开关|状态)?)?", prefix,
+                ):
+                    return []
                 command = self._parse_fleet_action_for_target(
                     target, clause, self._strip_zh_filler(text), is_explicit_target=True,
                 )
@@ -3611,8 +3620,13 @@ class HomeDevicesController:
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
                     target, op, args = key
-                    if target in self.config.get("computers", {}) and op in ("mute_on", "unmute", "mute"):
-                        # Keep alternating mute requests in spoken order.
+                    if target in self.config.get("computers", {}) and op in (
+                        "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
+                    ):
+                        # Only consecutive identical settings are redundant.
+                        # Relative adjustments and toggles are never idempotent.
+                        if op == "set_volume" and commands and commands[-1] == cmd:
+                            continue
                         commands.append(cmd)
                     elif state.strict and (op in ("on", "off", "toggle", "brightness")
                                          or target in self.config.get("air_conditioners", {})):
