@@ -2643,11 +2643,6 @@ class HomeDevicesController:
                 or self._VOICE_NEGATIVE_PREFIX.match(lower)):
             return []
 
-        # A navigation tail after an app name must not be reinterpreted
-        # as a request to power on a physical display.
-        if re.search(r"(?:打开|启动|进入|快捷指令).+(?:并且?|和|再|及|同时|顺便)回(?:到)?主屏", cleaned_lower):
-            return []
-
         # The CLI also uses this clause parser without strict mode. Give
         # explicit Mac audio requests the same full validation in both paths.
         if "快捷指令" not in cleaned_lower and re.search(r"静音|声音", cleaned_lower):
@@ -3371,7 +3366,9 @@ class HomeDevicesController:
             raw = name[join.end():]
             for tail in dict.fromkeys((raw, self._strip_zh_filler(raw))):
                 if re.match(r"点|按|滑|返回|调|关|开|启动|进入|电量|锁屏|"
-                            r"回(?:到)?(?:主页|桌面|首页|主屏|上一级|上一页|上一层|上页)|回去|回退|回车", tail):
+                            r"回(?:到)?(?:主页|桌面|首页|主屏|上一级|上一页|上一层|上页)|回去|回退", tail):
+                    return True
+                if re.fullmatch(r"回车(?:键)?(?:一下)?(?:发送|确认|提交|换行)?[吧啊呀哦啦呢了]*", tail):
                     return True
                 if tail and self._parse_fleet_action_for_target(target, tail, tail, is_explicit_target=False):
                     return True
@@ -3634,6 +3631,12 @@ class HomeDevicesController:
             return []
         if self._VOICE_CHOICE.search(raw):
             state.rejection = "请选定一个要执行的操作，本次没有执行。"
+            return []
+        # Reject ambiguous app + home-screen navigation before any
+        # conjunction can split it into a partial app or display action.
+        compact_action = self._strip_zh_filler("".join(raw.split()).lower())
+        if re.search(r"(?:打开|启动|进入|快捷指令).+回(?:到)?主屏", compact_action):
+            state.rejection = "请把应用操作和回到主屏幕分开说，本次没有执行。"
             return []
         # A soft pause in an audio sequence must not let the legacy CLI
         # combine distinct devices or interpret a shortcut name as a TV verb.

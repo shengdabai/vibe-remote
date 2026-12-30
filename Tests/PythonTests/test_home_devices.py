@@ -1577,16 +1577,28 @@ class HomeDevicesControllerTests(unittest.TestCase):
             ios = next(k for k, c in ctrl.config["phones"].items() if c["backend"] == "iphone_mirroring")
             ctrl.config["phones"][ios]["aliases"].append("声音")
             for strict in (False, True):
-                for name in ("早安并回顾", "出门和回家"):
+                for name in ("早安并回顾", "出门和回家", "上班和回车间"):
                     ctrl.execute_action.reset_mock()
                     ctrl.handle_voice("声音执行快捷指令" + name, require_complete=strict)
                     ctrl.execute_action.assert_called_once_with(ios, "shortcut", app=name)
                 for action in ("回主页", "回桌面", "回首页", "回去", "返回键", "回到主页", "回到桌面",
-                               "回到首页", "回到上一级", "回上一级", "回退", "回车", "回车键", "回到主屏幕"):
+                               "回到首页", "回到上一级", "回上一级", "回退", "回车", "回车键", "回车一下吧",
+                               "回车键确认", "回到主屏幕"):
                     for prefix in ("声音执行快捷指令早安并", "声音打开微信并"):
                         ctrl.execute_action.reset_mock()
                         ctrl.handle_voice(prefix + action, require_complete=strict)
                         ctrl.execute_action.assert_not_called()
+
+                for prefix in ("声音执行快捷指令早安", "声音打开微信"):
+                    for link in ("并请", "并帮我", "并且", "与", "跟", "和", "然后"):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(prefix + link + "回到主屏幕", require_complete=strict)
+                        ctrl.execute_action.assert_not_called()
+                for phrase in ("打开主屏", "打开主屏和副屏"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    self.assertTrue(ctrl.execute_action.called, phrase)
+                    self.assertTrue(all(c.args[1] == "on" for c in ctrl.execute_action.call_args_list))
 
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
