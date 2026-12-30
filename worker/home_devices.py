@@ -3243,7 +3243,7 @@ class HomeDevicesController:
         seen: set[tuple[str, str, str]] = set()
         # Track the last requested state per physical target. A group command
         # can invalidate a prior individual command and vice versa.
-        recent_state: dict[str, tuple[str, str]] = {}
+        recent_state: dict[str, tuple[str, str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
         for clause in hard_clauses:
@@ -3334,16 +3334,21 @@ class HomeDevicesController:
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
                     target, op, args = key
-                    if state.strict and (op in ("on", "off", "toggle")
+                    if state.strict and (op in ("on", "off", "toggle", "brightness")
                                          or target in self.config.get("air_conditioners", {})):
                         devices = (list(self.config["air_conditioners"]) if target == "ac_all"
                                    else self._physical_displays([target]))
                         # Repeated TV requests can otherwise toggle the same IR
                         # key twice. Intervening changes must restore eligibility.
-                        if devices and all(recent_state.get(k) == (op, args) for k in devices):
+                        # System display sleep and individual monitor inputs
+                        # are different operations even in the same direction.
+                        # AC groups, in contrast, dispatch the same operation
+                        # to each member as an individual AC request.
+                        effect = ("ac", op, args) if target == "ac_all" or target in self.config.get("air_conditioners", {}) else key
+                        if devices and all(recent_state.get(k) == effect for k in devices):
                             continue
                         for k in devices:
-                            recent_state[k] = (op, args)
+                            recent_state[k] = effect
                         commands.append(cmd)
                     elif key not in seen:
                         seen.add(key)

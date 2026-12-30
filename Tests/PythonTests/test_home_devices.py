@@ -726,6 +726,26 @@ class HomeDevicesControllerTests(unittest.TestCase):
             ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text",
                                                        app="Notes", text="关闭本机所有屏幕和电视")
 
+    def test_system_display_sleep_and_individual_output_actions_are_distinct(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for text, expected in (
+                ("关闭本机所有屏幕，然后关闭竖屏", [call("local_all", "off"), call("secondary", "off")]),
+                ("打开本机所有屏幕，打开竖屏", [call("local_all", "on"), call("secondary", "on")]),
+                ("关闭横屏，关闭竖屏，关闭本机所有屏幕",
+                 [call("primary", "off"), call("secondary", "off"), call("local_all", "off")]),
+                ("打开竖屏，竖屏亮度0，打开竖屏",
+                 [call("secondary", "on"), call("secondary", "brightness", value=0), call("secondary", "on")]),
+                ("打开竖屏，打开本机双屏，打开竖屏",
+                 [call("secondary", "on"), call("local_all", "on"), call("secondary", "on")]),
+            ):
+                with self.subTest(text=text):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(text, require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list, expected)
+
     def test_power_dedup_follows_effective_device_changes(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
