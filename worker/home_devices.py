@@ -1916,6 +1916,8 @@ class HomeDevicesController:
             return None
         return best[1], best[2], best[3]
 
+    _MAC_AUDIO_CHANGE = re.compile(r"(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?|切换(?=(?:正常)?(?:声音|音量|有声|非静音))")
+
     @staticmethod
     def _mute_destination(text: str, prefix: str) -> str | None:
         """Interpret the whole requested state. A bare switch value needs a named switch."""
@@ -1996,9 +1998,16 @@ class HomeDevicesController:
         # A requested audio state may itself include “打开”. Resolve it
         # before the generic application parser can consume that verb.
         if not is_phone and "静音" in lower:
-            change = re.search(r"(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?|切换(?=(?:正常)?(?:声音|音量|有声|非静音))", lower)
+            change = self._MAC_AUDIO_CHANGE.search(lower)
             if change:
                 prefix, end = lower[:change.start()], lower[change.end():]
+                level = re.fullmatch(
+                    r"(?:音量|声音)(?:调到|调成|设为|到)?(\d{1,3}|一百|[一二两三四五六七八九]?十[一二三四五六七八九]?)[%％]?",
+                    self._power_phrase(end),
+                )
+                if level:
+                    value = parse_spoken_int(level[1])
+                    return [(target_id, "set_volume", {"value": value})] if value is not None and 0 <= value <= 100 else []
                 states = {self._mute_destination(part, prefix) for part in re.split(r"并且?|同时|和", end)}
                 if len(states) != 1 or None in states:
                     return []
@@ -3283,7 +3292,12 @@ class HomeDevicesController:
         for join in re.finditer(self._DISPLAY_LINK + r"|并|再|顺便|同时|接着|然后", compact):
             tail = compact[join.end():]
             # Parse the suffix without executing it. Do not recurse on a nested shortcut.
-            action = self._power_phrase(self._strip_zh_filler(tail)).rstrip("了")
+            action = self._strip_zh_filler(tail).rstrip("哦噢啊呀嘛啦咯哈哟喔呗~～了")
+            # A takeover verb plus a known target stays a command even
+            # when the speaker adds words after the device name.
+            if (re.search(r"控制|遥控|接管|操作|切换到|切到", action)
+                    and self._match_fleet_target(action.lower())):
+                return True
             for candidate in dict.fromkeys((tail, action)):
                 if "快捷指令" in candidate or (candidate and self._parse_single_clause(candidate, allow_followup=False)):
                     return True
@@ -3316,6 +3330,13 @@ class HomeDevicesController:
             rf"(?:请|麻烦|帮我|给我)*(?:(?:在|用)?{name}(?:上)?({verb})|({verb}){name}(?:上的?|的)?)(.+)", text
         )
         if not match:
+            # A remote computer can also name its display. An audio
+            # transition must not fall through to the display power parser.
+            if "静音" in text and "快捷指令" not in text and self._MAC_AUDIO_CHANGE.search(text):
+                command = self._parse_fleet_action_for_target(
+                    target, clause, self._strip_zh_filler(text), is_explicit_target=True,
+                )
+                return [cmd for cmd in command if cmd[1] in ("mute_on", "unmute", "set_volume")]
             return None
         raw_app = match[3]
         app = raw_app.removesuffix("吧")

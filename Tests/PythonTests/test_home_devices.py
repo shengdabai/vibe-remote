@@ -1017,6 +1017,32 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.handle_voice("本机执行快捷指令早安和控制远程Mac" + particle, require_complete=True)
                 ctrl.execute_action.assert_not_called()
 
+    def test_explicit_computer_audio_is_never_screen_power(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase, op in (("从静音切换到打开声音", "unmute"), ("切换到关闭静音", "unmute"),
+                               ("静音开关切换到关闭状态", "unmute"), ("切换到打开静音", "mute_on"),
+                               ("从静音切换到关闭声音", "mute_on")):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("关闭横屏、竖屏，远程Mac" + phrase, require_complete=True)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("primary", "off"), call("secondary", "off"), call("remote_mac", op)])
+            for name, target in (("本机", "local_mac"), ("远程Mac", "remote_mac")):
+                for transition in ("切换到音量50%", "恢复到声音50%", "切换为音量五十"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(name + "从静音" + transition, require_complete=True)
+                    ctrl.execute_action.assert_called_once_with(target, "set_volume", value=50)
+                for phrase in ("从静音切换到音量180%", "从静音切换到静音并开启声音"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(name + phrase, require_complete=True)
+                    ctrl.execute_action.assert_not_called()
+            for tail in ("哦了", "啦了", "好吧", "一下好吧"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机执行快捷指令早安和控制远程Mac" + tail, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
