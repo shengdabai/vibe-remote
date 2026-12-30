@@ -3684,7 +3684,7 @@ class HomeDevicesController:
         if joined:
             # Check before the clause scanner consumes a final conjunction.
             # Keep particles and punctuation in the original shortcut name.
-            check_tail = words.rstrip("，,、。；;！？!?~～啊呀哦吧呢啦嘛呗了咯哈哟噢喔")
+            check_tail = words.rstrip("\r\n，,、。；;！？!?~～啊呀哦吧呢啦嘛呗了咯哈哟噢喔")
             end = len(check_tail)
             # Any unfinished action in this sequence blocks dispatch.
             # A name like 文件合并 does not end with a clause boundary.

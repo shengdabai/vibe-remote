@@ -1737,6 +1737,13 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.execute_action.reset_mock()
                     ctrl.handle_voice(phrase, require_complete=strict)
                     ctrl.execute_action.assert_not_called()
+                for newline in ("\n", "\r\n"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("iPhone回到主屏幕" + newline, require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with(ios, "home")
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("iPhone回到主屏幕，然后" + newline, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
                 for direction in (1, -1):
                     ctrl.execute_action.reset_mock()
                     phrase = "，然后".join(["iPhone回到主屏幕", "本机执行快捷指令：文件合并"][::direction])
