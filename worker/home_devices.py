@@ -1721,6 +1721,31 @@ class HomeDevicesController:
                 return ["local_all"], [alias]
         return [], []
 
+    def _shared_display_action(self, clauses: list[str]) -> list[_VoiceCommand]:
+        """Only merge a list of named displays with exactly one shared power verb."""
+        targets: list[str] = []
+        operation = None
+        for clause in clauses:
+            if self._voice_question(clause) or self._VOICE_NEGATIVE_WORD.search(clause):
+                return []
+            compact = self._strip_zh_filler(re.sub(r"[\s。.!！]", "", clause.lower()))
+            named, aliases = self._find_display_targets(compact)
+            rest = compact
+            for alias in sorted(aliases, key=len, reverse=True):
+                rest = rest.replace(alias, "")
+            rest = re.sub(r"(?:还有|以及|连同|另外|和|与|全部|所有|一起|两个|三个|两块|三块|屏幕)", "", rest)
+            action = re.fullmatch(r"打开|开启|唤醒|开机|关闭|关掉|关了|熄屏|息屏|关机", rest)
+            if action:
+                if operation is not None:
+                    return []
+                operation = self._detect_on_off(rest)
+            elif rest or not named:
+                return []
+            for target in named:
+                if target not in targets:
+                    targets.append(target)
+        return [(target, operation, {}) for target in targets] if operation in ("on", "off") else []
+
     _ALL_AC_PHRASES = ("全部空调", "所有空调", "三个空调", "三台空调", "全屋空调")
 
     def _find_ac_targets(self, lower: str) -> list[str]:
@@ -2491,8 +2516,8 @@ class HomeDevicesController:
                 last_disp = self.state.get("last_display_op")
                 if isinstance(last_disp, dict):
                     recent_op = str(last_disp.get("op") or "")
-                    recent_ts = float(last_disp.get("ts") or 0.0)
-                    if recent_op in ("on", "off") and (time.time() - recent_ts) <= 45.0:
+                    recent_ts = last_disp.get("ts")
+                    if recent_op in ("on", "off") and type(recent_ts) in (int, float) and 0 <= time.time() - recent_ts <= 45.0:
                         leftover = lower
                         for alias in sorted(matched_disp_aliases, key=len, reverse=True):
                             leftover = leftover.replace(alias, "")
@@ -2924,6 +2949,10 @@ class HomeDevicesController:
             if not body:
                 return ("empty", None)
             if not explicit:
+                if marker["verb"] == "输入" and re.match(
+                    r"法\s*(?:的\s*)?(?:切换|切到|换成|改成|切成|设置)(?![：:])", body,
+                ):
+                    return ("field", None)
                 rejected = self._field_rejection(marker, body, active_target)
                 if rejected:
                     return (rejected, None)
@@ -3134,7 +3163,8 @@ class HomeDevicesController:
             # Each Mac voice clause selects its own device. Joining comma-separated actions and
             # aliases into one clause can make the last target receive the first action.
             strict_compound = state.strict and len(sub_clauses) >= 2
-            chunks = sub_clauses if (multi_verb_subs or starts_with_switch or strict_compound) else [clause]
+            shared_display = self._shared_display_action(sub_clauses) if strict_compound else []
+            chunks = sub_clauses if not shared_display and (multi_verb_subs or starts_with_switch or strict_compound) else [clause]
             for chunk in chunks:
                 cleaned = self._strip_zh_filler(chunk)
                 negative = self._VOICE_NEGATIVE_PREFIX.match(cleaned)
@@ -3159,9 +3189,9 @@ class HomeDevicesController:
                 if state.strict and self._is_ambiguous_voice_clause(chunk):
                     state.rejection = "没有执行，请逐条说清每项操作和目标设备。"
                     return []
-                parsed = self._parse_single_clause(
+                parsed = shared_display or self._parse_single_clause(
                     chunk, active_target=provisional_target,
-                    allow_followup=not state.strict and len(hard_clauses) == len(chunks) == 1,
+                    allow_followup=len(hard_clauses) == len(sub_clauses) == 1 and not commands,
                 )
                 if not parsed:
                     state.unmatched.append(chunk)

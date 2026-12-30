@@ -3,6 +3,32 @@ import VibeRemoteCore
 
 /// Chooses the executor only. Actual commands are validated by the device and Home Voice policies.
 enum VoiceRoute {
+    static func codexFeedback(ok: Bool, speech: String) -> String {
+        if ok && !speech.isEmpty { return speech }
+        // Speak only this fixed failure notice. Never read raw diagnostic output.
+        if speech == "语音未发送。请确认本机使用内置 Codex 登录，或为语音明确启用内置登录。" {
+            return speech
+        }
+        return "本机问答暂时没有返回有效答复。"
+    }
+
+    static func shouldAskCodex(explicit: Bool, defaultCodex: Bool, outputQuery: Bool,
+                               question: Bool, localTools: Bool) -> Bool {
+        explicit || (defaultCodex && !outputQuery && (question || !localTools))
+    }
+
+    // Only the worker's sanitized spoken field may be read aloud. Its HUD text
+    // can contain private input or a warning about clipboard restoration.
+    static func deviceFeedback(_ result: DeviceControlResult, switched: String? = nil)
+        -> (hud: String, speech: String) {
+        let fallback = switched.map { result.ok ? $0 : $0 + "，其他操作未全部完成，请查看界面。" }
+            ?? (result.ok ? "设备已响应。" : "设备操作失败，请查看界面。")
+        let details = result.speech.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spoken = result.spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ((result.ok ? "" : "⚠️ ") + (details.isEmpty ? fallback : details),
+                spoken.isEmpty ? fallback : spoken)
+    }
+
     static let commandHotwords = [
         "备忘录", "计算器", "日历", "提醒事项", "飞书", "浏览器", "微信", "网易云音乐", "哔哩哔哩",
         "轻音乐", "音量", "竖屏", "亮度", "AirPods", "Codex", "Orca", "Claude Code", "Safari", "Chrome",

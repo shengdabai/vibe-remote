@@ -8,8 +8,8 @@ Astra (see choose_tier). VIBE_REMOTE_CODEX_MODEL pins one model.
 
 Voice Q&A and dictation polishing skip user tool configuration and start in the request's temporary
 directory with a read-only sandbox. They use the existing Codex CLI login and keep local command rules.
-A custom provider from config.toml is not loaded by these voice-only modes. Web search is off unless
-VIBE_REMOTE_CODEX_WEB_SEARCH explicitly enables it for Q&A.
+An unconfirmed provider blocks voice sends. VIBE_REMOTE_CODEX_LEAN=1 explicitly selects the built-in
+login. Web search is off unless VIBE_REMOTE_CODEX_WEB_SEARCH explicitly enables it for Q&A.
 Maintains a short rolling conversation window for voice follow-ups.
 """
 from __future__ import annotations
@@ -250,6 +250,60 @@ def _run_codex_group(cmd: list[str], timeout: float) -> subprocess.CompletedProc
             raise
 
 
+_ROUTING_KEYS = {"profile", "openai_base_url", "chatgpt_base_url"}
+_LEGACY_KEY = r"""(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')"""
+_DEFAULT_PROVIDER = re.compile(r"""(?:"openai"|'openai')\s*(?:#.*)?$""")
+_PROVIDER_UNCONFIRMED = "语音未发送。请确认本机使用内置 Codex 登录，或为语音明确启用内置登录。"
+
+
+_ARRAY_START = re.compile(r"\[\s*(?:#.*)?$")
+_ARRAY_END = re.compile(r"\]\s*(?:#.*)?$")
+_ARRAY_ITEM = re.compile(r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')\s*,?\s*(?:#.*)?$""")
+
+
+def _legacy_builtin_provider(text: str) -> bool:
+    """Accept only unambiguous routing on macOS Python without a TOML parser."""
+    if '"""' in text or "'" * 3 in text:
+        return False
+    at_root = True
+    in_string_array = False
+    keys = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if in_string_array:
+            if _ARRAY_END.fullmatch(line):
+                in_string_array = False
+            elif _ARRAY_ITEM.fullmatch(line) is None:
+                return False
+            continue
+        if line.startswith("["):
+            # Indentation is allowed on TOML headers. An escaped or otherwise
+            # ambiguous header might override the built-in provider.
+            header = re.fullmatch(rf"\[\[?\s*({_LEGACY_KEY}(?:\s*\.\s*{_LEGACY_KEY})*)\s*\]\]?\s*(?:#.*)?", line)
+            if header is None:
+                if at_root or "\\" in line:
+                    return False
+                continue
+            names = [name.strip().strip("\"'") for name in header[1].split(".")]
+            if names[0] == "model_providers" and (len(names) == 1 or names[1] == "openai"):
+                return False
+            at_root = False
+        elif at_root:
+            assignment = re.fullmatch(rf"({_LEGACY_KEY})\s*=\s*(.+)", line)
+            if assignment is None:
+                return False
+            key, value = assignment[1].strip("\"'"), assignment[2]
+            if key in keys or key in _ROUTING_KEYS or key == "model_providers" or value.startswith("#"):
+                return False
+            if key == "model_provider" and not _DEFAULT_PROVIDER.fullmatch(value):
+                return False
+            keys.add(key)
+            in_string_array = _ARRAY_START.fullmatch(value) is not None
+    return not in_string_array
+
+
 class CodexVoiceController:
     def __init__(
         self,
@@ -267,6 +321,31 @@ class CodexVoiceController:
         self.config_path = (config_path or _codex_config_path()).expanduser()
         self._runner = runner or _default_runner
         self._now = now_fn or time.time
+
+    def _uses_builtin_voice_login(self) -> bool:
+        # Endpoint overrides survive --ignore-user-config in the child environment.
+        if any(os.environ.get(key, "").strip() for key in ("OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL")):
+            return False
+        if os.environ.get("VIBE_REMOTE_CODEX_LEAN", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+        try:
+            text = self.config_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return not self.config_path.is_symlink()
+        except (OSError, UnicodeError):
+            return False
+        try:
+            import tomllib
+        except ImportError:
+            return _legacy_builtin_provider(text)
+        try:
+            config = tomllib.loads(text)
+        except ValueError:
+            return False
+        providers = config.get("model_providers", {})
+        return (config.get("model_provider", "openai") == "openai"
+                and not _ROUTING_KEYS.intersection(config)
+                and isinstance(providers, dict) and "openai" not in providers)
 
     def resolve_bin(self) -> str | None:
         return discover_codex_bin(self._explicit_bin)
@@ -407,6 +486,9 @@ class CodexVoiceController:
                 "codex_bin": None,
             }
         deadline = time.monotonic() + timeout
+        if not self._uses_builtin_voice_login():
+            return {"ok": False, "speech": _PROVIDER_UNCONFIRMED, "full_text": "",
+                    "codex_bin": codex_bin, "error": "provider-unconfirmed"}
 
         turns = self._load_history()
         tier = choose_tier(cleaned)
@@ -547,6 +629,9 @@ class CodexVoiceController:
         codex_bin = self.resolve_bin()
         if not codex_bin:
             return {"ok": False, "polished": False, "text": cleaned, "error": "codex-missing"}
+
+        if not self._uses_builtin_voice_login():
+            return {"ok": False, "polished": False, "text": cleaned, "error": "provider-unconfirmed"}
 
         prompt = self._build_polish_prompt(cleaned)
         with tempfile.TemporaryDirectory(prefix="viberemote-polish-") as td:

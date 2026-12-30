@@ -232,7 +232,45 @@ class CodexVoiceTests(unittest.TestCase):
                 self.assertIn("--ignore-user-config", cmd)
                 self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-astra")
 
-    def test_ask_stays_on_the_builtin_login_model_with_custom_config(self):
+    def test_unconfirmed_provider_blocks_voice_and_retains_dictation(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.toml"
+            runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="好的", stderr=""))
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg,
+                                                    history_path=Path(td) / "h.json", runner=runner)
+            blocked_configs = (
+                'model_provider = "alternate"\n',
+                '"model\\u005fprovider" = "alternate"\n',
+                'profile = "alternate"\n[profiles.alternate]\nmodel_provider = "alternate"\n',
+                'openai_base_url = "https://example.invalid"\n',
+                '[model_providers.openai]\nbase_url = "https://example.invalid"\n',
+                'model_provider =\n',
+            )
+            with self._env():
+                for config in blocked_configs:
+                    with self.subTest(config=config):
+                        cfg.write_text(config, encoding="utf-8")
+                        reply = ctrl.ask("请整理明天的安排")
+                        self.assertFalse(reply["ok"])
+                        self.assertIn("未发送", reply["speech"])
+                        self.assertEqual(ctrl.polish("明天在这里开会"),
+                                         {"ok": False, "polished": False, "text": "明天在这里开会",
+                                          "error": "provider-unconfirmed"})
+                runner.assert_not_called()
+                self.assertFalse(ctrl.history_path.exists())
+
+    def test_builtin_config_with_a_root_array_and_inactive_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.toml"
+            cfg.write_text('notify = [\n "example",\n "argument",\n]\nmodel_provider = "openai" # default\n'
+                           '  [profiles.alternate]\nmodel_provider = "alternate"\n', encoding="utf-8")
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
+            with self._env():
+                self.assertTrue(ctrl._uses_builtin_voice_login())
+                with mock.patch.dict(os.environ, OPENAI_BASE_URL="https://example.invalid"):
+                    self.assertFalse(ctrl._uses_builtin_voice_login())
+
+    def test_explicit_lean_opt_in_uses_builtin_login_with_custom_config(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "config.toml"
             cfg.write_text('model_provider = "my-gateway"\n', encoding="utf-8")
@@ -244,7 +282,7 @@ class CodexVoiceTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg,
                                                     history_path=Path(td) / "h.json", runner=runner)
-            with self._env():
+            with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
                 res = ctrl.ask("打开微信")
             self.assertTrue(res["ok"])
             self.assertEqual(res["model"], "gpt-6.1-terra")
@@ -255,7 +293,8 @@ class CodexVoiceTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 def runner(cmd, timeout):
                     return subprocess.CompletedProcess(cmd, 2, stdout="", stderr=stderr)
-                ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", history_path=Path(td) / "h.json", runner=runner)
+                ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", history_path=Path(td) / "h.json",
+                                                    config_path=Path(td) / "config.toml", runner=runner)
                 with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
                     return ctrl.ask("打开微信")
         res = ask_with("error: unexpected argument '--ignore-user-config' found")
@@ -338,12 +377,14 @@ class CodexVoiceTests(unittest.TestCase):
                 seen.append(timeout)
                 Path(cmd[cmd.index("-o") + 1]).write_text("好的", encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-            ctrl = codex_voice.CodexVoiceController(codex_bin=b, history_path=Path(td) / "h.json", runner=runner)
+            ctrl = codex_voice.CodexVoiceController(codex_bin=b, history_path=Path(td) / "h.json",
+                                                    config_path=Path(td) / "config.toml", runner=runner)
             with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
                 self.assertTrue(ctrl.ask("打开微信", timeout=1.5)["ok"])
             self.assertLessEqual(seen[0], 1.5)
             # Budget spent before the run (history, prompt): the runner is not started.
-            late = codex_voice.CodexVoiceController(codex_bin=b, history_path=Path(td) / "h2.json", runner=runner)
+            late = codex_voice.CodexVoiceController(codex_bin=b, history_path=Path(td) / "h2.json",
+                                                    config_path=Path(td) / "config.toml", runner=runner)
             with self._env(), mock.patch.object(codex_voice.time, "monotonic", side_effect=[0.0, 2.0, 2.0, 2.0]):
                 res = late.ask("打开微信", timeout=1.5)
             self.assertFalse(res["ok"])
@@ -363,6 +404,7 @@ class CodexVoiceTests(unittest.TestCase):
             ctrl = codex_voice.CodexVoiceController(
                 codex_bin=str(fake_bin),
                 history_path=tmp / "h.json",
+                config_path=tmp / "config.toml",
                 runner=timeout_runner,
             )
             res = ctrl.ask("执行一个耗时任务", timeout=1.5)
@@ -390,6 +432,7 @@ class CodexVoiceTests(unittest.TestCase):
             ctrl = codex_voice.CodexVoiceController(
                 codex_bin=str(fake_bin),
                 history_path=tmp / "h.json",
+                config_path=tmp / "config.toml",
                 runner=big_runner,
             )
             res = ctrl.ask("请输出一份超长分析")

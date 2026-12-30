@@ -451,6 +451,51 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertEqual(ctrl.state.get("last_display_op", {}).get("op"), "off")
 
 
+    def test_input_method_operations_never_type_text(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in (
+                "在主力手机输入法切换到英文", "切到主力手机然后输入法切换到英文",
+                "去备忘录输入法切换到英文", "去备忘录输入法换成英文", "在主力手机输入法的设置改成英文",
+            ):
+                with self.subTest(phrase=phrase):
+                    ctrl.handle_voice(phrase, require_complete=True)
+                    ctrl.execute_action.assert_not_called()
+            ctrl.handle_voice("去备忘录输入法律常识", require_complete=True)
+            ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text", app="Notes", text="法律常识")
+
+    def test_strict_shared_display_action_and_recent_named_followup(self):
+        from unittest.mock import Mock, call, patch
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase, expected in (
+                ("还有横屏，全部都关闭", [call("primary", "off")]),
+                ("还有横屏、竖屏，全部都关闭", [call("primary", "off"), call("secondary", "off")]),
+                ("关闭横屏，两个和竖屏", [call("primary", "off"), call("secondary", "off")]),
+            ):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list, expected)
+            for phrase in ("横屏，空调，全部都关闭", "关闭可以吗，横屏", "横屏，禁止关闭"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice(phrase, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+            ctrl.state["last_display_op"] = {"op": "off", "ts": 100}
+            with patch("home_devices.time.time", return_value=120):
+                ctrl.execute_action.reset_mock()
+                self.assertTrue(ctrl.handle_voice("树屏。", require_complete=True)["ok"])
+                ctrl.execute_action.assert_called_once_with("secondary", "off")
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("树屏，打开备忘录", require_complete=True)
+                ctrl.execute_action.assert_not_called()
+            with patch("home_devices.time.time", return_value=146):
+                ctrl.handle_voice("树屏。", require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
     def test_mac_voice_handoff_never_executes_only_the_matched_half(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as td:

@@ -178,3 +178,32 @@ extension VoiceFeedbackTests {
         XCTAssertFalse(client.hasActiveWork)
     }
 }
+
+extension VoiceFeedbackTests {
+    func testBackendSelectionAndRedactedMultiActionReceipts() {
+        let safe = "语音未发送。请确认本机使用内置 Codex 登录，或为语音明确启用内置登录。"
+        XCTAssertEqual(VoiceRoute.codexFeedback(ok: false, speech: safe), safe)
+        XCTAssertNotEqual(VoiceRoute.codexFeedback(ok: false, speech: "内部诊断"), "内部诊断")
+        for useCodex in [false, true] {
+            XCTAssertEqual(VoiceRoute.shouldAskCodex(explicit: false, defaultCodex: useCodex, outputQuery: false,
+                                                     question: true, localTools: false), useCodex)
+            XCTAssertTrue(VoiceRoute.shouldAskCodex(explicit: true, defaultCodex: useCodex, outputQuery: false,
+                                                    question: true, localTools: false))
+            XCTAssertFalse(VoiceRoute.shouldAskCodex(explicit: false, defaultCodex: useCodex, outputQuery: true,
+                                                     question: true, localTools: true))
+            XCTAssertFalse(VoiceRoute.shouldAskCodex(explicit: false, defaultCodex: useCodex, outputQuery: false,
+                                                     question: false, localTools: true))
+        }
+        let result = DeviceControlResult(ok: false, matched: true, speech: "已切换。剪贴板恢复失败，私密正文",
+                                         spoken: "已切换；输入失败，请查看界面")
+        let feedback = VoiceRoute.deviceFeedback(result, switched: "已切换")
+        XCTAssertTrue(feedback.hud.contains("剪贴板恢复失败"))
+        XCTAssertEqual(feedback.speech, result.spoken)
+        let missing = DeviceControlResult(ok: false, matched: true, speech: "私密正文")
+        XCTAssertFalse(VoiceRoute.deviceFeedback(missing, switched: "已切换").speech.contains("私密正文"))
+        XCTAssertNil(ActionPolicyEngine.extractDictateCommand(from: "帮我输入法切换到英文"))
+        XCTAssertNil(ActionPolicyEngine.extractDictateCommand(from: "帮我输入法怎么切？"))
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "帮我输入：法切换到英文"), "法切换到英文")
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "帮我输入法律常识"), "法律常识")
+    }
+}

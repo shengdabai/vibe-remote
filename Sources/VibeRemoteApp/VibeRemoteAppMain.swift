@@ -1223,15 +1223,17 @@ public final class VibeRemoteAppDelegate: NSObject,
                             self.applyEffects(switchEffects, logGeneration: logGeneration)
                             if self.policy.overlay == .none && self.policy.activeControlTarget == nextTarget {
                                 let switched = "已切换到" + nextTarget.displayName
-                                speak(devRes.ok ? switched : switched + "，其他操作未全部完成。")
+                                let receipt = VoiceRoute.deviceFeedback(devRes, switched: switched)
+                                self.hud.refresh(policy: self.policy, toast: receipt.hud)
+                                speak(receipt.speech)
                             }
                             self.rebuildMenu()
                             return
                         }
                         if case .approval = self.policy.overlay { return }
-                        speak(devRes.spoken.isEmpty ? (devRes.ok ? "设备已响应。" : "设备操作失败，请查看界面。") : devRes.spoken)
-                        let msg = devRes.ok ? devRes.speech : "⚠️ \(devRes.speech)"
-                        self.hud.refresh(policy: self.policy, toast: msg)
+                        let receipt = VoiceRoute.deviceFeedback(devRes)
+                        speak(receipt.speech)
+                        self.hud.refresh(policy: self.policy, toast: receipt.hud)
                         self.rebuildMenu()
                         return
                     }
@@ -1278,7 +1280,9 @@ public final class VibeRemoteAppDelegate: NSObject,
                         (canHandToHome || VoiceRoute.isCodexTask(aiPrompt) || VoiceRoute.usesLocalTools(aiPrompt, target: target))
                     let outputQuery = target == .localMac && VoiceRoute.isOutputQuery(aiPrompt)
                     let question = devRes.isQuestion || (!VoiceRoute.isCodexTask(aiPrompt) && VoiceRoute.isQuestion(aiPrompt))
-                    if codexPrompt != nil || (!outputQuery && (question || (self.shouldUseCodexAsDefaultAI && !localTools))) {
+                    if VoiceRoute.shouldAskCodex(explicit: codexPrompt != nil,
+                                                  defaultCodex: self.shouldUseCodexAsDefaultAI,
+                                                  outputQuery: outputQuery, question: question, localTools: localTools) {
                         if case .approval = self.policy.overlay { return }
                         guard self.codexVoice.isAvailable else {
                             speak("本机问答服务不可用。")
@@ -1297,7 +1301,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                             self.logEvent("codexVoice ok=\(ok) speechLen=\(speech.count)")
                             if case .approval = self.policy.overlay { return }
                             let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
-                            speak(ok && !trimmed.isEmpty ? trimmed : "本机问答暂时没有返回有效答复。")
+                            speak(VoiceRoute.codexFeedback(ok: ok, speech: trimmed))
                             if !trimmed.isEmpty {
                                 let shown = String(trimmed.prefix(120))
                                 self.hud.refresh(policy: self.policy, toast: (ok ? "🤖 " : "⚠️ ") + shown)

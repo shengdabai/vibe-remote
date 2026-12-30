@@ -2609,6 +2609,11 @@ public final class ActionPolicyEngine {
         guard !trimmed.isEmpty else { return nil }
         let delimiters = CharacterSet(charactersIn: " \t,，:：!！?？、")
 
+        // “帮我输入法切换…” names the input method, not a literal starting with 法.
+        // A deliberate “帮我输入：法…” still preserves the entire payload.
+        if trimmed.range(of: #"^帮我输入法(?!律|规|语|院|国|条|人)"#, options: .regularExpression) != nil {
+            return nil
+        }
         for directPrefix in ["输入文字", "打字输入", "帮我输入"] {
             if trimmed.hasPrefix(directPrefix) {
                 let after = trimmed.dropFirst(directPrefix.count)
