@@ -1066,6 +1066,28 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     self.assertEqual(ctrl.execute_action.call_args_list,
                                      [call(target, "set_volume", value=v) for v in (50, 20, 50)])
 
+    def test_audio_transition_scope_in_cli_and_app(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for strict in (False, True):
+                for text in ("本机别从静音切换到音量50%了", "本机和远程Mac从静音切换到音量百分之五十",
+                             "远程Mac别从静音切换到打开声音", "关闭横屏和远程Mac切换到静音"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(text, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                for prefix, target in (("本机先", "local_mac"), ("本机现在", "local_mac"),
+                                       ("把本机的音量", "local_mac"), ("远程Mac的声音", "remote_mac"), ("远程Mac请", "remote_mac")):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(prefix + "从静音切换到音量50%", require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with(target, "set_volume", value=50)
+            for last in ("远程Mac别从静音切换到音量50%了", "本机和远程Mac从静音切换到音量50%了"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("远程Mac音量调到50%；远程Mac音量调到20%；" + last)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("remote_mac", "set_volume", value=50), call("remote_mac", "set_volume", value=20)])
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

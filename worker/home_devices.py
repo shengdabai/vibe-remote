@@ -2607,6 +2607,13 @@ class HomeDevicesController:
                 or self._VOICE_NEGATIVE_PREFIX.match(lower)):
             return []
 
+        # The CLI also uses this clause parser without strict mode. Give
+        # explicit Mac audio requests the same full validation in both paths.
+        if "静音" in cleaned_lower and "快捷指令" not in cleaned_lower and self._MAC_AUDIO_CHANGE.search(cleaned_lower):
+            audio = self._named_mac_command(effective_raw)
+            if audio is not None:
+                return audio
+
         # 0. Target-switching & status commands
         if lower in ("设备状态", "查看设备状态", "检查设备状态", "全屋设备状态", "所有设备状态", "设备在线吗", "看下设备状态"):
             return [("system", "status", {})]
@@ -3337,9 +3344,11 @@ class HomeDevicesController:
                 # One named computer and at most one source state. Never
                 # discard a refusal or a second device before the transition.
                 prefix = text[:change.start()]
+                polite = r"(?:请你?|麻烦你?|帮我|给我|现在|立刻|马上|先|把|将|在|用)*"
                 if not re.fullmatch(
-                    rf"(?:请|麻烦|帮我|给我|请你|现在|先|把|将|在|用)*{name}(?:上)?(?:的)?"
-                    r"(?:(?:从|由|把|将)?(?:正常)?(?:非静音|静音|有声音?|声音|音量)(?:模式|开关|状态)?)?", prefix,
+                    rf"{polite}{name}(?:上)?(?:的)?{polite}"
+                    r"(?:(?:声音|音量)(?=从|由))?"
+                    r"(?:(?:从|由)?(?:正常)?(?:非静音|静音|有声音?|声音|音量)(?:模式|开关|状态)?)?", prefix,
                 ):
                     return []
                 command = self._parse_fleet_action_for_target(
