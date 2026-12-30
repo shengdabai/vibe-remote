@@ -1672,7 +1672,12 @@ class HomeDevicesController:
         return out.strip()
 
     @staticmethod
+    def _power_phrase(text: str) -> str:
+        return text.rstrip("哦噢啊呀嘛啦咯哈哟喔呗~～")
+
+    @staticmethod
     def _detect_on_off(lower: str) -> str | None:
+        lower = HomeDevicesController._power_phrase(lower)
         if any(w in lower for w in ("没有关", "没关", "还没关", "没息屏", "没熄屏", "没关上", "没关掉")):
             return "off"
         if any(w in lower for w in ("没有开", "没开", "还没开", "没打开", "没亮屏")):
@@ -1745,7 +1750,7 @@ class HomeDevicesController:
     def _display_parts(
         self, clause: str, *, follows_target: bool = False,
     ) -> tuple[list[str], str, set[int | None], bool]:
-        compact = self._strip_zh_filler(re.sub(r"[\s。.!！]", "", clause.lower()))
+        compact = self._power_phrase(self._strip_zh_filler(re.sub(r"[\s。.!！]", "", clause.lower())))
 
         def independent(prefix: str, *, explicit: bool = False) -> bool:
             return bool(self._DISPLAY_JOIN.search(prefix)) or (
@@ -1911,6 +1916,26 @@ class HomeDevicesController:
             return None
         return best[1], best[2], best[3]
 
+    @staticmethod
+    def _mute_destination(text: str, prefix: str) -> str | None:
+        """Interpret the whole requested state. A bare switch value needs a named switch."""
+        state = text.rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢")
+        if re.fullmatch(r"(?:正常)?(?:非静音(?:模式)?|有声(?:模式)?|声音|音量)", state):
+            return "unmute"
+        switch = r"打开|开启|开|关闭|关掉|关|取消|解除|启用|禁用"
+        noun = r"静音(?:模式|开关)?|声音(?:开关)?"
+        match = re.fullmatch(rf"({switch})({noun})|({noun})({switch})", state)
+        if match:
+            value, label = match[1] or match[4], match[2] or match[3]
+        elif state in ("静音", "静音模式"):
+            return "mute_on"
+        elif re.fullmatch(switch, state) and (label_match := re.search(rf"({noun})$", prefix)):
+            value, label = state, label_match[1]
+        else:
+            return None
+        enabled = value in ("打开", "开启", "开", "启用")
+        return "mute_on" if enabled == label.startswith("静音") else "unmute"
+
     def _parse_fleet_action_for_target(
         self,
         target_id: str,
@@ -2041,13 +2066,13 @@ class HomeDevicesController:
             return [(target_id, "unmute", {})]
         if "静音" in lower:
             if not is_phone:
-                destination = re.search(
-                    r"(?:(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?)(?:正常)?"
-                    r"(?P<state>非静音|有声|声音|音量|静音|开启|打开|关闭|关掉|开|关)", lower,
-                )
-                if destination:
-                    op = "mute_on" if destination["state"] in ("静音", "开启", "打开", "开") else "unmute"
-                    return [(target_id, op, {})]
+                change = re.search(r"(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?|切换(?=(?:正常)?(?:声音|音量|有声|非静音))", lower)
+                if change:
+                    prefix, end = lower[:change.start()], lower[change.end():]
+                    states = {self._mute_destination(part, prefix) for part in re.split(r"并且?|同时|和", end)}
+                    if len(states) != 1 or None in states:
+                        return []
+                    return [(target_id, states.pop(), {})]
                 if re.search(r"(?:关闭|关掉|关)静音|静音(?:模式|开关)?(?:关闭|关掉|关|取消|解除)", lower):
                     return [(target_id, "unmute", {})]
                 if "切换" not in lower:
@@ -3252,6 +3277,9 @@ class HomeDevicesController:
     def _compound_shortcut(self, compact: str) -> bool:
         for join in re.finditer(self._DISPLAY_LINK + r"|并|再|顺便|同时|接着|然后", compact):
             tail = compact[join.end():]
+            # Parse the suffix without executing it. Do not recurse on a nested shortcut.
+            if "快捷指令" in tail or (tail and self._parse_single_clause(tail, allow_followup=False)):
+                return True
             action = self._strip_zh_filler(tail).rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢")
             if self._VOICE_REFUSED_ACTION.search(tail) or self._detect_on_off(tail) or self._detect_on_off(action) or re.search(
                 r"启动|运行|切到|切换|切歌|切屏|切回|回到本机|回到电脑|调|静音|休眠|锁屏|播放|暂停|[上下](?:一)?(?:首|曲|首歌)", tail,
@@ -3358,6 +3386,9 @@ class HomeDevicesController:
                     named, tail, numbers, unclear = self._display_parts(parts[j], follows_target=True)
                     predicate = bool(self._DISPLAY_POWER.fullmatch(tail))
                     if unclear or (tail and not predicate):
+                        if j > i + 1 and named and has_verb:
+                            yield parts[i], None, False
+                            return
                         break
                     if predicate and has_verb:
                         # Decide ownership of intermediate names before
