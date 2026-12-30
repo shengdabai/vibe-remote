@@ -750,6 +750,32 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 self.assertFalse(ctrl.handle_voice(text, require_complete=True)["ok"], text)
                 ctrl.execute_action.assert_not_called()
 
+    def test_screen_count_cannot_consume_following_devices(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for text in ("关闭横屏，两个屏幕都关闭，远程Mac", "打开竖屏，两个屏幕都打开，横屏",
+                         "关闭本机双屏，三个屏幕都关闭，远程Mac"):
+                self.assertFalse(ctrl.handle_voice(text, require_complete=True)["ok"], text)
+                ctrl.execute_action.assert_not_called()
+
+    def test_named_mac_preserves_spaced_aliases_and_shortcut_names(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["computers"]["local_mac"].setdefault("apps", {})["My Editor"] = "TextEdit"
+            for text, op, app in (
+                ("在本机上打开 Google Chrome", "open_app", "Google Chrome"),
+                ("在本机上打开 MY Editor", "open_app", "TextEdit"),
+                ("在本机上打开快捷指令 晨间流程", "run_shortcut", "晨间流程"),
+                ("在本机上打开快捷指令 Morning Plan", "run_shortcut", "Morning Plan"),
+            ):
+                ctrl.execute_action.reset_mock()
+                self.assertTrue(ctrl.handle_voice(text, require_complete=True)["ok"], text)
+                ctrl.execute_action.assert_called_once_with("local_mac", op, app=app)
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

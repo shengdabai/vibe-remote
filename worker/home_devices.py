@@ -1810,7 +1810,7 @@ class HomeDevicesController:
         targets: list[str] = []
         counts: set[int | None] = set()
         operation = None
-        for clause in clauses:
+        for index, clause in enumerate(clauses):
             if self._voice_question(clause) or self._VOICE_NEGATIVE_WORD.search(clause):
                 return []
             named, rest, clause_counts, ambiguous = self._display_parts(clause, follows_target=bool(targets))
@@ -1831,7 +1831,8 @@ class HomeDevicesController:
                         return []
                     # A trailing count repeats the earlier scope. It cannot
                     # introduce a local group or reverse the named action.
-                    if operation != direction:
+                    if (operation != direction or index != len(clauses) - 1
+                            or clause_counts != {len(self._physical_displays(targets))}):
                         return None
                 operation = direction
             elif rest or not named:
@@ -3236,7 +3237,7 @@ class HomeDevicesController:
     def _named_mac_open(self, clause: str) -> list[_VoiceCommand] | None:
         """An explicit computer plus a known app must not activate its display."""
         text = re.sub(r"[\s。.!！]", "", clause.lower())
-        hit = self._match_fleet_target(text)
+        hit = self._match_fleet_target(text.partition("快捷指令")[0])
         if not hit or hit[1] != "computer":
             return None
         target, _, alias = hit
@@ -3252,9 +3253,13 @@ class HomeDevicesController:
             return None
         if (match[1] or match[2]) in ("关闭", "关掉", "退出"):
             return []  # No remote Mac quit action. Never substitute display power.
-        aliases = {**MAC_APP_ALIASES, "计算器": "Calculator"}
+        if app.startswith("快捷指令"):
+            commands = self._parse_fleet_action_for_target(target, clause, text, is_explicit_target=True)
+            return [item for item in commands if item[1] == "run_shortcut"]
         configured = self.config["computers"][target].get("apps") or {}
-        aliases.update({str(k).lower(): str(v) for k, v in configured.items()})
+        aliases = {"计算器": "Calculator"}
+        for table in (MAC_APP_ALIASES, configured):
+            aliases.update({re.sub(r"\s+", "", str(k)).lower(): str(v) for k, v in table.items()})
         known = aliases.get(app)
         return [(target, "open_app", {"app": known})] if known else []
 
