@@ -2730,8 +2730,12 @@ class HomeDevicesController:
             if alias:
                 # An otherwise ambiguous alias can still explicitly name
                 # a device for a non-audio action, e.g. “声音截图”.
-                suffix = lower.removeprefix(alias[2])
-                if suffix != lower and suffix:
+                suffix = cleaned_lower.removeprefix(alias[2])
+                single = re.fullmatch(
+                    r"截图|截屏|(?:打开|启动|进入|(?:执行|运行)快捷指令)([a-z0-9_.\-一-龥]+)", suffix)
+                if (suffix != cleaned_lower and single and
+                        not re.search(r"静音|声音|音量|并|和|及|再|顺便|然后|接着|同时|另外|以及|还有|截图|截屏|打开|关闭|切换|执行|运行",
+                                      single[1] or "")):
                     direct = self._parse_fleet_action_for_target(alias[0], effective_raw, lower, is_explicit_target=True)
                     if direct and all(cmd[1] not in ("mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down")
                                       for cmd in direct):
@@ -3555,6 +3559,32 @@ class HomeDevicesController:
         if self._VOICE_CHOICE.search(raw):
             state.rejection = "请选定一个要执行的操作，本次没有执行。"
             return []
+        # A single paused request is self-contained. Bind its complete
+        # predicate directly, never splice it into a larger list or feed
+        # the device name to a volume or power heuristic.
+        paused = re.fullmatch(
+            r"([^，,、；;。！？!?\n]+)[，,](静音|关闭静音|关掉静音|取消静音|解除静音|恢复声音|"
+            r"(?:调大|调小|调高|调低)(?:音量|声音)|(?:音量|声音)(?:调大|调小|调高|调低))[。！!]?",
+            "".join(raw.split()).lower())
+        if paused:
+            subject, predicate = paused.groups()
+            named = self._match_fleet_target(subject, audio=True)
+            if re.fullmatch(r"(?:小米|红米)?电视机?", subject):
+                target = "tv"
+            elif named and named[2] == subject:
+                target = named[0]
+                if named[1] == "phone" and self.config["phones"][target].get("backend") != "android_adb":
+                    return []
+            else:
+                target = None
+            if target:
+                if predicate == "静音":
+                    op = "mute" if target == "tv" else "mute_on"
+                elif "调" in predicate:
+                    op = "volume_up" if re.search(r"调大|调高", predicate) else "volume_down"
+                else:
+                    op = "unmute"
+                return [(target, op, {})]
         # A soft pause in an audio sequence must not let the legacy CLI
         # combine distinct devices or interpret a shortcut name as a TV verb.
         if re.search(r"[，,、]", raw) and re.search(r"静音|声音|音量", raw):
@@ -3629,18 +3659,6 @@ class HomeDevicesController:
                     if audio and audio[0][1] in ("mute_on", "unmute", "set_volume"):
                         sub_clauses[-1] = joined
                         continue
-                # An ASR comma can split a device from its simple audio
-                # predicate. Only join a complete subject and one action.
-                if (sub_clauses and separator in ("，", ",") and "、" not in previous_separator
-                        and re.fullmatch(
-                            r"(?:(?:打开|关闭|关掉|取消|解除|切换|恢复)?(?:静音|声音)|"
-                            r"(?:调大|调小|调高|调低)(?:音量|声音)|(?:音量|声音)(?:调大|调小|调高|调低))",
-                            compact)):
-                    subject = "".join(sub_clauses[-1].split()).lower()
-                    named = self._match_fleet_target(subject, audio=True)
-                    if (named and named[2] == subject) or re.fullmatch(r"(?:小米|红米)?电视机?", subject):
-                        sub_clauses[-1] += sc
-                        continue
                 previous_start, previous_separator = start, separator
                 if _tag_q_re.match(sc) and sub_clauses:
                     sub_clauses[-1] = f"{sub_clauses[-1]}，{sc}"
@@ -3655,8 +3673,6 @@ class HomeDevicesController:
                 starts_with_switch = any(t == "control_target" and op == "switch" for t, op, _ in first_cmds)
             # Each Mac voice clause selects its own device. Joining comma-separated actions and
             # aliases into one clause can make the last target receive the first action.
-            if len(sub_clauses) == 1 and len(raw_subs) > 1:
-                clause = sub_clauses[0]
             strict_compound = state.strict and len(sub_clauses) >= 2
             continues_count = previous_display and sub_clauses and self._starts_display_count(sub_clauses[0])
             shared_display = self._shared_display_action(sub_clauses) if state.strict and not continues_count else []
@@ -3775,6 +3791,7 @@ class HomeDevicesController:
                     if not may_follow_up and (state.strict or not allow_display_followup):
                         named, remainder = self._display_fragment(chunk)
                         state.display_fragment |= bool(named) and not remainder
+                follows_display_list = len(previous_display) > 1
                 previous_display = [cmd for cmd in parsed if cmd[1] in ("on", "off", "brightness") and (
                     cmd[0] == self._LOCAL_DISPLAY_GROUP or cmd[0] in self.config.get("displays", {}))]
                 count_closed = closed_group
@@ -3793,7 +3810,7 @@ class HomeDevicesController:
                     if (target == "tv" or target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
                         "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
                     ):
-                        if audio_target and target != audio_target and target != "tv":
+                        if (follows_display_list or (audio_target and target != audio_target)) and target != "tv":
                             spoken = "".join(chunk.split()).lower()
                             # Only the parsed owner's own name can qualify a
                             # device change. Ignore aliases in the destination.

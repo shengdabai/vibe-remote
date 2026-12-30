@@ -1433,6 +1433,30 @@ class HomeDevicesControllerTests(unittest.TestCase):
                                 self.assertEqual(ctrl.execute_action.call_args_list,
                                                  start + [call(target, "unmute")], phrase)
 
+    def test_paused_audio_cannot_fall_through_to_power_lists_or_partial_actions(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["phones"]["android_secondary"]["aliases"].append("声音")
+            for phrase in ("电视，关闭声音", "小米电视，关掉声音", "小米电视，声音",
+                           "远程Mac，静音，切换到打开声音", "关闭横屏和，远程Mac，静音",
+                           "关闭横屏还有啊，远程Mac，调大音量", "关闭横屏还有，远程Mac，关闭静音",
+                           "声音调大并截图", "声音的音量调大并截图", "声音调大并打开微信",
+                           "声音调大并执行快捷指令早安", "声音关掉音量", "声音打开微信并截图"):
+                for active in ("android_primary", None):
+                    self.assertEqual(ctrl.parse_voice_commands(phrase, active_target=active), [], phrase)
+                    for strict in (False, True):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(phrase, active_target=active, require_complete=strict)
+                        self.assertEqual(ctrl.execute_action.call_args_list, [], phrase)
+            for phrase, target in (("电视，关闭静音", "tv"), ("小米电视，关掉静音", "tv"),
+                                   ("远程Mac，恢复声音", "remote_mac")):
+                for strict in (False, True):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, active_target="android_primary", require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with(target, "unmute")
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
