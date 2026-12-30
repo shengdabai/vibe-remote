@@ -1817,10 +1817,23 @@ class HomeDevicesController:
             if ambiguous:
                 return None
             action = self._DISPLAY_POWER.fullmatch(rest)
+            if not action and named:
+                # A speaker may repeat the same verb around a display list.
+                pair = re.fullmatch(rf"({self._DISPLAY_POWER.pattern})({self._DISPLAY_POWER.pattern})", rest)
+                if pair:
+                    if self._detect_on_off(pair[1]) != self._detect_on_off(pair[2]):
+                        return None
+                    action = self._DISPLAY_POWER.fullmatch(pair[1])
             if action:
+                direction = self._detect_on_off(action[0])
                 if operation is not None:
-                    return []
-                operation = self._detect_on_off(rest)
+                    if named or not clause_counts:
+                        return []
+                    # A trailing count repeats the earlier scope. It cannot
+                    # introduce a local group or reverse the named action.
+                    if operation != direction:
+                        return None
+                operation = direction
             elif rest or not named:
                 return []
             counts.update(clause_counts)
@@ -3220,6 +3233,31 @@ class HomeDevicesController:
 
         return self._parse_action_clauses(raw, active_target, state)
 
+    def _named_mac_open(self, clause: str) -> list[_VoiceCommand] | None:
+        """An explicit computer plus a known app must not activate its display."""
+        text = re.sub(r"[\s。.!！]", "", clause.lower())
+        hit = self._match_fleet_target(text)
+        if not hit or hit[1] != "computer":
+            return None
+        target, _, alias = hit
+        name = re.escape(alias)
+        verb = r"打开|开启|启动|关闭|关掉|退出"
+        match = re.fullmatch(
+            rf"(?:请|麻烦|帮我|给我)*(?:(?:在|用)?{name}(?:上)?({verb})|({verb}){name}(?:上的?|的)?)(.+?)吧?", text
+        )
+        if not match:
+            return None
+        app = match[3]
+        if re.fullmatch(r"(?:所有|全部)?(?:电脑)?(?:屏幕?|显示器|双屏)", app):
+            return None
+        if (match[1] or match[2]) in ("关闭", "关掉", "退出"):
+            return []  # No remote Mac quit action. Never substitute display power.
+        aliases = {**MAC_APP_ALIASES, "计算器": "Calculator"}
+        configured = self.config["computers"][target].get("apps") or {}
+        aliases.update({str(k).lower(): str(v) for k, v in configured.items()})
+        known = aliases.get(app)
+        return [(target, "open_app", {"app": known})] if known else []
+
     def _parse_action_clauses(
         self, raw: str, active_target: str | None, state: _VoiceParseState, *, allow_display_followup: bool = True,
     ) -> list[_VoiceCommand]:
@@ -3268,8 +3306,15 @@ class HomeDevicesController:
                 return []
             may_follow_up = allow_display_followup and len(hard_clauses) == len(sub_clauses) == 1 and not commands
             chunks = sub_clauses if not shared_display and (multi_verb_subs or starts_with_switch or strict_compound) else [clause]
+            previous_display = False
             for chunk in chunks:
                 cleaned = self._strip_zh_filler(chunk)
+                if (state.strict and previous_display and not shared_display
+                        and self._DISPLAY_NUMBERED_NOUN.match(re.sub(r"\s+", "", cleaned))):
+                    # A larger mixed sequence can force an independent parse.
+                    # Never reinterpret an unresolved count as extra devices.
+                    state.rejection = "请明确说出每一步的屏幕名称，本次没有执行。"
+                    return []
                 negative = self._VOICE_NEGATIVE_PREFIX.match(cleaned)
                 if negative:
                     if (self._has_ambiguous_refusal_join(cleaned)
@@ -3298,14 +3343,30 @@ class HomeDevicesController:
                 if display_action is None:
                     state.rejection = "屏幕数量或范围与已点名的屏幕不一致，请逐一说出。"
                     return []
-                parsed = display_action or self._parse_single_clause(
+                app_command = self._named_mac_open(chunk) if state.strict and not display_action else None
+                if app_command == []:
+                    state.rejection = "请明确说出电脑和应用名称，本次没有执行。"
+                    return []
+                parsed = app_command or display_action or self._parse_single_clause(
                     chunk, active_target=provisional_target,
                     allow_followup=may_follow_up,
                 )
-                if state.strict and parsed and not display_action:
+                if state.strict and parsed and not display_action and not app_command:
                     displays = [target for target, _, _ in parsed
                                 if target in self.config.get("displays", {}) or target == self._LOCAL_DISPLAY_GROUP]
                     named, rest, counts, ambiguous = self._display_parts(chunk)
+                    if (displays and any(op in ("on", "off") for _, op, _ in parsed)
+                            and re.search(r"(?:打开|关闭|启动|开启|关掉|退出).+上的|(?:在|用).+上(?:打开|关闭|关掉|退出)", chunk)):
+                        state.rejection = "请把应用和屏幕操作分开说，本次没有执行。"
+                        return []
+                    if (named and self._DISPLAY_POWER.search(rest)
+                            and any(op not in ("on", "off") and (
+                                target == "tv" or target in displays or target == "ac_all"
+                                or target in self.config.get("air_conditioners", {})
+                                or target in self.config.get("custom_devices", {})
+                            ) for target, op, _ in parsed)):
+                        state.rejection = "请把屏幕开关和其他操作分开说，本次没有执行。"
+                        return []
                     if (named and any(op in ("on", "off") for _, op, _ in parsed)
                             and (not displays or (re.search(self._DISPLAY_LINK, cleaned)
                                                  and not self._DISPLAY_POWER.fullmatch(rest)))):
@@ -3323,6 +3384,8 @@ class HomeDevicesController:
                     if not may_follow_up and (state.strict or not allow_display_followup):
                         named, remainder = self._display_fragment(chunk)
                         state.display_fragment |= bool(named) and not remainder
+                previous_display = any(target == self._LOCAL_DISPLAY_GROUP or target in self.config.get("displays", {})
+                                       for target, _, _ in parsed)
                 for cmd in parsed:
                     if cmd[0] == "control_target" and cmd[1] == "switch":
                         nxt = str(cmd[2].get("text") or "local")

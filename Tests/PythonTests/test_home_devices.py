@@ -726,6 +726,49 @@ class HomeDevicesControllerTests(unittest.TestCase):
             ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text",
                                                        app="Notes", text="关闭本机所有屏幕和电视")
 
+    def test_repeated_display_predicate_retains_the_explicit_scope(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for word, op, short in (("打开", "on", "开"), ("关闭", "off", "关")):
+                for text in (word + "横屏和远程Mac两个屏幕都" + short,
+                             word + "横屏和远程Mac，两个屏幕都" + word,
+                             word + "横屏和远程Mac都" + word):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(text, require_complete=True)["ok"], text)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [call("primary", op), call("remote_mac", op)])
+                for text in (word + "横屏，两个屏幕都" + word, word + "横屏和竖屏，三个显示器都" + word,
+                             word + "本机所有屏幕和电视静音", word + "本机所有屏幕和电视调大音量",
+                             word + "本机所有屏幕和远程Mac亮度调到60%",
+                             "打开电视，" + word + "横屏，两个屏幕都" + word):
+                    ctrl.execute_action.reset_mock()
+                    self.assertFalse(ctrl.handle_voice(text, require_complete=True)["ok"], text)
+                    ctrl.execute_action.assert_not_called()
+            for text in ("关闭横屏和竖屏都打开", "关闭远程Mac和横屏，两个屏幕都打开"):
+                ctrl.execute_action.reset_mock()
+                self.assertFalse(ctrl.handle_voice(text, require_complete=True)["ok"], text)
+                ctrl.execute_action.assert_not_called()
+
+    def test_named_mac_app_does_not_become_display_power(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for text, app in (("在远程Mac上打开日历", "Calendar"), ("请在远程Mac上打开日历吧", "Calendar"),
+                              ("打开远程Mac日历", "Calendar"), ("远程Mac打开备忘录", "Notes"),
+                              ("打开远程Mac上的计算器", "Calculator"), ("请在本机上打开日历", "Calendar")):
+                ctrl.execute_action.reset_mock()
+                self.assertTrue(ctrl.handle_voice(text, require_complete=True)["ok"], text)
+                target = "local_mac" if "本机" in text else "remote_mac"
+                ctrl.execute_action.assert_called_once_with(target, "open_app", app=app)
+            for text in ("远程Mac关闭日历", "关闭远程Mac的日历", "关闭远程Mac日历", "关闭远程Mac上日历",
+                         "在远程Mac上打开未知软件", "关闭远程Mac上的日历", "远程Mac打开日历还是备忘录",
+                         "不要在远程Mac上打开日历", "在远程Mac上打开日历吗？"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice(text, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
     def test_system_display_sleep_and_individual_output_actions_are_distinct(self):
         from unittest.mock import Mock, call
         with tempfile.TemporaryDirectory() as directory:
