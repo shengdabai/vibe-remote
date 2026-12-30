@@ -928,6 +928,50 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.handle_voice("本机执行快捷指令早安和" + tail, require_complete=True)
                 ctrl.execute_action.assert_not_called()
 
+    def test_state_destinations_and_negative_screen_verbs(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for transition in ("切换为", "切换到", "切换成", "切换至", "设为", "调成"):
+                for phrase, op in (("声音" + transition + "静音", "mute_on"),
+                                   ("静音" + transition + "声音", "unmute")):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("本机从" + phrase, require_complete=True)
+                    ctrl.execute_action.assert_called_once_with("local_mac", op)
+            for refusal in ("别", "不", "不能", "禁止", "不要", "不许", "甭"):
+                for verb in ("唤醒", "开一下", "黑屏", "亮屏", "待机", "恢复", "睡眠", "点亮", "锁屏"):
+                    ctrl.execute_action.reset_mock()
+                    text = "关闭横屏、远程Mac，两个屏幕都关闭，竖屏" + refusal + verb
+                    ctrl.handle_voice(text, require_complete=True)
+                    ctrl.execute_action.assert_not_called()
+            for phrase in ("开一下", "关一下", "开吧", "关吧", "开一下子", "关一下哦"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机执行快捷指令早安和把电视" + phrase, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
+    def test_adjacent_lists_and_explicit_mute_switch_states(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for text, middle in (("关闭横屏，竖屏、远程Mac都打开", "on"),
+                                 ("关闭横屏，竖屏、远程Mac都打开，两个屏幕都打开", "on"),
+                                 ("关闭横屏、竖屏，远程Mac打开", "off")):
+                ctrl.execute_action.reset_mock()
+                self.assertTrue(ctrl.handle_voice(text, require_complete=True).get("ok"), text)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("primary", "off"), call("secondary", middle), call("remote_mac", "on")])
+            for state, op in (("开启", "mute_on"), ("打开", "mute_on"), ("开", "mute_on"),
+                              ("关", "unmute"), ("关闭", "unmute"), ("关掉", "unmute")):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机静音开关切换到" + state, require_complete=True)
+                ctrl.execute_action.assert_called_once_with("local_mac", op)
+            for tail in ("远程Mac切屏", "切回本机", "切回电脑"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机执行快捷指令早安和" + tail, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

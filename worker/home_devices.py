@@ -2041,10 +2041,13 @@ class HomeDevicesController:
             return [(target_id, "unmute", {})]
         if "静音" in lower:
             if not is_phone:
-                if re.search(r"(?:切换到?|切到|恢复到?)(?:正常)?(?:有声|声音|音量|非静音)", lower):
-                    return [(target_id, "unmute", {})]
-                if re.search(r"(?:切换到|切换成|切到|设为|设置为)静音", lower):
-                    return [(target_id, "mute_on", {})]
+                destination = re.search(
+                    r"(?:(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?)(?:正常)?"
+                    r"(?P<state>非静音|有声|声音|音量|静音|开启|打开|关闭|关掉|开|关)", lower,
+                )
+                if destination:
+                    op = "mute_on" if destination["state"] in ("静音", "开启", "打开", "开") else "unmute"
+                    return [(target_id, op, {})]
                 if re.search(r"(?:关闭|关掉|关)静音|静音(?:模式|开关)?(?:关闭|关掉|关|取消|解除)", lower):
                     return [(target_id, "unmute", {})]
                 if "切换" not in lower:
@@ -3249,8 +3252,9 @@ class HomeDevicesController:
     def _compound_shortcut(self, compact: str) -> bool:
         for join in re.finditer(self._DISPLAY_LINK + r"|并|再|顺便|同时|接着|然后", compact):
             tail = compact[join.end():]
-            if self._VOICE_REFUSED_ACTION.search(tail) or self._detect_on_off(tail) or re.search(
-                r"启动|运行|切到|切换|切歌|调|静音|休眠|锁屏|播放|暂停|[上下](?:一)?(?:首|曲|首歌)", tail,
+            action = self._strip_zh_filler(tail).rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢")
+            if self._VOICE_REFUSED_ACTION.search(tail) or self._detect_on_off(tail) or self._detect_on_off(action) or re.search(
+                r"启动|运行|切到|切换|切歌|切屏|切回|回到本机|回到电脑|调|静音|休眠|锁屏|播放|暂停|[上下](?:一)?(?:首|曲|首歌)", tail,
             ):
                 return True
         return False
@@ -3331,8 +3335,17 @@ class HomeDevicesController:
         compact = self._strip_zh_filler("".join(part.split()))
         return self._DISPLAY_COUNT.match(compact) is not None
 
-    def _display_batches(self, parts: list[str]) -> Iterator[tuple[str, list[_VoiceCommand] | None, bool]]:
+    def _display_batches(self, parts: list[str], clause: str) -> Iterator[tuple[str, list[_VoiceCommand] | None, bool]]:
         """Bind a single predicate to its list without rebuilding the spoken text."""
+        # A list delimiter binds more closely than a pause between actions.
+        # Preserve it even when the same display name occurs more than once.
+        breaks: list[str] = []
+        offset = 0
+        for part in parts:
+            position = clause.find(part, offset)
+            breaks.append(clause[offset:position].strip() if position >= 0 else "")
+            if position >= 0:
+                offset = position + len(part)
         i = 0
         while i < len(parts):
             first = parts[i]
@@ -3344,7 +3357,20 @@ class HomeDevicesController:
                 while j < len(parts):
                     named, tail, numbers, unclear = self._display_parts(parts[j], follows_target=True)
                     predicate = bool(self._DISPLAY_POWER.fullmatch(tail))
-                    if unclear or (tail and not predicate) or (predicate and has_verb):
+                    if unclear or (tail and not predicate):
+                        break
+                    if predicate and has_verb:
+                        # Decide ownership of intermediate names before
+                        # committing either adjacent display command.
+                        if j > i + 1 and named:
+                            pauses = [k for k in range(i + 1, j + 1) if breaks[k] in ("，", ",")]
+                            if len(pauses) == 1:
+                                j = pauses[0]
+                            elif "都" in parts[j] or "一起" in parts[j]:
+                                j = i + 1
+                            elif not self._DISPLAY_POWER.match(self._strip_zh_filler(parts[j])):
+                                yield parts[i], None, False
+                                return
                         break
                     if not named and not predicate:
                         break
@@ -3414,7 +3440,7 @@ class HomeDevicesController:
             may_follow_up = allow_display_followup and len(hard_clauses) == len(sub_clauses) == 1 and not commands
             chunks = sub_clauses if not shared_display and (multi_verb_subs or starts_with_switch or strict_compound) else [clause]
             if strict_compound and not shared_display:
-                batches = self._display_batches(chunks)
+                batches = self._display_batches(chunks, clause)
             else:
                 closed = bool(shared_display and len(sub_clauses) > 1 and self._starts_display_count(sub_clauses[-1]))
                 batches = iter((part, shared_display, closed) for part in chunks)
@@ -3657,9 +3683,12 @@ class HomeDevicesController:
     def _is_ambiguous_voice_clause(self, text: str) -> bool:
         # Media parsing chooses one action; two explicit actions or fleet targets are not one command.
         compact = re.sub(r"\s+", "", text.lower())
-        if "不" in compact and (self._detect_on_off(compact) or self._VOICE_REFUSED_ACTION.search(compact)
-                                or re.search(r"启动|静音|调|暂停|切到|切歌", compact)):
-            return True
+        if "不" in compact or self._VOICE_NEGATIVE_WORD.search(compact):
+            command = self._strip_zh_filler(compact).rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢")
+            if (self._detect_on_off(compact) or self._detect_on_off(command)
+                    or self._VOICE_REFUSED_ACTION.search(compact)
+                    or re.search(r"启动|静音|调|暂停|切到|切歌", compact)):
+                return True
         # A single device parser must not discard a second action or target.
         if ("电视" in compact and "空调" in compact) or (
             re.search(self._DISPLAY_LINK, compact)
