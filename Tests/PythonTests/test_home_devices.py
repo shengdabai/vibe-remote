@@ -776,6 +776,60 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 self.assertTrue(ctrl.handle_voice(text, require_complete=True)["ok"], text)
                 ctrl.execute_action.assert_called_once_with("local_mac", op, app=app)
 
+    def test_following_independent_command_does_not_extend_counted_screens(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for suffix in ("，打开电视", "，然后打开电视"):
+                ctrl.execute_action.reset_mock()
+                text = "关闭横屏和远程Mac，两个屏幕都关闭" + suffix
+                self.assertTrue(ctrl.handle_voice(text, require_complete=True)["ok"])
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("primary", "off"), call("remote_mac", "off"), call("tv", "on")])
+            for suffix in ("，竖屏", "，竖屏显示器"):
+                ctrl.execute_action.reset_mock()
+                text = "关闭横屏和远程Mac，两个屏幕都关闭" + suffix
+                self.assertFalse(ctrl.handle_voice(text, require_complete=True)["ok"])
+                ctrl.execute_action.assert_not_called()
+
+    def test_explicit_device_nouns_take_precedence_over_app_lookup(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase, target, op in (
+                ("打开本机的横屏", "primary", "on"), ("本机关闭竖屏", "secondary", "off"),
+                ("本机打开电视", "tv", "on"), ("本机关闭静音", "local_mac", "mute"),
+                ("打开远程Mac上的屏幕", "remote_mac", "on"),
+                ("在远程Mac上关闭屏幕", "remote_mac", "off"),
+                ("关闭远程Mac上的显示器", "remote_mac", "off"),
+            ):
+                ctrl.execute_action.reset_mock()
+                self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"], phrase)
+                ctrl.execute_action.assert_called_once_with(target, op)
+
+    def test_mac_alias_wins_before_shortcuts_and_unambiguous_space_fallback(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["computers"]["local_mac"].setdefault("apps", {}).update({
+                "快捷指令中心": "Shortcuts", "快捷指令": "Shortcuts", "VS Code": "TextEdit",
+                "Test App": "Calendar", "TestApp": "Notes",
+            })
+            for alias, app in (("VSCode", "Visual Studio Code"), ("VS Code", "TextEdit"),
+                               ("快捷指令中心", "Shortcuts"), ("快捷指令", "Shortcuts"), ("快捷指令吧", "Shortcuts")):
+                ctrl.execute_action.reset_mock()
+                self.assertTrue(ctrl.handle_voice("在本机上打开" + alias, require_complete=True)["ok"], alias)
+                ctrl.execute_action.assert_called_once_with("local_mac", "open_app", app=app)
+            for alias in ("Tes tApp", "V SCode", "快捷指令 晨间流程和关闭电视",
+                          "快捷指令 早起以及打开日历", "快捷指令晨间流程并静音",
+                          "快捷指令：吧", "快捷指令 ：", "快捷指令早起和把电视关闭"):
+                ctrl.execute_action.reset_mock()
+                self.assertFalse(ctrl.handle_voice("在本机上打开" + alias, require_complete=True).get("ok"), alias)
+                ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
