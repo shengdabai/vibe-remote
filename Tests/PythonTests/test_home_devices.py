@@ -1421,7 +1421,7 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     start = [call("tv", "mute")] if prefix else []
                     for phrase, end in (("声音截图", call("android_secondary", "screenshot")),
                                         ("声音打开微信", call("android_secondary", "open_app", app="微信")),
-                                        ("声音执行快捷指令早安", call("android_secondary", "run_shortcut", app="早安"))):
+                                        ("本机执行快捷指令早安", call("local_mac", "run_shortcut", app="早安"))):
                         ctrl.execute_action.reset_mock()
                         ctrl.handle_voice(prefix + phrase, active_target="android_primary", require_complete=strict)
                         self.assertEqual(ctrl.execute_action.call_args_list, start + [end], phrase)
@@ -1476,11 +1476,49 @@ class HomeDevicesControllerTests(unittest.TestCase):
                         ("声音返回", [call("android_secondary", "back")]),
                         ("声音锁屏", [call("android_secondary", "sleep")]),
                         ("声音打开和平精英", [call("android_secondary", "open_app", app="和平精英")]),
-                        ("声音执行快捷指令再出发", [call("android_secondary", "run_shortcut", app="再出发")]),
+                        ("本机执行快捷指令再出发", [call("local_mac", "run_shortcut", app="再出发")]),
+                        ("声音执行快捷指令再出发", []), ("声音执行快捷指令早安", []),
                         ("关闭双屏，调大音量", []), ("关闭横屏和竖屏，调大音量", [])):
                     ctrl.execute_action.reset_mock()
                     ctrl.handle_voice(phrase, active_target="android_primary", require_complete=strict)
                     self.assertEqual(ctrl.execute_action.call_args_list, expected, phrase)
+
+    def test_audio_transition_tails_and_named_device_action_tails(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["phones"]["android_secondary"]["aliases"].append("声音")
+            for strict in (False, True):
+                for prefix, endings in (
+                        ("手机，静音，", ("恢复到音量50%", "切换到正常音量50%", "更改为音量50%", "切 换 到 音 量 50%", "设置为正常声音")),
+                        ("声音打开微信并", ("暂停", "确认", "上滑", "解锁", "下一首")),
+                        ("声音执行快捷指令早安并", ("暂停", "确认", "上滑", "解锁", "下一首"))):
+                    for tail in endings:
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(prefix + tail, active_target="android_primary", require_complete=strict)
+                        self.assertEqual(ctrl.execute_action.call_args_list, [], prefix + tail)
+
+    def test_fleet_followups_require_a_clear_owner_and_supported_backend(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["phones"]["android_secondary"]["aliases"].extend(["声音", "声音助手", "音量助手"])
+            for strict in (False, True):
+                for phrase in ("声音返回，然后锁屏", "声音电量，静音", "声音打开和平精英再关机",
+                               "声音打开和平精英并多任务", "声音打开和平精英并下滑", "手机执行快捷指令早安",
+                               "远程Mac，静音，恢复到打开声音"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, active_target="android_primary", require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [], phrase)
+                for phrase, actions in (
+                    ("声音打开和平精英，手机锁屏", [call("android_secondary", "open_app", app="和平精英"), call("android_primary", "sleep")]),
+                    ("手机静音，然后切换到声音助手，截图", [call("android_primary", "mute_on"), call("control_target", "switch", text="android_secondary"), call("android_secondary", "screenshot")]),
+                    ("电视静音，切换到音量助手，截图", [call("tv", "mute"), call("control_target", "switch", text="android_secondary"), call("android_secondary", "screenshot")])):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, active_target="android_primary", require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, actions, phrase)
 
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock

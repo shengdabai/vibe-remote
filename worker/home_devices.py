@@ -1986,6 +1986,8 @@ class HomeDevicesController:
         if m_sc:
             sc_name = m_sc.group("name").strip(" 。！!？?，,")
             if sc_name:
+                if is_phone and not is_iphone:
+                    return []  # Android has no shortcut executor.
                 if not is_phone and self._compound_shortcut("".join(sc_name.split())):
                     return []
                 op_name = "shortcut" if is_iphone else "run_shortcut"
@@ -2734,10 +2736,11 @@ class HomeDevicesController:
                 single = re.fullmatch(
                     r"截图|截屏|电量|返回|锁屏|回主页|回桌面|回首页|多任务|上滑|下滑|左滑|右滑|确认|确定|"
                     r"(?:打开|启动|进入|(?:执行|运行)快捷指令)([a-z0-9_.\-一-龥]+)", suffix)
-                if (suffix != cleaned_lower and single and
-                        not re.search(r"静音|声音|音量|截图|截屏|打开|关闭|切换|执行|运行|"
-                                      r"(?:并且?|和|及|再|顺便|然后|接着|同时|另外|还有)(?:调|关|开|启动|进入|电量|返回|锁屏|回|滑|点|按)",
-                                      single[1] or "")):
+                name = (single[1] or "") if single else ""
+                if (suffix != cleaned_lower and single
+                        and not re.search(r"静音|声音|音量|截图|截屏|打开|关闭|切换|执行|运行", name)
+                        and not self._compound_shortcut(name)
+                        and not self._has_fleet_action_tail(alias[0], name)):
                     direct = self._parse_fleet_action_for_target(alias[0], effective_raw, lower, is_explicit_target=True)
                     if direct and all(cmd[1] not in ("mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down")
                                       for cmd in direct):
@@ -2745,7 +2748,7 @@ class HomeDevicesController:
                 return []
         if fleet_hit is not None:
             res = self._parse_fleet_action_for_target(fleet_hit[0], effective_raw, lower, is_explicit_target=True)
-            if res:
+            if res or "快捷指令" in lower:
                 return res
 
         # 2c. Standalone local Mac open-app ("打开备忘录" / "切换到微信") & window voice commands
@@ -3346,6 +3349,14 @@ class HomeDevicesController:
 
         return self._parse_action_clauses(raw, active_target, state)
 
+    def _has_fleet_action_tail(self, target: str, name: str) -> bool:
+        """Check actions specific to the named phone, without dispatching them."""
+        for join in re.finditer(self._DISPLAY_LINK + r"|并且?|及|再|顺便|同时|接着|然后|另外", name):
+            tail = self._strip_zh_filler(name[join.end():])
+            if tail and self._parse_fleet_action_for_target(target, tail, tail, is_explicit_target=False):
+                return True
+        return False
+
     def _compound_shortcut(self, compact: str) -> bool:
         for join in re.finditer(self._DISPLAY_LINK + r"|并|再|顺便|同时|接着|然后", compact):
             tail = compact[join.end():]
@@ -3627,6 +3638,7 @@ class HomeDevicesController:
         recent_state: dict[str, tuple[str, str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
+        previous_device: str | None = None
         previous_display: list[_VoiceCommand] = []
         count_closed = False
         for clause in hard_clauses:
@@ -3710,7 +3722,12 @@ class HomeDevicesController:
                     state.rejection = "请确认每组屏幕的数量和操作，本次没有执行。"
                     return []
                 cleaned = self._strip_zh_filler(chunk)
-                if audio_target and re.match(r"^(?:切换|切|换|调|设|设置|改)[到成至为](?:打开|关闭|恢复)?(?:静音|声音|音量)", cleaned):
+                continuation = "".join(cleaned.split()).lower()
+                switch = re.fullmatch(r"(?:切换到|切到)(.+)", continuation)
+                device = self._match_fleet_target(switch[1], audio=True) if switch else None
+                if (audio_target and self._MAC_AUDIO_CHANGE.match(continuation)
+                        and re.search(r"静音|声音|音量|有声", continuation)
+                        and not (device and device[2] == switch[1])):
                     state.rejection = "请把声音切换的目标和操作连在一起说。"
                     return []
                 if count_closed:
@@ -3825,10 +3842,20 @@ class HomeDevicesController:
                             continue
                         last_switch = nxt
                         audio_target = None
+                        previous_device = None
                         commands.append(cmd)
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
                     target, op, args = key
+                    if target in self.config.get("phones", {}) or target in self.config.get("computers", {}):
+                        # A named action must not silently hand the next
+                        # action back to a different, previously active device.
+                        if (previous_device and previous_device != target and target == provisional_target
+                                and not bound_display and not mac_command
+                                and cmd not in self._parse_single_clause(chunk, allow_followup=False)):
+                            state.rejection = "请明确说出下一项操作的设备，本次没有执行。"
+                            return []
+                        previous_device = target
                     if (target == "tv" or target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
                         "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
                     ):
