@@ -2617,11 +2617,19 @@ public final class ActionPolicyEngine {
         guard !trimmed.isEmpty else { return nil }
         let delimiters = CharacterSet(charactersIn: " \t,，:：!！?？、")
 
-        // “帮我输入法切换…” names the input method, not a literal starting with 法.
-        // A deliberate “帮我输入：法…” still preserves the entire payload.
-        let inputMethodPattern = #"^帮我输入\s*法[\s，,、。；;]*(?:的[\s，,、。；;]*)?(?:$|[?？。！!]|切换|切到|切成|换成|换到|换为|改成|改为|调成|调为|设置|设成|设为|选择|选用|默认|安装|卸载|打开|关闭|启用|禁用|添加|删除|怎么|怎样|如何|为什么|为何|能否|是否|可不可以|哪|在哪|是什么|有哪|能不能|有没有|打不开|不能|无法|坏了|出错|不见|找不到|没反应|不工作|用不了|有问题|吗|呢)"#
-        if trimmed.range(of: inputMethodPattern, options: .regularExpression) != nil {
-            return nil
+        // A colon right after the verb explicitly marks literal content. With
+        // no colon, never guess what an unfamiliar input-method request means.
+        for prefix in ["帮我输入", "输入"] where trimmed.hasPrefix(prefix) {
+            let payload = trimmed.dropFirst(prefix.count).drop {
+                $0.isWhitespace || "，,、。；;！？!?".contains($0)
+            }
+            if payload.hasPrefix("法") {
+                let words = ["法治", "法律", "法庭", "法官", "法式", "法学", "法国", "法语", "法规",
+                             "法条", "法人", "法院", "法医", "法师", "法则", "法制", "法理", "法典",
+                             "法案", "法定", "法务", "法网", "法拉", "法宝", "法子", "法源", "法门",
+                             "法币", "法事", "法令", "法老", "法兰", "法甲", "法西斯"]
+                guard words.contains(where: { payload.hasPrefix($0) }) else { return nil }
+            }
         }
         for directPrefix in ["输入文字", "打字输入", "帮我输入"] {
             if trimmed.hasPrefix(directPrefix) {

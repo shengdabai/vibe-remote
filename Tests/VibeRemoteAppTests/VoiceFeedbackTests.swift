@@ -229,3 +229,18 @@ extension VoiceFeedbackTests {
         XCTAssertEqual(ActionPolicyEngine.extractHomeVoiceWakeCommand(from: "家庭助手，打开日历？"), "打开日历？")
     }
 }
+
+extension VoiceFeedbackTests {
+    func testAmbiguousInputMethodNeedsExplicitColon() {
+        for prefix in ["帮我输入", "帮我输入 ", "输入，", "输入 "] {
+            for message in ["法的快捷键是什么？", "法好用吗？", "法换一下", "法新增五笔", "法，怎么切换？", "法，的设置在哪？",
+                            "法添加英文", "法测试未知操作", "法切换：英文"] {
+                XCTAssertNil(ActionPolicyEngine.extractDictateCommand(from: prefix + message), prefix + message)
+                XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: prefix + "：" + message), message)
+            }
+            for message in ["法治宣传", "法庭调查", "法官的工作是什么？", "法式面包", "法律常识"] {
+                XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: prefix + message), message)
+            }
+        }
+    }
+}

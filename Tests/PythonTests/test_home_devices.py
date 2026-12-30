@@ -542,6 +542,44 @@ class HomeDevicesControllerTests(unittest.TestCase):
                         self.assertFalse(ctrl.handle_voice(phrase, require_complete=True).get("ok", False))
                         ctrl.execute_action.assert_not_called()
 
+    def test_input_method_boundary_fails_closed_on_all_targets(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for prefix in ("去备忘录", "在主力手机", "切到主力手机然后"):
+                for tail in ("法，怎么切换？", "法，的设置在哪？", "法的快捷键是什么？"):
+                    with self.subTest(prefix=prefix, tail=tail):
+                        self.assertEqual(ctrl.handle_voice(prefix + "输入" + tail, require_complete=True),
+                                         {"matched": False, "question": True})
+                for tail in ("法，添加英文", "法添加英文", "法换一下", "法的快捷键：英语"):
+                    with self.subTest(prefix=prefix, tail=tail):
+                        self.assertFalse(ctrl.handle_voice(prefix + "输入" + tail, require_complete=True)["ok"])
+            ctrl.execute_action.assert_not_called()
+            for dictated in ("法庭", "法国", "法治建设", "法官的工作是什么？"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("去备忘录输入" + dictated, require_complete=True)
+                ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text", app="Notes", text=dictated)
+
+    def test_strict_number_counts_distinct_physical_screens(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in ("双屏、远程Mac，2个都关闭", "横屏和竖屏三个都关", "双屏和横屏三个都关"):
+                with self.subTest(phrase=phrase):
+                    self.assertFalse(ctrl.handle_voice(phrase, require_complete=True).get("ok", False))
+                    ctrl.execute_action.assert_not_called()
+            for phrase, expected in (
+                ("双屏、远程Mac，三个都关闭", [call("primary", "off"), call("secondary", "off"), call("remote_mac", "off")]),
+                ("横屏、双屏，2个都关闭", [call("primary", "off"), call("secondary", "off")]),
+                ("横屏和双屏两个都关", [call("primary", "off"), call("secondary", "off")]),
+            ):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list, expected)
+
     def test_mac_voice_handoff_never_executes_only_the_matched_half(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as td:

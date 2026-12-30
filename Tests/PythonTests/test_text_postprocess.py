@@ -95,7 +95,8 @@ class TextPostprocessTests(unittest.TestCase):
         fixture = tempfile.TemporaryDirectory()
         self.addCleanup(fixture.cleanup)
         config_path = Path(fixture.name) / "config.toml"
-        config_path.write_text('model_provider = "openai"\n', encoding="utf-8")
+        # No user config selects the default login without a TOML parser.
+        self.assertFalse(config_path.exists())
         endpoints = {"OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"}
         env = {k: v for k, v in os.environ.items() if k not in endpoints and not k.startswith("VIBE_REMOTE_CODEX_")}
         env["VIBE_REMOTE_GLOSSARY_PATH"] = str(config_path.with_name("glossary.json"))

@@ -7,6 +7,7 @@ import tempfile
 import time
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
@@ -272,7 +273,36 @@ class CodexVoiceTests(unittest.TestCase):
                 runner.assert_not_called()
                 self.assertFalse(ctrl.history_path.exists())
 
+    def test_builtin_provider_uses_vendored_parser_without_tomllib(self):
+        real_import = __import__
+        fallback = mock.Mock()
+        fallback.loads.return_value = {"model_provider": "openai", "notify": ["example"],
+                                       "profiles": {"alternate": {"model_provider": "alternate"}}}
+
+        def vendored_import(name, *args, **kwargs):
+            if name == "tomllib":
+                raise ImportError(name)
+            if name == "pip._vendor":
+                return SimpleNamespace(tomli=fallback)
+            return real_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("builtins.__import__", vendored_import):
+            cfg = Path(td) / "config.toml"
+            config = ('notify = ["example"]\nmodel_provider = "openai"\n'
+                      '[profiles.alternate]\nmodel_provider = "alternate"\n')
+            cfg.write_text(config, encoding="utf-8")
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
+            self.assertTrue(ctrl._uses_builtin_voice_login())
+            fallback.loads.assert_called_once_with(config)
+
     def test_builtin_config_with_a_root_array_and_inactive_profile(self):
+        try:
+            import tomllib  # noqa: F401
+        except ImportError:
+            try:
+                from pip._vendor import tomli  # noqa: F401
+            except ImportError:
+                self.skipTest("Real TOML parser unavailable. Mocked fallback and fail-closed tests still run.")
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "config.toml"
             cfg.write_text('notify = [\n "example",\n "argument",\n]\nmodel_provider = "openai" # default\n'
@@ -280,11 +310,17 @@ class CodexVoiceTests(unittest.TestCase):
             ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
             with self._env():
                 self.assertTrue(ctrl._uses_builtin_voice_login())
-                for endpoint in ("OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"):
-                    with self.subTest(endpoint=endpoint), self._env(
-                        VIBE_REMOTE_CODEX_LEAN="1", **{endpoint: "https://example.invalid"}
-                    ):
-                        self.assertFalse(ctrl._uses_builtin_voice_login())
+
+    def test_environment_endpoints_block_voice_even_with_explicit_login(self):
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=Path(td) / "config.toml")
+            with self._env():
+                self.assertTrue(ctrl._uses_builtin_voice_login())
+            for endpoint in ("OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"):
+                with self.subTest(endpoint=endpoint), self._env(
+                    VIBE_REMOTE_CODEX_LEAN="1", **{endpoint: "https://example.invalid"}
+                ):
+                    self.assertFalse(ctrl._uses_builtin_voice_login())
 
     def test_missing_parsers_block_voice(self):
         real_import = __import__
@@ -300,7 +336,9 @@ class CodexVoiceTests(unittest.TestCase):
             runner = mock.Mock()
             ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg, runner=runner)
             self.assertEqual(ctrl.ask("今天几号")["error"], "provider-unconfirmed")
-            self.assertEqual(ctrl.polish("今天开会")["text"], "今天开会")
+            self.assertEqual(ctrl.polish("今天开会"),
+                             {"ok": False, "polished": False, "text": "今天开会",
+                              "error": "provider-unconfirmed"})
             runner.assert_not_called()
 
     def test_explicit_lean_opt_in_uses_builtin_login_with_custom_config(self):

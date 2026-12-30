@@ -1722,6 +1722,18 @@ class HomeDevicesController:
                 return ["local_all"], [alias]
         return [], []
 
+    _LOCAL_DISPLAY_SET = ("primary", "secondary")
+    _LOCAL_DISPLAY_GROUP = "local_all"
+
+    def _physical_displays(self, targets: list[str]) -> list[str]:
+        return list(dict.fromkeys(
+            screen for target in targets
+            for screen in (self._LOCAL_DISPLAY_SET if target == self._LOCAL_DISPLAY_GROUP else (target,))
+        ))
+
+    def _display_counts(self, text: str) -> set[int | None]:
+        return {parse_spoken_int(value) for value in self._DISPLAY_COUNT.findall(re.sub(r"\s+", "", text))}
+
     _DISPLAY_COUNT = re.compile(r"([一二两三四五六七八九十\d]+)(?:个|块)")
 
     def _display_fragment(self, clause: str) -> tuple[list[str], str]:
@@ -1730,6 +1742,12 @@ class HomeDevicesController:
         rest = compact
         for alias in sorted(aliases, key=len, reverse=True):
             rest = rest.replace(alias, "")
+        # The target finder gives precedence to named screens. A residual
+        # explicit dual-display alias still adds the local display set.
+        for alias in sorted(("本机双屏", "双屏", "两块屏", "电脑屏幕", "显示器"), key=len, reverse=True):
+            if alias in rest:
+                named.append(self._LOCAL_DISPLAY_GROUP)
+                rest = rest.replace(alias, "")
         rest = self._DISPLAY_COUNT.sub("", rest)
         rest = re.sub(r"(?:还有|以及|连同|另外|和|与|全部|所有|一起|屏幕)", "", rest)
         return named, rest
@@ -1743,24 +1761,25 @@ class HomeDevicesController:
             if self._voice_question(clause) or self._VOICE_NEGATIVE_WORD.search(clause):
                 return []
             named, rest = self._display_fragment(clause)
-            action = re.fullmatch(r"打开|开启|唤醒|开机|关闭|关掉|关了|熄屏|息屏|关机", rest)
+            action = re.fullmatch(r"开|打开|开启|唤醒|开机|点亮|亮屏|关|关闭|关掉|关上|关了|熄屏|息屏|关机|待机", rest)
             if action:
                 if operation is not None:
                     return []
                 operation = self._detect_on_off(rest)
             elif rest or not named:
                 return []
-            for numeral in self._DISPLAY_COUNT.findall(re.sub(r"\s+", "", clause)):
-                counts.add(parse_spoken_int(numeral))
+            counts.update(self._display_counts(clause))
             for target in named:
                 if target not in targets:
                     targets.append(target)
         if not targets:
             return []
-        matched_count = 2 if targets == ["local_all"] else len(targets)
-        if counts and counts != {matched_count}:
+        physical = self._physical_displays(targets)
+        if counts and counts != {len(physical)}:
             return None
-        return [(target, operation, {}) for target in targets] if operation in ("on", "off") else []
+        # A standalone group can use the existing native dual-display action.
+        execution = targets if targets == [self._LOCAL_DISPLAY_GROUP] else physical
+        return [(target, operation, {}) for target in execution] if operation in ("on", "off") else []
 
     _ALL_AC_PHRASES = ("全部空调", "所有空调", "三个空调", "三台空调", "全屋空调")
 
@@ -2949,6 +2968,11 @@ class HomeDevicesController:
                 return None
         return "field"
 
+    # Unseparated 输入法 is otherwise a setting/operation or ambiguous. These
+    # complete words mark literal prose; 输入： handles arbitrary text losslessly.
+    _UNAMBIGUOUS_FA_TEXT = tuple(("法治 法律 法庭 法官 法式 法学 法国 法语 法规 法条 法人 法院 法医 法师 法则 法制 "
+                                  "法理 法典 法案 法定 法务 法网 法拉 法宝 法子 法源 法门 法币 法事 法令 法老 法兰 法甲 法西斯").split())
+
     def _voice_input(self, raw: str, active_target: str | None) -> tuple[str, _VoiceCommand | None]:
         """Resolve a single input clause with the body already bounded by its first typing verb."""
         negative = self._VOICE_NEGATIVE_PREFIX.match(raw)
@@ -2968,10 +2992,17 @@ class HomeDevicesController:
                 rejected = self._field_rejection(marker, body, active_target)
                 if rejected:
                     return (rejected, None)
+            if not explicit and marker["verb"] == "输入" and body.startswith("法"):
+                if not body.startswith(self._UNAMBIGUOUS_FA_TEXT):
+                    normalized = re.sub(r"[\s，,、。；;]", "", body)
+                    if (self._voice_question(normalized)
+                            or re.search(r"什么|啥|在哪|怎样|多少|几个|有无|能否|区别", normalized)):
+                        return ("question", None)
+                    return ("field", None)
             # Match questions *about the noun*, never an initial character of a
             # longer word (法律、法国), or an internal title such as 方式：如何...
             if not explicit and marker["verb"] == "输入":
-                noun = re.match(r"(?:法|源|框|方式|设备|接口)\s*(.*)$", body, flags=re.S)
+                noun = re.match(r"(?:源|框|方式|设备|接口)\s*(.*)$", body, flags=re.S)
                 if noun and not noun[1].startswith(("：", ":")):
                     if noun[1].startswith("的") and (self._voice_question(body)
                             or re.search(r"什么|在哪|怎样|多少|几个|有无|能否|区别", noun[1])):
@@ -2986,16 +3017,6 @@ class HomeDevicesController:
                         r"换成|切到|打开|关闭|有几个|有什么|有多少|正常|没反应", rest,
                     ) and self._voice_question(body)):
                         return ("question", None)
-                if re.fullmatch(r"法(?:设置|名称|切换|选择|状态|选项|图标)[。.!！]*", body):
-                    return ("unknown_app", None)
-                # Only a colon adjacent to 输入 can mark literal text. A colon
-                # after an input-method operation (切换：英文) separates its value.
-                if re.match(
-                    r"法\s*(?:的\s*)?[，,、。；;\s]*(?:切换|切到|切成|换到|换为|换成|改成|改为|调成|调为|"
-                    r"设置|设成|设为|选择|选用|打开|关闭|启用|禁用|安装|卸载)",
-                    body,
-                ):
-                    return ("question" if self._voice_question(body) else "field", None)
             if self._voice_question(prefix):
                 return ("question", None)
             if self._VOICE_CHOICE.search(prefix) or (not explicit and self._VOICE_CHOICE.search(body)):
@@ -3217,6 +3238,13 @@ class HomeDevicesController:
                     chunk, active_target=provisional_target,
                     allow_followup=may_follow_up,
                 )
+                if state.strict and parsed and not shared_display:
+                    displays = [target for target, _, _ in parsed
+                                if target in self.config.get("displays", {}) or target == self._LOCAL_DISPLAY_GROUP]
+                    counts = self._display_counts(chunk)
+                    if displays and counts and counts != {len(self._physical_displays(displays))}:
+                        state.rejection = "屏幕数量和已明确的屏幕不一致，请逐一说出。"
+                        return []
                 if not parsed:
                     state.unmatched.append(chunk)
                     if not may_follow_up and (state.strict or not allow_display_followup):
