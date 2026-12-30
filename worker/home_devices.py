@@ -1895,7 +1895,13 @@ class HomeDevicesController:
                 result.append(ac_id)
         return result
 
-    def _match_fleet_target(self, lower: str) -> tuple[str, str, str] | None:
+    @classmethod
+    def _audio_label(cls, alias: str) -> bool:
+        """An audio subject or state cannot identify the owner of that operation."""
+        return bool(cls._mute_destination(alias, "") or re.fullmatch(
+            r"(?:正常)?(?:声音|音量|静音|非静音|有声音?)(?:开关|模式|状态|[0-9]+[%％]?)?", alias))
+
+    def _match_fleet_target(self, lower: str, *, audio: bool = False) -> tuple[str, str, str] | None:
         """Match configured phone or computer aliases by longest match.
 
         Returns (target_id, kind, matched_alias) where kind is 'phone' or 'computer'.
@@ -1910,6 +1916,8 @@ class HomeDevicesController:
                         continue
                     compact_al = re.sub(r"\s+", "", al)
                     if compact_al in lower:
+                        if audio and self._audio_label(compact_al):
+                            continue
                         if best is None or len(compact_al) > best[0]:
                             best = (len(compact_al), dev_id, kind, compact_al)
         if best is None:
@@ -1919,12 +1927,12 @@ class HomeDevicesController:
     _MAC_AUDIO_CHANGE = re.compile(r"(?:切换|切|换|调|设|设置|更改|改)[到成至为]|恢复到?|切换(?=(?:正常)?(?:声音|音量|有声|非静音))")
 
     @staticmethod
-    def _mute_destination(text: str, prefix: str) -> str | None:
+    def _mute_destination(text: str, prefix: str, *, transition: bool = True) -> str | None:
         """Interpret the whole requested state. A bare switch value needs a named switch."""
         state = text.rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢")
         state = state.removesuffix("状态").removesuffix("模式")
         if re.fullmatch(r"(?:正常)?(?:非静音|有声音?|声音|音量)", state):
-            return "unmute"
+            return "unmute" if transition else None
         switch = r"打开|开启|开|关闭|关掉|关|取消|解除|启用|禁用"
         noun = r"静音(?:模式|开关)?|声音(?:开关)?"
         match = re.fullmatch(rf"({switch})({noun})|({noun})({switch})", state)
@@ -2027,9 +2035,9 @@ class HomeDevicesController:
             launch = re.fullmatch(r"打开(.+)", action_rem)
             if launch and launch[1] in (target_cfg.get("apps") or {}):
                 return [(target_id, "open_app", {"app": launch[1]})]
-            if action_rem in ("声音", "声音模式", "声音状态", "声音开关"):
-                return []
-            requested = self._mute_destination(action_rem, "")
+            if re.fullmatch(r"(?:设置|一键|调|设)(?:为|成|到)?静音(?:模式)?", action_rem):
+                return [(target_id, "mute_on", {})]
+            requested = self._mute_destination(action_rem, "", transition=False)
             if requested:
                 return [(target_id, requested, {})]
 
@@ -2713,7 +2721,7 @@ class HomeDevicesController:
                             return [(disp_targets[0], recent_op, {})]
 
         # 2b. Explicit Phone & Computer Fleet Commands
-        fleet_hit = self._match_fleet_target(lower)
+        fleet_hit = self._match_fleet_target(lower, audio=bool(re.search(r"静音|声音|音量", lower)))
         if fleet_hit is not None:
             res = self._parse_fleet_action_for_target(fleet_hit[0], effective_raw, lower, is_explicit_target=True)
             if res:
@@ -3350,7 +3358,7 @@ class HomeDevicesController:
             if re.fullmatch(r"(?:请|帮我|给我|把|将)*(?:小米|红米)?电视机?(?:的)?(?:(?:从|由)?静音(?:状态|模式)?)?", target_text):
                 state = self._mute_destination(self._strip_zh_filler(text[change.end():]), "")
                 return [("tv", "unmute", {})] if state == "unmute" else []
-        hit = self._match_fleet_target(target_text)
+        hit = self._match_fleet_target(target_text, audio=bool(transition or re.search(r"静音|声音|音量", target_text)))
         if not hit:
             return [] if transition else None
         if hit[1] != "computer" and not transition:
@@ -3523,10 +3531,7 @@ class HomeDevicesController:
             return []
         # A soft pause in an audio sequence must not let the legacy CLI
         # combine distinct devices or interpret a shortcut name as a TV verb.
-        if re.search(r"[，,、]", raw) and (
-            ("静音" in raw and ("快捷指令" in raw or self._MAC_AUDIO_CHANGE.search(raw)))
-            or len(re.findall(r"静音|声音|音量", raw)) > 1
-        ):
+        if re.search(r"[，,、]", raw) and re.search(r"静音|声音|音量", raw):
             state.strict = True
         raw_hard = self._split_voice_clauses(raw, hard=True)
         hard_clauses: list[str] = []
@@ -3583,7 +3588,7 @@ class HomeDevicesController:
                     # A device word in the destination (e.g. an alias
                     # named “声音”) cannot establish an independent target.
                     before = self._power_phrase(self._strip_zh_filler(before))
-                    owner = self._match_fleet_target(compact[:change.start()])
+                    owner = self._match_fleet_target(compact[:change.start()], audio=True)
                     if owner and re.match(
                         rf"^(?:请你?|麻烦你?|帮我|给我|现在|立刻|马上|先|直接|稍微|把|将|在|用)*{re.escape(owner[2])}",
                         compact[:change.start()],
@@ -3720,6 +3725,12 @@ class HomeDevicesController:
                         state.rejection = "屏幕数量和已明确的屏幕不一致，请逐一说出。"
                         return []
                 if not parsed:
+                    if re.search(r"静音|声音|音量", chunk):
+                        # The legacy CLI accepts independent Mac transitions
+                        # separated by hard stops. Never drop a phone request.
+                        owner = self._match_fleet_target("".join(cleaned.split()).lower(), audio=True)
+                        if not (owner and owner[1] == "computer" and self._MAC_AUDIO_CHANGE.search(cleaned)):
+                            state.strict = True
                     state.unmatched.append(chunk)
                     if not may_follow_up and (state.strict or not allow_display_followup):
                         named, remainder = self._display_fragment(chunk)
@@ -3744,10 +3755,19 @@ class HomeDevicesController:
                     ):
                         if audio_target and target != audio_target and target != "tv":
                             spoken = "".join(chunk.split()).lower()
-                            device = self._match_fleet_target(spoken)
-                            if (not device or device[0] != target or not re.match(
-                                    rf"^(?:请你?|把|将|在|用|麻烦|先|帮我|给我)*{re.escape(device[2])}.+", spoken)
-                                    or self._mute_destination(spoken, "")):
+                            # Only the parsed owner's own name can qualify a
+                            # device change. Ignore aliases in the destination.
+                            cfg = (self.config.get("phones", {}).get(target)
+                                   or self.config.get("computers", {}).get(target) or {})
+                            names = [cfg.get("name") or target, *(cfg.get("aliases") or [])]
+                            polite = r"(?:请你?|麻烦你?|帮我|给我|现在|立刻|马上|先|直接|稍微|把|将|在|用)*"
+                            named = any(
+                                name and not self._audio_label(name) and re.match(
+                                    rf"^{polite}(?:(?:打开|关闭|开启|关掉|切换|取消|解除|恢复|调大|调小|调高|调低))?"
+                                    rf"{re.escape(name)}.+", spoken)
+                                for name in ("".join(str(n).split()).lower() for n in names if n)
+                            )
+                            if not named or self._mute_destination(spoken, ""):
                                 state.rejection = "请说清后续声音操作的设备，本次没有执行。"
                                 return []
                         audio_target = target

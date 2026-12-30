@@ -1394,6 +1394,8 @@ class AndroidPhoneBackend:
         argv: list[str],
         timeout: float = 6.0,
         input_data: bytes | str | None = None,
+        *,
+        strict_stdout: bool = False,
     ) -> tuple[int, str]:
         try:
             if input_data is not None:
@@ -1402,31 +1404,50 @@ class AndroidPhoneBackend:
                 proc = self.run(argv, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise FleetError(f"命令执行失败：{type(exc).__name__}") from exc
-        return proc.returncode, _decode_out(proc)
+        if not strict_stdout:
+            return proc.returncode, _decode_out(proc)
+        if proc.returncode or proc.stderr:
+            return proc.returncode, ""
+        output = proc.stdout
+        if isinstance(output, bytes):
+            try:
+                output = output.decode("utf-8")
+            except UnicodeDecodeError:
+                return proc.returncode, ""
+        if output is None:
+            return proc.returncode, ""
+        # Preserve indentation. Reject damaged output, including replacement characters
+        # used by the subprocess runner when a response cannot be decoded.
+        output = output.replace("\r\n", "\n")
+        if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]", output):
+            return proc.returncode, ""
+        return proc.returncode, output
 
     def _read_media_mute(self, serial: str) -> bool | None:
         try:
-            code, output = self._cmd([ADB_BIN, "-s", serial, "exec-out", "dumpsys", "audio"], timeout=3.0)
+            code, output = self._cmd(
+                [ADB_BIN, "-s", serial, "exec-out", "dumpsys", "audio"], timeout=3.0, strict_stdout=True,
+            )
         except FleetError:
             return None
         if code != 0:
             return None
 
         # Match a single stream heading and read only its own top-level field.
-        lines = [line.expandtabs().rstrip() for line in output.splitlines() if line.strip()]
+        lines = [line.expandtabs().rstrip(" \t") for line in output.split("\n") if line.strip(" \t")]
         headings = [i for i, line in enumerate(lines) if re.match(r"^ *(?:- +)?STREAM_MUSIC:", line)]
         if len(headings) != 1:
             return None
         heading = headings[0]
         if not re.fullmatch(r" *(?:- +)?STREAM_MUSIC:", lines[heading]):
             return None
-        indent = len(lines[heading]) - len(lines[heading].lstrip())
+        indent = len(lines[heading]) - len(lines[heading].lstrip(" "))
         fields = []
         for line in lines[heading + 1:]:
-            field_indent = len(line) - len(line.lstrip())
+            field_indent = len(line) - len(line.lstrip(" "))
             if field_indent <= indent:
                 break
-            fields.append((field_indent, line.strip()))
+            fields.append((field_indent, line.lstrip(" ")))
         if not fields:
             return None
         direct_indent = min(depth for depth, _ in fields)

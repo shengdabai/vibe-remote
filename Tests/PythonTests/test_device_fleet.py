@@ -260,6 +260,39 @@ class DeviceFleetTests(unittest.TestCase):
         self.assertTrue(backend.execute("test_phone", cfg, "unmute", state)["ok"])
         self.assertEqual(actions[-2:], [["shell", "input", "keyevent", "164"], ["shell", "input", "keyevent", "24"]])
 
+    def test_android_media_mute_requires_indented_stdout_and_no_diagnostics(self):
+        valid = "  - STREAM_MUSIC:\r\n    Muted: true\r\n"
+        samples = (
+            ("same-level field", "  - STREAM_MUSIC:\n  Muted: true\n", "", False),
+            ("stderr only", "", valid, False),
+            ("stderr diagnostic", valid, "dumpsys: incomplete output", False),
+            ("invalid bytes", valid.encode("utf-8") + b"\xff", "", False),
+            ("replacement character", valid + "\ufffd", "", False),
+            ("embedded control", valid + "\x00", "", False),
+            ("valid text", valid, "", True),
+            ("valid bytes", valid.encode("utf-8"), b"", True),
+        )
+        for label, stdout, stderr, expected in samples:
+            with self.subTest(label=label):
+                actions = []
+
+                def run(argv, **_kwargs):
+                    if argv[-1] == "devices":
+                        return _ok("List of devices attached\nTEST-ANDROID\tdevice\n")
+                    if argv[-2:] == ["getprop", "ro.product.model"]:
+                        return _ok("Test Android")
+                    actions.append(argv)
+                    return subprocess.CompletedProcess(argv, 0, stdout, stderr)
+
+                backend = device_fleet.AndroidPhoneBackend(run=run)
+                cfg = {"serial": "TEST-ANDROID", "model": "Test Android"}
+                if expected:
+                    self.assertTrue(backend.execute("test_phone", cfg, "mute_on", {})["ok"])
+                else:
+                    with self.assertRaisesRegex(device_fleet.FleetError, "无法确认"):
+                        backend.execute("test_phone", cfg, "mute_on", {})
+                self.assertEqual(actions, [[device_fleet.ADB_BIN, "-s", "TEST-ANDROID", "exec-out", "dumpsys", "audio"]])
+
     def test_android_model_mismatch_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             def wrong_model_run(argv: list[str], **_kwargs):
