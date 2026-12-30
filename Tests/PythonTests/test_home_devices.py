@@ -1730,6 +1730,13 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.execute_action.reset_mock()
                     ctrl.handle_voice("本机先执行快捷指令：回到主屏幕，" + suffix, require_complete=strict)
                     ctrl.execute_action.assert_not_called()
+                for phrase in ("iPhone回到主屏幕，然后本机执行快捷指令：文件合并，然后",
+                               "本机先执行快捷指令：回到主屏幕并，",
+                               "本机先执行快捷指令：回到主屏幕并回到主吧～",
+                               "本机先执行快捷指令：回到主屏幕，然后打开电视，然后再把"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
                 for direction in (1, -1):
                     ctrl.execute_action.reset_mock()
                     phrase = "，然后".join(["iPhone回到主屏幕", "本机执行快捷指令：文件合并"][::direction])

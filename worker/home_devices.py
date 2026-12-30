@@ -3544,7 +3544,7 @@ class HomeDevicesController:
             connector = self._DISPLAY_LINK + r"|并且?|再|顺便|同时|接着|然后|后"
             if (len(re.findall(nav, name)) != 1 or self._compound_shortcut(name)
                     or self._has_fleet_action_tail(active, name)
-                    or re.search(rf"(?:{connector})(?:返|返?回(?:到?主?)?)?$", name.rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢喔"))):
+                    or re.search(rf"(?:{connector})(?:返|返?回(?:到?主?)?)?$", name.rstrip("，,、。；;！？!?~～啊呀哦吧呢啦嘛呗了咯哈哟噢喔"))):
                 return []
             if active in self.config.get("computers", {}):
                 # Preserve application aliases for 打开 and exact names
@@ -3686,17 +3686,15 @@ class HomeDevicesController:
             # Keep particles and punctuation in the original shortcut name.
             check_tail = words.rstrip("，,、。；;！？!?~～啊呀哦吧呢啦嘛呗了咯哈哟噢喔")
             end = len(check_tail)
-            # Peel off only trailing separators, then inspect their own
-            # preceding clause. A name like 文件合并 is not a separator.
+            # Any unfinished action in this sequence blocks dispatch.
+            # A name like 文件合并 does not end with a clause boundary.
             for boundary in reversed(list(self._voice_boundaries(check_tail))):
                 if boundary.end() != end:
                     break
                 end = boundary.start()
             if end != len(check_tail):
-                last_clause = self._split_voice_clauses(check_tail[:end], hard=True)
-                if last_clause and "快捷指令" in last_clause[-1] and re.search(navigation, last_clause[-1]):
-                    state.rejection = "快捷指令后还有未说完的操作，本次没有执行。"
-                    return []
+                state.rejection = "还有未说完的操作，本次没有执行。"
+                return []
             if joined != re.findall(navigation, words):
                 state.rejection = "请把回到主屏幕这项操作连在一起说，本次没有执行。"
                 return []
