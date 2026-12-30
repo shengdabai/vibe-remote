@@ -207,3 +207,25 @@ extension VoiceFeedbackTests {
         XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "帮我输入法律常识"), "法律常识")
     }
 }
+
+extension VoiceFeedbackTests {
+    func testMethodDiscussionAndLiteralWriting() {
+        for phrase in ["法治建设", "法庭", "法学专业", "法式面包", "法律常识", "法官的工作是什么？"] {
+            XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "帮我输入" + phrase), phrase)
+        }
+        for instruction in ["输入法切换：中文", "输入法的设置在哪？", "输入法怎么换", "输入法改成英文",
+                            "输入法打不开", "输入法换成拼音", "输入法设置", "输入法，切换到英文"] {
+            XCTAssertNil(ActionPolicyEngine.extractDictateCommand(from: "帮我" + instruction))
+        }
+        XCTAssertEqual(ActionPolicyEngine.extractDictateCommand(from: "帮我输入：法切换：中文"), "法切换：中文")
+    }
+
+    func testPrefixSpaceIsLocalAndRetainsQuestionMarks() {
+        for name in ["问Codex", "问 Codex", "问  CODEX", "让 AI"] {
+            XCTAssertEqual(VoiceRoute.explicitCodexPrompt(name + "：打开 Notes 可以吗？"), "打开 Notes 可以吗？")
+        }
+        XCTAssertNil(VoiceRoute.explicitCodexPrompt("问 CodexKit：如何配置"))
+        XCTAssertNil(VoiceRoute.explicitCodexPrompt("输入：问 Codex：几点了"))
+        XCTAssertEqual(ActionPolicyEngine.extractHomeVoiceWakeCommand(from: "家庭助手，打开日历？"), "打开日历？")
+    }
+}

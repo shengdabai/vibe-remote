@@ -309,6 +309,7 @@ class _VoiceParseState:
     questions: int = 0
     declined: int = 0
     unresolved_refusal: bool = False
+    display_fragment: bool = False
     rejection: str | None = None
 
 
@@ -1721,19 +1722,27 @@ class HomeDevicesController:
                 return ["local_all"], [alias]
         return [], []
 
-    def _shared_display_action(self, clauses: list[str]) -> list[_VoiceCommand]:
-        """Only merge a list of named displays with exactly one shared power verb."""
+    _DISPLAY_COUNT = re.compile(r"([一二两三四五六七八九十\d]+)(?:个|块)")
+
+    def _display_fragment(self, clause: str) -> tuple[list[str], str]:
+        compact = self._strip_zh_filler(re.sub(r"[\s。.!！]", "", clause.lower()))
+        named, aliases = self._find_display_targets(compact)
+        rest = compact
+        for alias in sorted(aliases, key=len, reverse=True):
+            rest = rest.replace(alias, "")
+        rest = self._DISPLAY_COUNT.sub("", rest)
+        rest = re.sub(r"(?:还有|以及|连同|另外|和|与|全部|所有|一起|屏幕)", "", rest)
+        return named, rest
+
+    def _shared_display_action(self, clauses: list[str]) -> list[_VoiceCommand] | None:
+        """Only merge a named display list with one predicate and a consistent count."""
         targets: list[str] = []
+        counts: set[int | None] = set()
         operation = None
         for clause in clauses:
             if self._voice_question(clause) or self._VOICE_NEGATIVE_WORD.search(clause):
                 return []
-            compact = self._strip_zh_filler(re.sub(r"[\s。.!！]", "", clause.lower()))
-            named, aliases = self._find_display_targets(compact)
-            rest = compact
-            for alias in sorted(aliases, key=len, reverse=True):
-                rest = rest.replace(alias, "")
-            rest = re.sub(r"(?:还有|以及|连同|另外|和|与|全部|所有|一起|两个|三个|两块|三块|屏幕)", "", rest)
+            named, rest = self._display_fragment(clause)
             action = re.fullmatch(r"打开|开启|唤醒|开机|关闭|关掉|关了|熄屏|息屏|关机", rest)
             if action:
                 if operation is not None:
@@ -1741,9 +1750,16 @@ class HomeDevicesController:
                 operation = self._detect_on_off(rest)
             elif rest or not named:
                 return []
+            for numeral in self._DISPLAY_COUNT.findall(re.sub(r"\s+", "", clause)):
+                counts.add(parse_spoken_int(numeral))
             for target in named:
                 if target not in targets:
                     targets.append(target)
+        if not targets:
+            return []
+        matched_count = 2 if targets == ["local_all"] else len(targets)
+        if counts and counts != {matched_count}:
+            return None
         return [(target, operation, {}) for target in targets] if operation in ("on", "off") else []
 
     _ALL_AC_PHRASES = ("全部空调", "所有空调", "三个空调", "三台空调", "全屋空调")
@@ -2949,10 +2965,6 @@ class HomeDevicesController:
             if not body:
                 return ("empty", None)
             if not explicit:
-                if marker["verb"] == "输入" and re.match(
-                    r"法\s*(?:的\s*)?(?:切换|切到|换成|改成|切成|设置)(?![：:])", body,
-                ):
-                    return ("field", None)
                 rejected = self._field_rejection(marker, body, active_target)
                 if rejected:
                     return (rejected, None)
@@ -2976,6 +2988,14 @@ class HomeDevicesController:
                         return ("question", None)
                 if re.fullmatch(r"法(?:设置|名称|切换|选择|状态|选项|图标)[。.!！]*", body):
                     return ("unknown_app", None)
+                # Only a colon adjacent to 输入 can mark literal text. A colon
+                # after an input-method operation (切换：英文) separates its value.
+                if re.match(
+                    r"法\s*(?:的\s*)?[，,、。；;\s]*(?:切换|切到|切成|换到|换为|换成|改成|改为|调成|调为|"
+                    r"设置|设成|设为|选择|选用|打开|关闭|启用|禁用|安装|卸载)",
+                    body,
+                ):
+                    return ("question" if self._voice_question(body) else "field", None)
             if self._voice_question(prefix):
                 return ("question", None)
             if self._VOICE_CHOICE.search(prefix) or (not explicit and self._VOICE_CHOICE.search(body)):
@@ -3095,10 +3115,10 @@ class HomeDevicesController:
 
         if tail is not None:
             head_raw, tail_raw = tail
-            head_commands = self._parse_action_clauses(head_raw, active_target, state)
+            head_commands = self._parse_action_clauses(head_raw, active_target, state, allow_display_followup=False)
             if state.rejection:
                 return []
-            if state.unresolved_refusal or (state.strict and (state.questions or state.unmatched)):
+            if state.unresolved_refusal or state.display_fragment or (state.strict and (state.questions or state.unmatched)):
                 state.rejection = "前一条指令不明确，本次没有执行，请把操作和输入分开说。"
                 return []
             provisional = active_target
@@ -3125,7 +3145,7 @@ class HomeDevicesController:
         return self._parse_action_clauses(raw, active_target, state)
 
     def _parse_action_clauses(
-        self, raw: str, active_target: str | None, state: _VoiceParseState,
+        self, raw: str, active_target: str | None, state: _VoiceParseState, *, allow_display_followup: bool = True,
     ) -> list[_VoiceCommand]:
         if self._voice_question(raw):
             state.questions += 1
@@ -3163,7 +3183,11 @@ class HomeDevicesController:
             # Each Mac voice clause selects its own device. Joining comma-separated actions and
             # aliases into one clause can make the last target receive the first action.
             strict_compound = state.strict and len(sub_clauses) >= 2
-            shared_display = self._shared_display_action(sub_clauses) if strict_compound else []
+            shared_display = self._shared_display_action(sub_clauses) if state.strict else []
+            if shared_display is None:
+                state.rejection = "屏幕数量和已明确的屏幕不一致，请逐一说出。"
+                return []
+            may_follow_up = allow_display_followup and len(hard_clauses) == len(sub_clauses) == 1 and not commands
             chunks = sub_clauses if not shared_display and (multi_verb_subs or starts_with_switch or strict_compound) else [clause]
             for chunk in chunks:
                 cleaned = self._strip_zh_filler(chunk)
@@ -3191,10 +3215,13 @@ class HomeDevicesController:
                     return []
                 parsed = shared_display or self._parse_single_clause(
                     chunk, active_target=provisional_target,
-                    allow_followup=len(hard_clauses) == len(sub_clauses) == 1 and not commands,
+                    allow_followup=may_follow_up,
                 )
                 if not parsed:
                     state.unmatched.append(chunk)
+                    if not may_follow_up and (state.strict or not allow_display_followup):
+                        named, remainder = self._display_fragment(chunk)
+                        state.display_fragment |= bool(named) and not remainder
                 for cmd in parsed:
                     if cmd[0] == "control_target" and cmd[1] == "switch":
                         nxt = str(cmd[2].get("text") or "local")
@@ -3333,11 +3360,11 @@ class HomeDevicesController:
         input_ops = {"input_text", "app_input_text"}
         if state.rejection:
             return {"matched": True, "ok": False, "speech": state.rejection}
-        if require_complete and state.unmatched and cmds:
+        if require_complete and state.unmatched and (cmds or state.display_fragment):
             # Partial matches must not do anything before another executor sees the full request.
             result = {"matched": False, "partial": True, "contains_input": any(op in input_ops for _, op, _ in cmds)}
             if (
-                len(state.unmatched) == 1 and not state.questions
+                cmds and len(state.unmatched) == 1 and not state.questions
                 and self._LOCAL_MUSIC.fullmatch(self._strip_zh_filler(state.unmatched[0].rstrip(" 。.!！")))
                 and all(target == self._local_computer_id() and op == "open_app" for target, op, _ in cmds)
             ):

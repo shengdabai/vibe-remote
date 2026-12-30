@@ -51,7 +51,7 @@ enum VoiceRoute {
     }
 
     static func explicitCodexPrompt(_ text: String) -> String? {
-        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = ActionPolicyEngine.normalizedWakePrefix(text).lowercased()
         guard ["问codex", "让codex", "codex", "问ai", "让ai"].contains(where: lower.hasPrefix) else { return nil }
         return ActionPolicyEngine.extractHomeVoiceWakeCommand(from: text)
     }

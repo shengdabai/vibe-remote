@@ -16,6 +16,14 @@ import codex_voice  # noqa: E402
 
 
 class CodexVoiceTests(unittest.TestCase):
+    def setUp(self):
+        config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(config_dir.cleanup)
+        env = self._env(CODEX_HOME=config_dir.name,
+                        VIBE_REMOTE_GLOSSARY_PATH=str(Path(config_dir.name) / "glossary.json"))
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_cancelled_new_conversation_does_not_clear_history(self):
         with tempfile.TemporaryDirectory() as td:
             history = Path(td) / "history.json"
@@ -174,7 +182,8 @@ class CodexVoiceTests(unittest.TestCase):
         self.assertEqual(codex_voice.choose_tier("不要用 astra，打开微信"), "fast")
 
     def _env(self, **extra):
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("VIBE_REMOTE_CODEX_")}
+        endpoints = {"OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"}
+        clean = {k: v for k, v in os.environ.items() if k not in endpoints and not k.startswith("VIBE_REMOTE_CODEX_")}
         clean.update(extra)
         return mock.patch.dict(os.environ, clean, clear=True)
 
@@ -212,6 +221,7 @@ class CodexVoiceTests(unittest.TestCase):
             return real_import(name, *args, **kwargs)
         with mock.patch("builtins.__import__", no_tomllib):
             self.test_tier_model_does_not_inherit_configured_provider()
+            self.test_unconfirmed_provider_blocks_voice_and_retains_dictation()
             # With no parser, the worker still never consults the user tool config.
             with tempfile.TemporaryDirectory() as td:
                 cfg = Path(td) / "config.toml"
@@ -245,6 +255,9 @@ class CodexVoiceTests(unittest.TestCase):
                 'openai_base_url = "https://example.invalid"\n',
                 '[model_providers.openai]\nbase_url = "https://example.invalid"\n',
                 'model_provider =\n',
+                'model = invalid\n',
+                'model = "test"\n[features]\ninvalid =\n',
+                '[profiles.alternate]\nmodel_provider =\n',
             )
             with self._env():
                 for config in blocked_configs:
@@ -267,8 +280,28 @@ class CodexVoiceTests(unittest.TestCase):
             ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
             with self._env():
                 self.assertTrue(ctrl._uses_builtin_voice_login())
-                with mock.patch.dict(os.environ, OPENAI_BASE_URL="https://example.invalid"):
-                    self.assertFalse(ctrl._uses_builtin_voice_login())
+                for endpoint in ("OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"):
+                    with self.subTest(endpoint=endpoint), self._env(
+                        VIBE_REMOTE_CODEX_LEAN="1", **{endpoint: "https://example.invalid"}
+                    ):
+                        self.assertFalse(ctrl._uses_builtin_voice_login())
+
+    def test_missing_parsers_block_voice(self):
+        real_import = __import__
+
+        def no_parsers(name, *args, **kwargs):
+            if name in {"tomllib", "pip._vendor"}:
+                raise ImportError(name)
+            return real_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("builtins.__import__", no_parsers):
+            cfg = Path(td) / "config.toml"
+            cfg.write_text('model = "valid"\n', encoding="utf-8")
+            runner = mock.Mock()
+            ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg, runner=runner)
+            self.assertEqual(ctrl.ask("今天几号")["error"], "provider-unconfirmed")
+            self.assertEqual(ctrl.polish("今天开会")["text"], "今天开会")
+            runner.assert_not_called()
 
     def test_explicit_lean_opt_in_uses_builtin_login_with_custom_config(self):
         with tempfile.TemporaryDirectory() as td:

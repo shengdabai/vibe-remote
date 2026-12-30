@@ -2582,8 +2582,15 @@ public final class ActionPolicyEngine {
         return ["问codex", "让codex", "codex", "问ai", "让ai", "家庭语音助手", "家庭助手", "语音助手", "hey assistant", "assistant"]
     }
 
+    /// Collapse only the ASR gap in an explicit bilingual wake prefix.
+    public static func normalizedWakePrefix(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(
+            of: #"(?i)^([问让])\h+(?=(?:codex|ai)(?:[\h,，:：!！?？、]|$))"#,
+            with: "$1", options: .regularExpression)
+    }
+
     public static func extractHomeVoiceWakeCommand(from raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = normalizedWakePrefix(raw)
         let lower = trimmed.lowercased()
         let prefixes = configuredWakePrefixes()
         // Require an explicit delimiter (whitespace or comma/colon/bang/question/pause mark — never `.` or word continuation).
@@ -2596,7 +2603,8 @@ public final class ActionPolicyEngine {
             guard let firstScalar = rest.unicodeScalars.first, delimiters.contains(firstScalar) else {
                 continue
             }
-            let body = String(rest).trimmingCharacters(in: trimSet)
+            // A trailing question mark is part of the command, including for Home Voice.
+            let body = String(rest.drop { $0.unicodeScalars.allSatisfy(trimSet.contains) })
             if !body.isEmpty {
                 return body
             }
@@ -2611,7 +2619,8 @@ public final class ActionPolicyEngine {
 
         // “帮我输入法切换…” names the input method, not a literal starting with 法.
         // A deliberate “帮我输入：法…” still preserves the entire payload.
-        if trimmed.range(of: #"^帮我输入法(?!律|规|语|院|国|条|人)"#, options: .regularExpression) != nil {
+        let inputMethodPattern = #"^帮我输入\s*法[\s，,、。；;]*(?:的[\s，,、。；;]*)?(?:$|[?？。！!]|切换|切到|切成|换成|换到|换为|改成|改为|调成|调为|设置|设成|设为|选择|选用|默认|安装|卸载|打开|关闭|启用|禁用|添加|删除|怎么|怎样|如何|为什么|为何|能否|是否|可不可以|哪|在哪|是什么|有哪|能不能|有没有|打不开|不能|无法|坏了|出错|不见|找不到|没反应|不工作|用不了|有问题|吗|呢)"#
+        if trimmed.range(of: inputMethodPattern, options: .regularExpression) != nil {
             return nil
         }
         for directPrefix in ["输入文字", "打字输入", "帮我输入"] {

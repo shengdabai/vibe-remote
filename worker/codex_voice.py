@@ -251,57 +251,7 @@ def _run_codex_group(cmd: list[str], timeout: float) -> subprocess.CompletedProc
 
 
 _ROUTING_KEYS = {"profile", "openai_base_url", "chatgpt_base_url"}
-_LEGACY_KEY = r"""(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')"""
-_DEFAULT_PROVIDER = re.compile(r"""(?:"openai"|'openai')\s*(?:#.*)?$""")
 _PROVIDER_UNCONFIRMED = "语音未发送。请确认本机使用内置 Codex 登录，或为语音明确启用内置登录。"
-
-
-_ARRAY_START = re.compile(r"\[\s*(?:#.*)?$")
-_ARRAY_END = re.compile(r"\]\s*(?:#.*)?$")
-_ARRAY_ITEM = re.compile(r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')\s*,?\s*(?:#.*)?$""")
-
-
-def _legacy_builtin_provider(text: str) -> bool:
-    """Accept only unambiguous routing on macOS Python without a TOML parser."""
-    if '"""' in text or "'" * 3 in text:
-        return False
-    at_root = True
-    in_string_array = False
-    keys = set()
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if in_string_array:
-            if _ARRAY_END.fullmatch(line):
-                in_string_array = False
-            elif _ARRAY_ITEM.fullmatch(line) is None:
-                return False
-            continue
-        if line.startswith("["):
-            # Indentation is allowed on TOML headers. An escaped or otherwise
-            # ambiguous header might override the built-in provider.
-            header = re.fullmatch(rf"\[\[?\s*({_LEGACY_KEY}(?:\s*\.\s*{_LEGACY_KEY})*)\s*\]\]?\s*(?:#.*)?", line)
-            if header is None:
-                if at_root or "\\" in line:
-                    return False
-                continue
-            names = [name.strip().strip("\"'") for name in header[1].split(".")]
-            if names[0] == "model_providers" and (len(names) == 1 or names[1] == "openai"):
-                return False
-            at_root = False
-        elif at_root:
-            assignment = re.fullmatch(rf"({_LEGACY_KEY})\s*=\s*(.+)", line)
-            if assignment is None:
-                return False
-            key, value = assignment[1].strip("\"'"), assignment[2]
-            if key in keys or key in _ROUTING_KEYS or key == "model_providers" or value.startswith("#"):
-                return False
-            if key == "model_provider" and not _DEFAULT_PROVIDER.fullmatch(value):
-                return False
-            keys.add(key)
-            in_string_array = _ARRAY_START.fullmatch(value) is not None
-    return not in_string_array
 
 
 class CodexVoiceController:
@@ -335,11 +285,16 @@ class CodexVoiceController:
         except (OSError, UnicodeError):
             return False
         try:
-            import tomllib
+            import tomllib as parser
         except ImportError:
-            return _legacy_builtin_provider(text)
+            # Xcode's Python 3.9 ships a complete TOML parser with pip.
+            # If neither parser is available, the configured route is unknown.
+            try:
+                from pip._vendor import tomli as parser
+            except ImportError:
+                return False
         try:
-            config = tomllib.loads(text)
+            config = parser.loads(text)
         except ValueError:
             return False
         providers = config.get("model_providers", {})

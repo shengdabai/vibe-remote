@@ -1,10 +1,12 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER_DIR = ROOT / "worker"
@@ -90,6 +92,17 @@ class TextPostprocessTests(unittest.TestCase):
         )
 
     def test_codex_polish_success_and_fail_open_fallback(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        config_path = Path(fixture.name) / "config.toml"
+        config_path.write_text('model_provider = "openai"\n', encoding="utf-8")
+        endpoints = {"OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"}
+        env = {k: v for k, v in os.environ.items() if k not in endpoints and not k.startswith("VIBE_REMOTE_CODEX_")}
+        env["VIBE_REMOTE_GLOSSARY_PATH"] = str(config_path.with_name("glossary.json"))
+        isolated = patch.dict(os.environ, env, clear=True)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+
         def ok_runner(cmd, _timeout):
             out_idx = cmd.index("-o") + 1
             Path(cmd[out_idx]).write_text("把 MCP 超时调大并运行测试。", encoding="utf-8")
@@ -97,7 +110,7 @@ class TextPostprocessTests(unittest.TestCase):
             self.assertIn('web_search="disabled"', cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", runner=ok_runner)
+        ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=config_path, runner=ok_runner)
         res = ctrl.polish("嗯，那个，就是把麦西批超时调大然后跑测试，对吧。", timeout=10.0)
         self.assertTrue(res["ok"])
         self.assertTrue(res["polished"])
@@ -106,7 +119,7 @@ class TextPostprocessTests(unittest.TestCase):
         def timeout_runner(cmd, timeout):
             raise subprocess.TimeoutExpired(cmd, timeout)
 
-        ctrl_timeout = codex_voice.CodexVoiceController(codex_bin="/bin/echo", runner=timeout_runner)
+        ctrl_timeout = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=config_path, runner=timeout_runner)
         fallback = ctrl_timeout.polish("嗯，那个，帮我看看盖特哈布的 PR，对吧。", timeout=5.0)
         self.assertFalse(fallback["ok"])
         self.assertEqual(fallback["error"], "timeout")
@@ -117,7 +130,7 @@ class TextPostprocessTests(unittest.TestCase):
             Path(cmd[out_idx]).write_text("好的，我可以帮你修改这个问题！", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        ctrl_guard = codex_voice.CodexVoiceController(codex_bin="/bin/echo", runner=reply_runner)
+        ctrl_guard = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=config_path, runner=reply_runner)
         guarded = ctrl_guard.polish("帮我修改一下盖特哈布的工作流配置。", timeout=5.0)
         self.assertFalse(guarded["ok"])
         self.assertEqual(guarded["error"], "guardrail-rejected")
