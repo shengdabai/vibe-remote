@@ -1731,26 +1731,62 @@ class HomeDevicesController:
             for screen in (self._LOCAL_DISPLAY_SET if target == self._LOCAL_DISPLAY_GROUP else (target,))
         ))
 
-    def _display_counts(self, text: str) -> set[int | None]:
-        return {parse_spoken_int(value) for value in self._DISPLAY_COUNT.findall(re.sub(r"\s+", "", text))}
-
     _DISPLAY_COUNT = re.compile(r"([一二两三四五六七八九十\d]+)(?:个|块)")
+    _DISPLAY_NUMBERED_NOUN = re.compile(r"([一二两三四五六七八九十\d]+)([个块])(?:显示器|屏幕?)")
+    _DISPLAY_POWER = re.compile(r"开|打开|开启|唤醒|开机|点亮|亮屏|关|关闭|关掉|关上|关了|熄屏|息屏|关机|待机")
+    _DISPLAY_JOIN = re.compile(r"(?:还有|以及|连同|另外|和|与)$")
 
-    def _display_fragment(self, clause: str) -> tuple[list[str], str]:
+    def _display_parts(self, clause: str, *, follows_target: bool = False) -> tuple[list[str], str, set[int | None]]:
         compact = self._strip_zh_filler(re.sub(r"[\s。.!！]", "", clause.lower()))
-        named, aliases = self._find_display_targets(compact)
-        rest = compact
+
+        def independent(prefix: str) -> bool:
+            return bool(self._DISPLAY_JOIN.search(prefix)) or (
+                not follows_target and (not prefix or self._DISPLAY_POWER.fullmatch(prefix) is not None)
+            )
+
+        def numbered_noun(match: re.Match[str]) -> str:
+            number = parse_spoken_int(match[1])
+            prefix = match.string[:match.start()]
+            if number in (2, 3) and independent(prefix):
+                return "双屏" if number == 2 else "全屋屏幕"
+            # A number attached to previously named displays counts them.
+            # Drop the generic noun before the legacy alias finder sees it.
+            return match[1] + match[2]
+
+        compact = self._DISPLAY_NUMBERED_NOUN.sub(numbered_noun, compact)
+        screened = re.sub(
+            r"全屋屏幕|所有屏幕|全部屏幕",
+            lambda match: match[0] if independent(match.string[:match.start()]) else "屏幕",
+            compact,
+        )
+        named, aliases = self._find_display_targets(screened)
+        rest = screened
         for alias in sorted(aliases, key=len, reverse=True):
             rest = rest.replace(alias, "")
-        # The target finder gives precedence to named screens. A residual
-        # explicit dual-display alias still adds the local display set.
-        for alias in sorted(("本机双屏", "双屏", "两块屏", "电脑屏幕", "显示器"), key=len, reverse=True):
-            if alias in rest:
-                named.append(self._LOCAL_DISPLAY_GROUP)
-                rest = rest.replace(alias, "")
+        # Only an explicit dual-screen group can add targets to named screens.
+        # Generic 屏幕/显示器 qualify those targets and never introduce more.
+        if named == [self._LOCAL_DISPLAY_GROUP] and follows_target and "双屏" not in screened:
+            named = []
+            rest = screened
+        for match in re.finditer(r"(?:本机|studio)?双屏", rest):
+            # Apply the position rule to the original text, not the remainder
+            # produced after removing device aliases.
+            index = screened.find(match[0])
+            prefix = screened[:index]
+            if independent(prefix):
+                if not self._find_display_targets(prefix)[0]:
+                    named.insert(0, self._LOCAL_DISPLAY_GROUP)
+                else:
+                    named.append(self._LOCAL_DISPLAY_GROUP)
+        rest = re.sub(r"(?:本机|studio)?双屏", "", rest) if self._LOCAL_DISPLAY_GROUP in named else rest
+        counts = {parse_spoken_int(value) for value in self._DISPLAY_COUNT.findall(rest)}
         rest = self._DISPLAY_COUNT.sub("", rest)
-        rest = re.sub(r"(?:还有|以及|连同|另外|和|与|全部|所有|一起|屏幕)", "", rest)
-        return named, rest
+        rest = re.sub(r"(?:还有|以及|连同|另外|和|与|全部|所有|一起|显示器|屏幕|屏)", "", rest)
+        return list(dict.fromkeys(named)), rest, counts
+
+    def _display_fragment(self, clause: str) -> tuple[list[str], str]:
+        targets, rest, _ = self._display_parts(clause)
+        return targets, rest
 
     def _shared_display_action(self, clauses: list[str]) -> list[_VoiceCommand] | None:
         """Only merge a named display list with one predicate and a consistent count."""
@@ -1760,15 +1796,15 @@ class HomeDevicesController:
         for clause in clauses:
             if self._voice_question(clause) or self._VOICE_NEGATIVE_WORD.search(clause):
                 return []
-            named, rest = self._display_fragment(clause)
-            action = re.fullmatch(r"开|打开|开启|唤醒|开机|点亮|亮屏|关|关闭|关掉|关上|关了|熄屏|息屏|关机|待机", rest)
+            named, rest, clause_counts = self._display_parts(clause, follows_target=bool(targets))
+            action = self._DISPLAY_POWER.fullmatch(rest)
             if action:
                 if operation is not None:
                     return []
                 operation = self._detect_on_off(rest)
             elif rest or not named:
                 return []
-            counts.update(self._display_counts(clause))
+            counts.update(clause_counts)
             for target in named:
                 if target not in targets:
                     targets.append(target)
@@ -3241,8 +3277,12 @@ class HomeDevicesController:
                 if state.strict and parsed and not shared_display:
                     displays = [target for target, _, _ in parsed
                                 if target in self.config.get("displays", {}) or target == self._LOCAL_DISPLAY_GROUP]
-                    counts = self._display_counts(chunk)
-                    if displays and counts and counts != {len(self._physical_displays(displays))}:
+                    named, _, counts = self._display_parts(chunk)
+                    physical = set(self._physical_displays(displays))
+                    if displays and (
+                        (counts and counts != {len(physical)})
+                        or (named and physical != set(self._physical_displays(named)))
+                    ):
                         state.rejection = "屏幕数量和已明确的屏幕不一致，请逐一说出。"
                         return []
                 if not parsed:

@@ -580,6 +580,34 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
                     self.assertEqual(ctrl.execute_action.call_args_list, expected)
 
+    def test_display_noun_qualifies_named_screen_without_expanding_targets(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for command, operation in (("关闭", "off"), ("打开", "on")):
+                for phrase, targets in (
+                    (command + "横屏显示器", ["primary"]),
+                    (command + "竖屏屏幕", ["secondary"]),
+                    (command + "远程Mac的显示器", ["remote_mac"]),
+                    (command + "横屏和远程Mac两个显示器", ["primary", "remote_mac"]),
+                    (command + "两块屏和远程Mac", ["primary", "secondary", "remote_mac"]),
+                    ("两块屏幕和远程Mac三个都" + command, ["primary", "secondary", "remote_mac"]),
+                    ("横屏和远程Mac两块屏都" + command, ["primary", "remote_mac"]),
+                ):
+                    with self.subTest(phrase=phrase):
+                        ctrl.execute_action.reset_mock()
+                        self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                        self.assertEqual(ctrl.execute_action.call_args_list, [call(t, operation) for t in targets])
+            ctrl.execute_action.reset_mock()
+            self.assertTrue(ctrl.handle_voice("关闭横屏显示器，然后打开远程Mac屏幕", require_complete=True)["ok"])
+            self.assertEqual(ctrl.execute_action.call_args_list, [call("primary", "off"), call("remote_mac", "on")])
+            for phrase in ("横屏、两个显示器都关闭", "横屏和远程Mac三个屏幕都关"):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    self.assertFalse(ctrl.handle_voice(phrase, require_complete=True).get("ok", False))
+                    ctrl.execute_action.assert_not_called()
+
     def test_mac_voice_handoff_never_executes_only_the_matched_half(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as td:
