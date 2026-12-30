@@ -3328,7 +3328,11 @@ class HomeDevicesController:
         # Some uppercase Unicode characters lowercase to multiple code points.
         offsets = [i for i, char in enumerate(original) if not char.isspace() for _ in char.lower()]
         text = "".join(original.split()).lower()
-        hit = self._match_fleet_target(text.partition("快捷指令")[0])
+        target_text = text.partition("快捷指令")[0]
+        change = self._MAC_AUDIO_CHANGE.search(target_text)
+        if change and "静音" in target_text:
+            target_text = target_text[:change.start()]
+        hit = self._match_fleet_target(target_text)
         if not hit or hit[1] != "computer":
             return None
         target, _, alias = hit
@@ -3486,12 +3490,6 @@ class HomeDevicesController:
         if self._VOICE_CHOICE.search(raw):
             state.rejection = "请选定一个要执行的操作，本次没有执行。"
             return []
-        # An incomplete source state is never a stand-alone mute request
-        # for the current phone. Do not dispatch either side of a split transition.
-        compact = self._strip_zh_filler("".join(raw.split()))
-        if re.search(r"(?:从|由)(?:非?静音|有声音?|声音|音量)(?:模式|状态)?[哦噢啊呀嘛啦咯哈哟喔呗了]*[，,、；;。]", compact):
-            state.rejection = "请把电脑名称和完整的声音切换操作连在一起说。"
-            return []
         raw_hard = self._split_voice_clauses(raw, hard=True)
         hard_clauses: list[str] = []
         _tag_q_re = re.compile(
@@ -3521,7 +3519,15 @@ class HomeDevicesController:
                 start = clause.index(sc, cursor)
                 separator = clause[cursor:start].strip()
                 cursor = start + len(sc)
-                if sub_clauses and "静音" in sc and self._MAC_AUDIO_CHANGE.search(sc):
+                compact = "".join(sc.lower().split())
+                change = self._MAC_AUDIO_CHANGE.search(compact)
+                # Check the actual fragments, including newline boundaries.
+                # A partial “从静音…” is not an action for the active phone.
+                if ("快捷指令" not in compact and not change
+                        and re.search(r"(?:从|由)(?:正常)?(?:非静音|静音|有声音?|声音|音量)", self._strip_zh_filler(compact))):
+                    state.rejection = "请把设备名称和完整的声音切换操作连在一起说。"
+                    return []
+                if sub_clauses and "静音" in compact and change and "快捷指令" not in compact:
                     # Retain the original offsets and separators. A device
                     # after a list delimiter still belongs to that list.
                     joined = clause[previous_start:cursor]
@@ -3530,10 +3536,16 @@ class HomeDevicesController:
                     # A device word in the destination (e.g. an alias
                     # named “声音”) cannot establish an independent target.
                     before = self._power_phrase(self._strip_zh_filler(before))
-                    if audio is not None and (
+                    owner = self._match_fleet_target(compact[:change.start()])
+                    if owner and re.match(
+                        rf"^(?:请你?|麻烦你?|帮我|给我|现在|立刻|马上|先|直接|稍微|把|将|在|用)*{re.escape(owner[2])}",
+                        compact[:change.start()],
+                    ):
+                        audio = None
+                    elif audio is not None and (
                         "、" in previous_separator or separator not in ("，", ",")
                         or self._DISPLAY_JOIN.search(before)
-                    ) and not self._named_mac_command(sc):
+                    ):
                         state.rejection = "请分别说清屏幕列表和音量操作的电脑。"
                         return []
                     if audio and audio[0][1] in ("mute_on", "unmute", "set_volume"):

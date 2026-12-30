@@ -1191,6 +1191,33 @@ class HomeDevicesControllerTests(unittest.TestCase):
                                   active_target="android_primary", require_complete=strict)
                 ctrl.execute_action.assert_not_called()
 
+    def test_incomplete_audio_source_and_explicit_phone_after_list(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for strict in (False, True):
+                for state in ("正常静音", "静音开关", "静音状态下", "静音模式"):
+                    for pause in ("，", "\n"):
+                        ctrl.execute_action.reset_mock()
+                        text = "关闭横屏、远程Mac，从" + state + pause + "切换到打开声音"
+                        ctrl.handle_voice(text, active_target="android_primary", require_complete=strict)
+                        ctrl.execute_action.assert_not_called()
+                for stop in ("", "。"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("本机执行快捷指令从静音" + stop, require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with("local_mac", "run_shortcut", app="从静音")
+            for phone in ("手机", "主力手机"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("关闭横屏、远程Mac，" + phone + "从静音切换到音量50%", require_complete=True)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("primary", "off"), call("remote_mac", "off"), call("android_primary", "set_volume", value=50)])
+            ctrl.config["phones"]["android_primary"]["aliases"].extend(["打开声音", "音量50%"])
+            for tail in ("打开声音", "音量50%"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("关闭横屏还有啊，远程Mac，从静音切换到" + tail, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
