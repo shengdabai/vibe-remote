@@ -2022,9 +2022,16 @@ class HomeDevicesController:
                 return [(target_id, states.pop(), {})]
 
         if is_phone and not is_iphone and ("静音" in action_rem or "声音" in action_rem):
+            # A configured app owns its complete launch name. A bare
+            # audio noun has no action outside a state transition.
+            launch = re.fullmatch(r"打开(.+)", action_rem)
+            if launch and launch[1] in (target_cfg.get("apps") or {}):
+                return [(target_id, "open_app", {"app": launch[1]})]
+            if action_rem in ("声音", "声音模式", "声音状态", "声音开关"):
+                return []
             requested = self._mute_destination(action_rem, "")
             if requested:
-                return [(target_id, "mute" if requested == "mute_on" else "unmute", {})]
+                return [(target_id, requested, {})]
 
         # 3b. Android status bar panels & safe close_app (strictly anchored on action remainder)
         if is_phone and not is_iphone:
@@ -2104,6 +2111,8 @@ class HomeDevicesController:
                     return [(target_id, "unmute", {})]
                 if "切换" not in lower:
                     return [(target_id, "mute_on", {})]
+            if is_phone and not is_iphone and "切换" not in lower:
+                return []
             return [(target_id, "mute", {})]
         if any(w in lower for w in ("暂停", "继续播放")):
             return [(target_id, "play_pause", {})]
@@ -3388,10 +3397,9 @@ class HomeDevicesController:
                     audio_subject=subject or "",
                 )
                 if hit[1] == "phone":
-                    # Android has a toggle, not an idempotent mute-on key.
                     if self.config["phones"][target].get("backend") != "android_adb":
                         return []
-                    return [cmd for cmd in command if cmd[1] in ("unmute", "set_volume")]
+                    return [cmd for cmd in command if cmd[1] in ("mute_on", "unmute", "set_volume")]
                 return [cmd for cmd in command if cmd[1] in ("mute_on", "unmute", "set_volume")]
             return None
         raw_app = match[3]
@@ -3734,11 +3742,14 @@ class HomeDevicesController:
                     if (target == "tv" or target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
                         "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
                     ):
-                        if audio_target and target != audio_target and target != "tv" and not self._match_fleet_target(
-                            "".join(chunk.split()).lower()
-                        ):
-                            state.rejection = "请说清后续声音操作的设备，本次没有执行。"
-                            return []
+                        if audio_target and target != audio_target and target != "tv":
+                            spoken = "".join(chunk.split()).lower()
+                            device = self._match_fleet_target(spoken)
+                            if (not device or device[0] != target or not re.match(
+                                    rf"^(?:请你?|把|将|在|用|麻烦|先|帮我|给我)*{re.escape(device[2])}.+", spoken)
+                                    or self._mute_destination(spoken, "")):
+                                state.rejection = "请说清后续声音操作的设备，本次没有执行。"
+                                return []
                         audio_target = target
                         # A repeated request for the same state must not
                         # send two toggle keys. Keep intentional key presses.

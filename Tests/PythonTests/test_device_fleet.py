@@ -211,6 +211,55 @@ class DeviceFleetTests(unittest.TestCase):
             with self.assertRaises(home_devices.DeviceError):
                 ctrl.execute_action("android_primary", "input_text", text="中文测试")
 
+    def test_android_explicit_media_mute_requires_a_verified_muted_state(self):
+        def audio_dump(field):
+            return ("  - STREAM_RING:\n    Muted: true\n"
+                    f"  - STREAM_MUSIC:\n{field}\n"
+                    "  - STREAM_ALARM:\n    Muted: true\n")
+
+        actions = []
+        audio_replies = iter([
+            _ok(audio_dump("    Muted: true")),
+            _ok(audio_dump("    Muted: false")),
+            _ok(audio_dump("    Muted: unknown")),
+            _ok(audio_dump("    Index: 0\n      Muted: true")),
+            _ok(audio_dump("    Muted: true\n    Muted: true")),
+            _ok(audio_dump("    Muted: true") + "  - STREAM_MUSIC:\n    Muted: true\n"),
+            _ok(audio_dump("")),
+            _ok(audio_dump("    Muted: true"), returncode=1),
+            subprocess.TimeoutExpired(["fake-adb"], 3.0),
+            _ok(audio_dump("    Muted: true")),
+        ])
+
+        def run(argv, **_kwargs):
+            if argv[-1] == "devices":
+                return _ok("List of devices attached\nTEST-ANDROID\tdevice\n")
+            self.assertEqual(argv[1:3], ["-s", "TEST-ANDROID"])
+            if argv[-2:] == ["getprop", "ro.product.model"]:
+                return _ok("Test Android")
+            actions.append(argv[3:])
+            if argv[3:] == ["exec-out", "dumpsys", "audio"]:
+                reply = next(audio_replies)
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+            self.assertEqual(argv[3:6], ["shell", "input", "keyevent"])
+            return _ok()
+
+        backend = device_fleet.AndroidPhoneBackend(run=run)
+        cfg = {"serial": "TEST-ANDROID", "model": "Test Android"}
+        state = {}
+        self.assertTrue(backend.execute("test_phone", cfg, "mute_on", state)["ok"])
+        for case in ("unmuted", "unknown", "nested", "duplicate field", "duplicate stream", "missing", "failed", "timed out"):
+            with self.subTest(case=case), self.assertRaisesRegex(device_fleet.FleetError, "切换静音"):
+                backend.execute("test_phone", cfg, "mute_on", state)
+        self.assertTrue(backend.execute("test_phone", cfg, "mute_on", state)["ok"])
+        self.assertEqual(actions, [["exec-out", "dumpsys", "audio"]] * 10)
+        self.assertEqual(state, {})
+        self.assertTrue(backend.execute("test_phone", cfg, "mute", state)["ok"])
+        self.assertTrue(backend.execute("test_phone", cfg, "unmute", state)["ok"])
+        self.assertEqual(actions[-2:], [["shell", "input", "keyevent", "164"], ["shell", "input", "keyevent", "24"]])
+
     def test_android_model_mismatch_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             def wrong_model_run(argv: list[str], **_kwargs):

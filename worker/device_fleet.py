@@ -1404,6 +1404,38 @@ class AndroidPhoneBackend:
             raise FleetError(f"命令执行失败：{type(exc).__name__}") from exc
         return proc.returncode, _decode_out(proc)
 
+    def _read_media_mute(self, serial: str) -> bool | None:
+        try:
+            code, output = self._cmd([ADB_BIN, "-s", serial, "exec-out", "dumpsys", "audio"], timeout=3.0)
+        except FleetError:
+            return None
+        if code != 0:
+            return None
+
+        # Match a single stream heading and read only its own top-level field.
+        lines = [line.expandtabs().rstrip() for line in output.splitlines() if line.strip()]
+        headings = [i for i, line in enumerate(lines) if re.match(r"^ *(?:- +)?STREAM_MUSIC:", line)]
+        if len(headings) != 1:
+            return None
+        heading = headings[0]
+        if not re.fullmatch(r" *(?:- +)?STREAM_MUSIC:", lines[heading]):
+            return None
+        indent = len(lines[heading]) - len(lines[heading].lstrip())
+        fields = []
+        for line in lines[heading + 1:]:
+            field_indent = len(line) - len(line.lstrip())
+            if field_indent <= indent:
+                break
+            fields.append((field_indent, line.strip()))
+        if not fields:
+            return None
+        direct_indent = min(depth for depth, _ in fields)
+        values = [field for depth, field in fields if depth == direct_indent and field.startswith("Muted:")]
+        if len(values) != 1:
+            return None
+        value = re.fullmatch(r"Muted: +(true|false)", values[0])
+        return value[1] == "true" if value else None
+
     def _connected_adb_serials(self) -> set[str]:
         code, out = self._cmd([ADB_BIN, "devices"], timeout=3.0)
         if code != 0:
@@ -1807,6 +1839,15 @@ class AndroidPhoneBackend:
             if c != 0:
                 raise FleetError(f"{name} 点击失败")
             return {"ok": True, "speech": f"📱 {name} 已点击屏幕中心"}
+
+        if op == "mute_on":
+            media_muted = self._read_media_mute(serial)
+            if media_muted is True:
+                return {"ok": True, "speech": f"🔇 {name} 的媒体声音已静音"}
+            # The legacy volume-mute key toggles the active stream, which may not be media.
+            if media_muted is False:
+                raise FleetError(f"{name} 的媒体声音目前未静音，无法安全地设置静音。需要切换时，请说「切换静音」。")
+            raise FleetError(f"无法确认 {name} 的媒体静音状态，本次未操作。需要切换时，请说「切换静音」。")
 
         if op == "unmute":
             # Ensure audio is unmuted by nudging volume up then back down if needed, or sending keyevent
