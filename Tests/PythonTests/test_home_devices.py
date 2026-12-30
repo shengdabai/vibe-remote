@@ -608,6 +608,27 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     self.assertFalse(ctrl.handle_voice(phrase, require_complete=True).get("ok", False))
                     ctrl.execute_action.assert_not_called()
 
+    def test_explicit_display_groups_survive_named_targets_and_pauses(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for word, op in (("关闭", "off"), ("打开", "on")):
+                expected = [call(target, op) for target in ("primary", "secondary", "remote_mac")]
+                for group in ("电脑屏幕", "双屏", "全屋屏幕", "所有屏幕", "全部屏幕", "本机双屏"):
+                    for phrase in (word + "远程Mac和" + group, word + group + "和远程Mac",
+                                   "远程Mac、" + group + "都" + word, word + "远程Mac、" + group):
+                        with self.subTest(phrase=phrase):
+                            ctrl.execute_action.reset_mock()
+                            self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                            self.assertCountEqual(ctrl.execute_action.call_args_list, expected)
+                for phrase in (word + "横屏，全部屏幕和远程Mac", word + "横屏、双屏和远程Mac",
+                               "横屏、双屏和远程Mac三个都" + word):
+                    with self.subTest(phrase=phrase):
+                        ctrl.execute_action.reset_mock()
+                        self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                        self.assertCountEqual(ctrl.execute_action.call_args_list, expected)
+
     def test_mac_voice_handoff_never_executes_only_the_matched_half(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as td:
