@@ -880,6 +880,54 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertEqual(ctrl.execute_action.call_args_list,
                              [call("local_mac", "mute_on"), call("local_mac", "unmute"), call("local_mac", "mute_on")])
 
+    def test_spoken_lists_keep_counts_and_refusals_across_boundaries(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for base in ("横屏、远程Mac", "关闭横屏、远程Mac", "横屏、远程Mac都关闭"):
+                for number in ("两个屏幕", "两个", "两 块 显示器"):
+                    text = base + "，" + number + "都关闭，然后两 个屏幕都关闭，打开电视"
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(text, require_complete=True).get("ok"), text)
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call("primary", "off"), call("remote_mac", "off"), call("tv", "on")])
+            for verb in ("唤醒", "点亮", "亮屏", "恢复", "待机", "睡眠", "锁屏", "黑屏"):
+                ctrl.execute_action.reset_mock()
+                text = "横屏、远程Mac都关闭，两个屏幕都关闭，竖屏不" + verb
+                ctrl.handle_voice(text, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
+    def test_mute_word_order_and_shortcut_verb_disambiguation(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["computers"]["local_mac"].setdefault("apps", {}).update({
+                "快捷指令早安": "Calendar", "电视和音响": "Notes",
+            })
+            for text, op in (("切换本机的静音", "mute"), ("本机静音开关切换", "mute"),
+                             ("本机静音切换一下", "mute"), ("本机从静音切换到声音", "unmute"),
+                             ("本机静音开关关掉", "unmute"), ("本机打开静音开关", "mute_on")):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice(text, require_complete=True)
+                ctrl.execute_action.assert_called_once_with("local_mac", op)
+            for text, op, app in (("打开电视和音响", "open_app", "Notes"),
+                                  ("打开快捷指令早安", "open_app", "Calendar"),
+                                  ("执行快捷指令 早安", "run_shortcut", "早安"),
+                                  ("运行快捷指令 早安", "run_shortcut", "早安")):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("在本机上" + text, require_complete=True)
+                ctrl.execute_action.assert_called_once_with("local_mac", op, app=app)
+            for name in ("考勤与切片", "和切片", "不关灯", "电视和音响"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("在本机上打开快捷指令 " + name, require_complete=True)
+                ctrl.execute_action.assert_called_once_with("local_mac", "run_shortcut", app=name)
+            for tail in ("唤醒远程Mac", "点亮远程Mac", "远程Mac亮屏", "远程Mac锁屏", "远程Mac待机", "远程Mac睡眠", "远程Mac黑屏", "远程Mac恢复声音"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("本机执行快捷指令早安和" + tail, require_complete=True)
+                ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
