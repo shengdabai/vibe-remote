@@ -3544,12 +3544,16 @@ class HomeDevicesController:
             connector = self._DISPLAY_LINK + r"|并且?|再|顺便|同时|接着|然后|后"
             if (len(re.findall(nav, name)) != 1 or self._compound_shortcut(name)
                     or self._has_fleet_action_tail(active, name)
-                    or re.search(rf"(?:{connector})(?:返|返?回(?:到?主?)?)?$", name)):
+                    or re.search(rf"(?:{connector})(?:返|返?回(?:到?主?)?)?$", name.rstrip("啊呀哦吧呢啦嘛呗了咯哈哟噢喔"))):
                 return []
             if active in self.config.get("computers", {}):
                 # Preserve application aliases for 打开 and exact names
                 # for 执行, using the existing Mac verb precedence.
-                parsed = self._named_mac_command(chunk)
+                prefix = re.search(r"快\s*捷\s*指\s*令", chunk)
+                if not prefix:
+                    return []
+                opening = re.sub(r"(?:先|直接)\s*(?=(?:执行|运行|打开)\s*$)", "", chunk[:prefix.start()])
+                parsed = self._named_mac_command(opening + chunk[prefix.start():])
                 return parsed if (parsed and parsed[0][0] == active
                                   and parsed[0][1] in ("open_app", "run_shortcut")) else []
             if self.config.get("phones", {}).get(active, {}).get("backend") != "iphone_mirroring":
@@ -3678,6 +3682,21 @@ class HomeDevicesController:
         navigation = r"返?回到?主屏幕?"
         joined = re.findall(navigation, re.sub(r"[，,、。；;！？!?\r\n]", "", words))
         if joined:
+            # Check before the clause scanner consumes a final conjunction.
+            # Keep particles and punctuation in the original shortcut name.
+            check_tail = words.rstrip("，,、。；;！？!?~～啊呀哦吧呢啦嘛呗了咯哈哟噢喔")
+            end = len(check_tail)
+            # Peel off only trailing separators, then inspect their own
+            # preceding clause. A name like 文件合并 is not a separator.
+            for boundary in reversed(list(self._voice_boundaries(check_tail))):
+                if boundary.end() != end:
+                    break
+                end = boundary.start()
+            if end != len(check_tail):
+                last_clause = self._split_voice_clauses(check_tail[:end], hard=True)
+                if last_clause and "快捷指令" in last_clause[-1] and re.search(navigation, last_clause[-1]):
+                    state.rejection = "快捷指令后还有未说完的操作，本次没有执行。"
+                    return []
             if joined != re.findall(navigation, words):
                 state.rejection = "请把回到主屏幕这项操作连在一起说，本次没有执行。"
                 return []
@@ -3925,9 +3944,9 @@ class HomeDevicesController:
                         switched_phone = nxt if nxt in self.config.get("phones", {}) else None
                         audio_target = None
                         state.previous_device = None
-                        last_front.pop(nxt, None)
                         if last_switch == nxt:
                             continue
+                        last_front.pop(nxt, None)
                         last_switch = nxt
                         commands.append(cmd)
                         continue

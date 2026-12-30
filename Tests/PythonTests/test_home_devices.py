@@ -1698,6 +1698,45 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     self.assertEqual(ctrl.execute_action.call_args_list, [
                         call("control_target", "switch", text=ios), step, call(ios, "open_app", app="微信"), step])
 
+    def test_reselecting_a_phone_alone_does_not_repeat_a_shortcut(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ios = next(k for k, c in ctrl.config["phones"].items() if c["backend"] == "iphone_mirroring")
+            for strict in (False, True):
+                action = "切到iPhone，然后执行快捷指令：回到主屏幕"
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice(action + "，然后" + action, require_complete=strict)
+                self.assertEqual(ctrl.execute_action.call_args_list, [
+                    call("control_target", "switch", text=ios), call(ios, "shortcut", app="回到主屏幕")])
+                for prefix in ("本机先", "在本机上直接"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(prefix + "执行快捷指令：回到主屏幕吧", require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with("local_mac", "run_shortcut", app="回到主屏幕吧")
+                for suffix in ("并且", "并回到主吧", "然后", "随后"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(action + suffix, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+
+    def test_navigation_checks_only_its_own_trailing_boundaries(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ios = next(k for k, c in ctrl.config["phones"].items() if c["backend"] == "iphone_mirroring")
+            for strict in (False, True):
+                for suffix in ("再把", "再将", "再来", "然后再把", "然后再将", "然后再来"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("本机先执行快捷指令：回到主屏幕，" + suffix, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                for direction in (1, -1):
+                    ctrl.execute_action.reset_mock()
+                    phrase = "，然后".join(["iPhone回到主屏幕", "本机执行快捷指令：文件合并"][::direction])
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call(ios, "home"), call("local_mac", "run_shortcut", app="文件合并")][::direction])
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
