@@ -311,6 +311,10 @@ class _VoiceParseState:
     unresolved_refusal: bool = False
     display_fragment: bool = False
     rejection: str | None = None
+    previous_device: str | None = None
+
+    def needs_device_name(self, target: str) -> bool:
+        return bool(self.previous_device and self.previous_device != target)
 
 
 class HomeDevicesController:
@@ -3341,6 +3345,9 @@ class HomeDevicesController:
                         command = (target, "app_input_text", {"app": str(args["app"]), "text": body})
                         return head_commands[:-1] + [command]
             if command is not None:
+                if state.needs_device_name(command[0]) and self._voice_input(tail_raw, None)[1] != command:
+                    state.rejection = "请明确说出输入文字的设备，本次没有执行。"
+                    return []
                 return head_commands + [command]
             if status == "declined":
                 state.declined += 1
@@ -3352,9 +3359,12 @@ class HomeDevicesController:
     def _has_fleet_action_tail(self, target: str, name: str) -> bool:
         """Check actions specific to the named phone, without dispatching them."""
         for join in re.finditer(self._DISPLAY_LINK + r"|并且?|及|再|顺便|同时|接着|然后|另外", name):
-            tail = self._strip_zh_filler(name[join.end():])
-            if tail and self._parse_fleet_action_for_target(target, tail, tail, is_explicit_target=False):
-                return True
+            raw = name[join.end():]
+            for tail in dict.fromkeys((raw, self._strip_zh_filler(raw))):
+                if re.match(r"点|按|滑|返回|回|调|关|开|启动|进入|电量|锁屏", tail):
+                    return True
+                if tail and self._parse_fleet_action_for_target(target, tail, tail, is_explicit_target=False):
+                    return True
         return False
 
     def _compound_shortcut(self, compact: str) -> bool:
@@ -3638,7 +3648,6 @@ class HomeDevicesController:
         recent_state: dict[str, tuple[str, str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
-        previous_device: str | None = None
         previous_display: list[_VoiceCommand] = []
         count_closed = False
         for clause in hard_clauses:
@@ -3725,7 +3734,8 @@ class HomeDevicesController:
                 continuation = "".join(cleaned.split()).lower()
                 switch = re.fullmatch(r"(?:切换到|切到)(.+)", continuation)
                 device = self._match_fleet_target(switch[1], audio=True) if switch else None
-                if (audio_target and self._MAC_AUDIO_CHANGE.match(continuation)
+                if (audio_target and continuation not in ("恢复声音", "恢复音量")
+                        and self._MAC_AUDIO_CHANGE.match(continuation)
                         and re.search(r"静音|声音|音量|有声", continuation)
                         and not (device and device[2] == switch[1])):
                     state.rejection = "请把声音切换的目标和操作连在一起说。"
@@ -3774,7 +3784,11 @@ class HomeDevicesController:
                 if display_action is None:
                     state.rejection = "屏幕数量或范围与已点名的屏幕不一致，请逐一说出。"
                     return []
-                if chunk in local_app_exceptions:
+                if (continuation in ("恢复声音", "恢复音量") and audio_target
+                        and audio_target == state.previous_device == provisional_target
+                        and self.config.get("phones", {}).get(audio_target, {}).get("backend") == "android_adb"):
+                    mac_command = [(audio_target, "unmute", {})]
+                elif chunk in local_app_exceptions:
                     if not self._is_local_mac_active(provisional_target):
                         state.rejection = "请先明确要在哪台设备打开应用。"
                         return []
@@ -3820,6 +3834,9 @@ class HomeDevicesController:
                         state.rejection = "屏幕数量和已明确的屏幕不一致，请逐一说出。"
                         return []
                 if not parsed:
+                    if "快捷指令" in chunk:
+                        state.rejection = "目标设备不支持或无法识别该快捷指令，本次没有执行。"
+                        return []
                     if re.search(r"静音|声音|音量", chunk):
                         # The legacy CLI accepts independent Mac transitions
                         # separated by hard stops. Never drop a phone request.
@@ -3838,11 +3855,11 @@ class HomeDevicesController:
                     if cmd[0] == "control_target" and cmd[1] == "switch":
                         nxt = str(cmd[2].get("text") or "local")
                         provisional_target = None if nxt in ("local", self._local_computer_id()) else nxt
+                        audio_target = None
+                        state.previous_device = None
                         if last_switch == nxt:
                             continue
                         last_switch = nxt
-                        audio_target = None
-                        previous_device = None
                         commands.append(cmd)
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
@@ -3850,12 +3867,13 @@ class HomeDevicesController:
                     if target in self.config.get("phones", {}) or target in self.config.get("computers", {}):
                         # A named action must not silently hand the next
                         # action back to a different, previously active device.
-                        if (previous_device and previous_device != target and target == provisional_target
-                                and not bound_display and not mac_command
-                                and cmd not in self._parse_single_clause(chunk, allow_followup=False)):
-                            state.rejection = "请明确说出下一项操作的设备，本次没有执行。"
-                            return []
-                        previous_device = target
+                        if state.needs_device_name(target) and not bound_display and not mac_command:
+                            owner = self._match_fleet_target(continuation)
+                            if (target in (provisional_target, self._local_computer_id()) and
+                                    (not owner or owner[0] != target)):
+                                state.rejection = "请明确说出下一项操作的设备，本次没有执行。"
+                                return []
+                        state.previous_device = target
                     if (target == "tv" or target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
                         "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
                     ):
