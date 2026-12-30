@@ -3505,8 +3505,9 @@ class HomeDevicesController:
             return []
         # A soft pause in an audio sequence must not let the legacy CLI
         # combine distinct devices or interpret a shortcut name as a TV verb.
-        if "静音" in raw and re.search(r"[，,、]", raw) and (
-            "快捷指令" in raw or self._MAC_AUDIO_CHANGE.search(raw)
+        if re.search(r"[，,、]", raw) and (
+            ("静音" in raw and ("快捷指令" in raw or self._MAC_AUDIO_CHANGE.search(raw)))
+            or len(re.findall(r"静音|声音|音量", raw)) > 1
         ):
             state.strict = True
         raw_hard = self._split_voice_clauses(raw, hard=True)
@@ -3523,6 +3524,7 @@ class HomeDevicesController:
         seen: set[tuple[str, str, str]] = set()
         # Track the last requested state per physical target. A group command
         # can invalidate a prior individual command and vice versa.
+        last_audio: dict[str, tuple[str, str, str]] = {}
         recent_state: dict[str, tuple[str, str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
@@ -3582,6 +3584,8 @@ class HomeDevicesController:
                     sub_clauses[-1] = f"{sub_clauses[-1]}，{sc}"
                 else:
                     sub_clauses.append(sc)
+            if local_app_exceptions and len(sub_clauses) > 1:
+                state.strict = True  # Keep the validated application span intact.
             multi_verb_subs = sum(1 for s in sub_clauses if self._detect_on_off(self._strip_zh_filler(s.lower())) is not None) >= 2
             starts_with_switch = False
             if len(sub_clauses) >= 2:
@@ -3715,13 +3719,20 @@ class HomeDevicesController:
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
                     target, op, args = key
-                    if (target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
+                    if op in ("on", "off", "toggle", "sleep", "wake"):
+                        last_audio.pop(target, None)
+                    if (target == "tv" or target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
                         "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
                     ):
-                        # Only consecutive identical settings are redundant.
-                        # Relative adjustments and toggles are never idempotent.
-                        if op == "set_volume" and commands and commands[-1] == cmd:
+                        # A repeated request for the same state must not
+                        # send two toggle keys. Keep intentional key presses.
+                        relative = op in ("volume_up", "volume_down") or (op == "mute" and "切换" in chunk)
+                        if not relative and last_audio.get(target) == key:
                             continue
+                        if relative:
+                            last_audio.pop(target, None)
+                        else:
+                            last_audio[target] = key
                         commands.append(cmd)
                     elif state.strict and (op in ("on", "off", "toggle", "brightness")
                                          or target in self.config.get("air_conditioners", {})):
