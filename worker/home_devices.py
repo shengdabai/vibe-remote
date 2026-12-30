@@ -2639,9 +2639,9 @@ class HomeDevicesController:
 
         # The CLI also uses this clause parser without strict mode. Give
         # explicit Mac audio requests the same full validation in both paths.
-        if "静音" in cleaned_lower and "快捷指令" not in cleaned_lower and self._MAC_AUDIO_CHANGE.search(cleaned_lower):
+        if "快捷指令" not in cleaned_lower and re.search(r"静音|声音", cleaned_lower):
             audio = self._named_mac_command(effective_raw)
-            if audio is not None:
+            if audio or ("静音" in cleaned_lower and self._MAC_AUDIO_CHANGE.search(cleaned_lower) and audio is not None):
                 return audio
 
         # 0. Target-switching & status commands
@@ -2721,7 +2721,22 @@ class HomeDevicesController:
                             return [(disp_targets[0], recent_op, {})]
 
         # 2b. Explicit Phone & Computer Fleet Commands
-        fleet_hit = self._match_fleet_target(lower, audio=bool(re.search(r"静音|声音|音量", lower)))
+        is_audio = bool(re.search(r"静音|声音|音量", lower))
+        fleet_hit = self._match_fleet_target(lower, audio=is_audio)
+        # If an audio label was the only possible device, neither that
+        # alias nor the active phone is an unambiguous recipient.
+        if is_audio and not fleet_hit:
+            alias = self._match_fleet_target(lower)
+            if alias:
+                # An otherwise ambiguous alias can still explicitly name
+                # a device for a non-audio action, e.g. “声音截图”.
+                suffix = lower.removeprefix(alias[2])
+                if suffix != lower and suffix:
+                    direct = self._parse_fleet_action_for_target(alias[0], effective_raw, lower, is_explicit_target=True)
+                    if direct and all(cmd[1] not in ("mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down")
+                                      for cmd in direct):
+                        return direct
+                return []
         if fleet_hit is not None:
             res = self._parse_fleet_action_for_target(fleet_hit[0], effective_raw, lower, is_explicit_target=True)
             if res:
@@ -3249,7 +3264,7 @@ class HomeDevicesController:
     def parse_voice_commands(self, text: str, active_target: str | None = None) -> list[_VoiceCommand]:
         state = _VoiceParseState(strict=False)
         commands = self._parse_voice_commands(text, active_target, state)
-        return [] if state.rejection else commands
+        return [] if state.rejection or (state.strict and state.unmatched) else commands
 
     _TV_SOURCE = re.compile(
         r"(?:请|帮我|先|再|把|别|不要)*(?:(?:红米|小米)?电视(?:机)?(?:切换到?|切到|选择)|"
@@ -3365,6 +3380,17 @@ class HomeDevicesController:
             return None
         target, _, alias = hit
         name = re.escape(alias)
+        # Bind the verb, explicit device and object before resolving
+        # display power. Both CLI and application callers use this grammar.
+        if hit[1] == "computer":
+            verb_first = re.fullmatch(
+                rf"(?:请|麻烦|帮我|给我|先)*(取消|解除|切换|打开|开启|关闭|关掉){name}(?:上)?(?:的)?"
+                r"(静音(?:模式|开关)?)吧?", text)
+            if verb_first:
+                verb = verb_first[1]
+                if verb == "切换":
+                    return [(target, "mute", {})]
+                return [(target, "mute_on" if verb in ("打开", "开启") else "unmute", {})]
         verb = r"打开|开启|启动|关闭|关掉|退出|(?:执行|运行)(?=快捷指令)"
         if hit[1] == "computer" and re.fullmatch(
             rf"(?:请|麻烦|帮我|给我|把|将|在|用)*{name}(?:上|的)?(?:静音(?:开关)?切换|切换静音(?:开关)?)",
@@ -3603,6 +3629,18 @@ class HomeDevicesController:
                     if audio and audio[0][1] in ("mute_on", "unmute", "set_volume"):
                         sub_clauses[-1] = joined
                         continue
+                # An ASR comma can split a device from its simple audio
+                # predicate. Only join a complete subject and one action.
+                if (sub_clauses and separator in ("，", ",") and "、" not in previous_separator
+                        and re.fullmatch(
+                            r"(?:(?:打开|关闭|关掉|取消|解除|切换|恢复)?(?:静音|声音)|"
+                            r"(?:调大|调小|调高|调低)(?:音量|声音)|(?:音量|声音)(?:调大|调小|调高|调低))",
+                            compact)):
+                    subject = "".join(sub_clauses[-1].split()).lower()
+                    named = self._match_fleet_target(subject, audio=True)
+                    if (named and named[2] == subject) or re.fullmatch(r"(?:小米|红米)?电视机?", subject):
+                        sub_clauses[-1] += sc
+                        continue
                 previous_start, previous_separator = start, separator
                 if _tag_q_re.match(sc) and sub_clauses:
                     sub_clauses[-1] = f"{sub_clauses[-1]}，{sc}"
@@ -3617,6 +3655,8 @@ class HomeDevicesController:
                 starts_with_switch = any(t == "control_target" and op == "switch" for t, op, _ in first_cmds)
             # Each Mac voice clause selects its own device. Joining comma-separated actions and
             # aliases into one clause can make the last target receive the first action.
+            if len(sub_clauses) == 1 and len(raw_subs) > 1:
+                clause = sub_clauses[0]
             strict_compound = state.strict and len(sub_clauses) >= 2
             continues_count = previous_display and sub_clauses and self._starts_display_count(sub_clauses[0])
             shared_display = self._shared_display_action(sub_clauses) if state.strict and not continues_count else []

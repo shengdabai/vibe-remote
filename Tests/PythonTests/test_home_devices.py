@@ -1391,6 +1391,48 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.handle_voice("手机声音状态了" + sep + "打开电视", require_complete=strict)
                     ctrl.execute_action.assert_not_called()
 
+    def test_audio_pause_and_ambiguous_alias_never_select_active_phone(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["phones"]["android_secondary"]["aliases"].append("声音")
+            for phrase, expected in (("电视，静音", [("tv", "mute", {})]),
+                                     ("手机，音量调大", [("android_primary", "volume_up", {})]),
+                                     ("本机，关闭静音", [("local_mac", "unmute", {})]),
+                                     ("声音的音量调大", []), ("声音，调大音量", []),
+                                     ("声音调大", []), ("声音切换到静音", [])):
+                for active in ("android_primary", "android_secondary", None):
+                    self.assertEqual(ctrl.parse_voice_commands(phrase, active_target=active), expected, phrase)
+                    for strict in (False, True):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(phrase, active_target=active, require_complete=strict)
+                        self.assertEqual(ctrl.execute_action.call_args_list,
+                                         [call(d, op, **kw) for d, op, kw in expected], phrase)
+
+    def test_audio_verb_direction_and_non_audio_alias_actions(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["phones"]["android_secondary"]["aliases"].append("声音")
+            for strict in (False, True):
+                for prefix in ("", "电视静音，"):
+                    start = [call("tv", "mute")] if prefix else []
+                    for phrase, end in (("声音截图", call("android_secondary", "screenshot")),
+                                        ("声音打开微信", call("android_secondary", "open_app", app="微信")),
+                                        ("声音执行快捷指令早安", call("android_secondary", "run_shortcut", app="早安"))):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(prefix + phrase, active_target="android_primary", require_complete=strict)
+                        self.assertEqual(ctrl.execute_action.call_args_list, start + [end], phrase)
+                    for name, target in (("本机", "local_mac"), ("远程Mac", "remote_mac")):
+                        for verb in ("取消", "解除", "关闭"):
+                            for phrase in (verb + name + "的静音", name + verb + "静音"):
+                                ctrl.execute_action.reset_mock()
+                                ctrl.handle_voice(prefix + phrase, require_complete=strict)
+                                self.assertEqual(ctrl.execute_action.call_args_list,
+                                                 start + [call(target, "unmute")], phrase)
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
