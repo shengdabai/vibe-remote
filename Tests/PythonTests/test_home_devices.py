@@ -1643,6 +1643,31 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.handle_voice(phrase, require_complete=strict)
                     self.assertEqual(ctrl.execute_action.call_args_list, expected, phrase)
 
+    def test_navigation_can_follow_an_explicit_phone_switch_but_not_a_partial_word(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ios = next(k for k, c in ctrl.config["phones"].items() if c["backend"] == "iphone_mirroring")
+            switch = call("control_target", "switch", text=ios)
+            for strict in (False, True):
+                for phrase in ("打开微信并回到，主屏幕", "iPhone执行快捷指令早安并回到，主屏幕",
+                               "打开微信，然后回到主屏幕", "iPhone打开微信并回到主，屏幕"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, active_target=ios, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [], phrase)
+                for phrase, expected in (
+                        ("在iPhone上回到主屏幕", [call(ios, "home")]),
+                        ("iPhone先回到主屏幕", [call(ios, "home")]),
+                        ("在本机上执行快捷指令：回到主屏幕", [call("local_mac", "run_shortcut", app="回到主屏幕")]),
+                        ("在iPhone上执行快捷指令：回到主屏幕清理", [call(ios, "shortcut", app="回到主屏幕清理")]),
+                        ("本机执行快捷指令：回到主屏幕吧", [call("local_mac", "run_shortcut", app="回到主屏幕吧")]),
+                        ("切到iPhone，然后回到主屏幕", [switch, call(ios, "home")]),
+                        ("切到iPhone，然后执行快捷指令：回到主屏幕", [switch, call(ios, "shortcut", app="回到主屏幕")])):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    self.assertEqual(ctrl.execute_action.call_args_list, expected, phrase)
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

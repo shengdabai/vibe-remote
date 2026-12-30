@@ -3525,31 +3525,36 @@ class HomeDevicesController:
     def _home_screen_action(self, chunk: str, active: str | None) -> list[_VoiceCommand]:
         text = "".join(chunk.split()).lower().rstrip("。！!")
         nav = r"返?回到?主屏(?:幕)?"
-        # Only a whole shortcut name is eligible. Leave its exact spelling
-        # to the existing shortcut parser, including optional colon syntax.
-        shortcut = re.fullmatch(
-            rf"(.+?)(?:执行|运行|打开)?快捷指令[:：]?((?:{nav}))", text)
-        if shortcut:
-            owner = self._strip_zh_filler(shortcut[1])
+        shortcut = re.fullmatch(rf"(.*?)(?:执行|运行|打开)?快捷指令[:：]?({nav}.*)", text)
+        action = re.fullmatch(rf"(.*?){nav}", self._strip_zh_filler(text))
+        if not shortcut and not action:
+            return []
+        owner = self._strip_zh_filler((shortcut or action)[1])
+        if owner:
             hit = self._match_fleet_target(owner)
-            if not hit or hit[2] != owner:
-                return []
-            if hit[1] == "computer":
-                return self._named_mac_command(chunk) or []
-            if self.config["phones"][hit[0]].get("backend") == "iphone_mirroring":
-                return self._parse_fleet_action_for_target(hit[0], chunk, text, is_explicit_target=True)
-            return []
-        action = re.fullmatch(rf"(.*?)(?:{nav})", self._strip_zh_filler(text))
-        if not action:
-            return []
-        if action[1]:
-            hit = self._match_fleet_target(action[1])
-            if not hit or hit[1] != "phone" or hit[2] != action[1]:
+            if not hit or not re.fullmatch(
+                rf"(?:在|用|先|直接)*{re.escape(hit[2])}(?:上|里)?(?:先|直接)?", owner
+            ):
                 return []
             active = hit[0]
-        if active and active in self.config.get("phones", {}):
-            return [(active, "home", {})]
-        return []
+        if not active:
+            return []
+        if shortcut:
+            name = shortcut[2]
+            if (len(re.findall(nav, name)) != 1 or self._compound_shortcut(name)
+                    or self._has_fleet_action_tail(active, name)):
+                return []
+            if active in self.config.get("computers", {}):
+                expected = "run_shortcut"
+            elif self.config.get("phones", {}).get(active, {}).get("backend") == "iphone_mirroring":
+                expected = "shortcut"
+            else:
+                return []
+            # Keep the exact original name and require a shortcut action,
+            # even if its title happens to contain some other device verb.
+            parsed = self._parse_fleet_action_for_target(active, chunk, text, is_explicit_target=bool(owner))
+            return parsed if parsed and parsed[0][1] == expected else []
+        return [(active, "home", {})] if active in self.config.get("phones", {}) else []
 
     def _paused_audio(self, first: str, second: str) -> list[_VoiceCommand] | None:
         """Bind a free-standing device name and one complete audio predicate."""
@@ -3663,7 +3668,13 @@ class HomeDevicesController:
             return []
         # Use the regular clause scanner for every navigation sequence.
         # The CLI must not execute the first half of an unresolved pair.
-        if re.search(r"回到?主屏", re.sub(r"[\s，,、]", "", raw)):
+        words = re.sub(r"[^\S\r\n]+", "", raw)
+        navigation = r"返?回到?主屏幕?"
+        joined = re.findall(navigation, re.sub(r"[，,、。；;！？!?\r\n]", "", words))
+        if joined:
+            if joined != re.findall(navigation, words):
+                state.rejection = "请把回到主屏幕这项操作连在一起说，本次没有执行。"
+                return []
             state.strict = True
         # A soft pause in an audio sequence must not let the legacy CLI
         # combine distinct devices or interpret a shortcut name as a TV verb.
@@ -3688,6 +3699,7 @@ class HomeDevicesController:
         recent_state: dict[str, tuple[str, str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
+        switched_phone: str | None = None
         previous_display: list[_VoiceCommand] = []
         count_closed = False
         for clause in hard_clauses:
@@ -3767,6 +3779,7 @@ class HomeDevicesController:
                 closed = bool(shared_display and len(sub_clauses) > 1 and self._starts_display_count(sub_clauses[-1]))
                 batches = iter((part, shared_display, closed) for part in chunks)
             for chunk, bound_display, closed_group in batches:
+                inherited_phone, switched_phone = switched_phone, None
                 if bound_display is None:
                     state.rejection = "请确认每组屏幕的数量和操作，本次没有执行。"
                     return []
@@ -3827,7 +3840,7 @@ class HomeDevicesController:
                 if re.search(r"回到?主屏", continuation):
                     # Only a complete, explicitly owned navigation command
                     # may use this phrase. Never fall back to display power.
-                    mac_command = self._home_screen_action(chunk, provisional_target if may_follow_up else None)
+                    mac_command = self._home_screen_action(chunk, provisional_target if may_follow_up else inherited_phone)
                     if not mac_command:
                         state.rejection = "请说清回到主屏幕的手机或完整快捷指令名，本次没有执行。"
                         return []
@@ -3902,6 +3915,7 @@ class HomeDevicesController:
                     if cmd[0] == "control_target" and cmd[1] == "switch":
                         nxt = str(cmd[2].get("text") or "local")
                         provisional_target = None if nxt in ("local", self._local_computer_id()) else nxt
+                        switched_phone = nxt if nxt in self.config.get("phones", {}) else None
                         audio_target = None
                         state.previous_device = None
                         if last_switch == nxt:
