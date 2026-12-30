@@ -1134,6 +1134,31 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.handle_voice("本机，请从静音切换到音量50%", require_complete=strict)
                 ctrl.execute_action.assert_called_once_with("local_mac", "set_volume", value=50)
 
+    def test_audio_pause_preserves_the_display_list_and_switch_polarity(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for strict in (False, True):
+                for state, op in (("关闭", "mute_on"), ("打开", "unmute")):
+                    ctrl.execute_action.reset_mock()
+                    text = "本机的非静音状态切换到" + state + "状态"
+                    ctrl.handle_voice(text, require_complete=strict)
+                    ctrl.execute_action.assert_called_once_with("local_mac", op)
+            for pause in (",", "， ", ", ", "，"):
+                ctrl.execute_action.reset_mock()
+                text = "关闭横屏、竖屏，远程Mac" + pause + "请从静音切换到音量50%"
+                ctrl.handle_voice(text, require_complete=True)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("primary", "off"), call("secondary", "off"), call("remote_mac", "set_volume", value=50)])
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("关闭横屏、远程Mac" + pause + "从静音切换到音量50%", require_complete=True)
+                ctrl.execute_action.assert_not_called()
+            ctrl.execute_action.reset_mock()
+            ctrl.handle_voice("关闭横屏、远程Mac，远程Mac从静音切换到音量50%", require_complete=True)
+            self.assertEqual(ctrl.execute_action.call_args_list,
+                             [call("primary", "off"), call("remote_mac", "off"), call("remote_mac", "set_volume", value=50)])
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

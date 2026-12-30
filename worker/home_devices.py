@@ -1936,7 +1936,7 @@ class HomeDevicesController:
             # A source introduced by 从/由 is not the switch being set.
             subject = re.split(r"[从由]", prefix, maxsplit=1)[0]
             subject = re.sub(r"(?:先|直接|稍微|现在|立刻|马上)+$", "", subject)
-            label_match = re.search(rf"({noun}|音量)$", subject)
+            label_match = re.fullmatch(rf"({noun}|音量|非静音|有声音?)", subject)
             if not label_match:
                 return None
             value, label = state, label_match[1]
@@ -3508,15 +3508,25 @@ class HomeDevicesController:
         for clause in hard_clauses:
             raw_subs = self._split_voice_clauses(clause, hard=False)
             sub_clauses: list[str] = []
+            cursor = 0
+            previous_start = 0
+            previous_separator = ""
             for sc in raw_subs:
+                start = clause.index(sc, cursor)
+                separator = clause[cursor:start].strip()
+                cursor = start + len(sc)
                 if sub_clauses and "静音" in sc and self._MAC_AUDIO_CHANGE.search(sc):
-                    # Keep a pause immediately after a computer name only
-                    # when the entire pair is a validated audio transition.
-                    joined = sub_clauses[-1] + "，" + sc
+                    # Retain the original offsets and separators. A device
+                    # after a list delimiter still belongs to that list.
+                    joined = clause[previous_start:cursor]
                     audio = self._named_mac_command(joined)
                     if audio and audio[0][1] in ("mute_on", "unmute", "set_volume"):
+                        if "、" in previous_separator:
+                            state.rejection = "请分别说清屏幕列表和音量操作的电脑。"
+                            return []
                         sub_clauses[-1] = joined
                         continue
+                previous_start, previous_separator = start, separator
                 if _tag_q_re.match(sc) and sub_clauses:
                     sub_clauses[-1] = f"{sub_clauses[-1]}，{sc}"
                 else:
