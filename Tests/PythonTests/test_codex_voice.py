@@ -178,7 +178,7 @@ class CodexVoiceTests(unittest.TestCase):
         clean.update(extra)
         return mock.patch.dict(os.environ, clean, clear=True)
 
-    def test_tier_model_only_with_a_confirmed_builtin_provider(self):
+    def test_tier_model_does_not_inherit_configured_provider(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "config.toml"
             ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
@@ -190,7 +190,7 @@ class CodexVoiceTests(unittest.TestCase):
                 for text in ('model_provider = "my-gateway"\n', '"model_provider" = "my-gateway"\n',
                              '"model\\u005fprovider" = "my-gateway"\n', 'model_provider = "a#b"\n', "not toml = = \n"):
                     cfg.write_text(text, encoding="utf-8")
-                    self.assertIsNone(model_of(), text)
+                    self.assertEqual(model_of(), "gpt-6.2-astra", text)
                 for text in ('model = "x"\nweb_search = "live"\n[profiles.p]\nmodel_provider = "my-gateway"\n',
                              'model_provider = "openai"\n'):
                     cfg.write_text(text, encoding="utf-8")
@@ -211,14 +211,16 @@ class CodexVoiceTests(unittest.TestCase):
                 raise ImportError(name)
             return real_import(name, *args, **kwargs)
         with mock.patch("builtins.__import__", no_tomllib):
-            self.test_tier_model_only_with_a_confirmed_builtin_provider()
-            # Without a parser, anything the line scan cannot read for sure keeps the configured model.
+            self.test_tier_model_does_not_inherit_configured_provider()
+            # With no parser, the worker still never consults the user tool config.
             with tempfile.TemporaryDirectory() as td:
                 cfg = Path(td) / "config.toml"
                 cfg.write_text('x = """\nmodel_provider = "g"\n"""\n', encoding="utf-8")
                 ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=cfg)
                 with self._env():
-                    self.assertNotIn("-m", ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "fast"))
+                    cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "fast")
+                    self.assertIn("--ignore-user-config", cmd)
+                    self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.1-terra")
 
     def test_codex_home_selects_the_config(self):
         with tempfile.TemporaryDirectory() as td:
@@ -226,9 +228,11 @@ class CodexVoiceTests(unittest.TestCase):
             with self._env(CODEX_HOME=td):
                 ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo")
                 self.assertEqual(ctrl.config_path, Path(td) / "config.toml")
-                self.assertNotIn("-m", ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex"))
+                cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
+                self.assertIn("--ignore-user-config", cmd)
+                self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-astra")
 
-    def test_ask_without_a_model_flag(self):
+    def test_ask_stays_on_the_builtin_login_model_with_custom_config(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "config.toml"
             cfg.write_text('model_provider = "my-gateway"\n', encoding="utf-8")
@@ -243,8 +247,8 @@ class CodexVoiceTests(unittest.TestCase):
             with self._env():
                 res = ctrl.ask("打开微信")
             self.assertTrue(res["ok"])
-            self.assertEqual(res["model"], "config")
-            self.assertNotIn("-m", seen[0])
+            self.assertEqual(res["model"], "gpt-6.1-terra")
+            self.assertIn("--ignore-user-config", seen[0])
 
     def test_lean_flags_rejected_by_an_old_cli(self):
         def ask_with(stderr):
@@ -263,7 +267,7 @@ class CodexVoiceTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertNotIn("精简", res["speech"], stderr)
 
-    def test_default_command_keeps_user_config(self):
+    def test_default_command_isolates_user_tool_config(self):
         ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo", config_path=Path("/nonexistent/config.toml"))
         # No config.toml at all: nothing can select another provider, so the tier models apply.
         expect_tiers = True
@@ -272,10 +276,10 @@ class CodexVoiceTests(unittest.TestCase):
                 cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), tier)
                 self.assertEqual(cmd[cmd.index("-m") + 1] if "-m" in cmd else None, model if expect_tiers else None)
                 self.assertEqual(cmd[-1], "p")
-                # Provider, login, MCP and the user's web_search setting come from config.toml as before.
-                self.assertNotIn("--ignore-user-config", cmd)
+                # Preserve authenticated login and local command rules without inheriting connector settings.
+                self.assertIn("--ignore-user-config", cmd)
                 self.assertNotIn("--ignore-rules", cmd)
-                self.assertFalse(any(part.startswith("web_search=") for part in cmd))
+                self.assertIn('web_search="disabled"', cmd)
         with self._env(VIBE_REMOTE_CODEX_MODEL="gpt-x"):
             cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
             self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-x")
@@ -287,7 +291,13 @@ class CodexVoiceTests(unittest.TestCase):
             cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "complex")
             self.assertIn('model_reasoning_effort="high"', cmd)
 
-    def test_lean_mode_is_opt_in(self):
+    def test_transcript_is_one_positional_argument_even_with_leading_hyphens(self):
+        ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo")
+        for build in (ctrl.build_exec_command, ctrl.build_polish_command):
+            cmd = build("/bin/echo", "--help", Path("/tmp/o"))
+            self.assertEqual(cmd[-2:], ["--", "--help"])
+
+    def test_legacy_lean_setting_keeps_voice_isolation(self):
         ctrl = codex_voice.CodexVoiceController(codex_bin="/bin/echo")
         with self._env(VIBE_REMOTE_CODEX_LEAN="1"):
             cmd = ctrl.build_exec_command("/bin/echo", "p", Path("/tmp/o"), "fast")

@@ -107,11 +107,16 @@ public final class HomeVoiceClient {
         askGate.cancelLogWork(through: maxGeneration)
     }
 
+    // Older servers ignore extra fields and still acknowledge stand_down.
+    static var standDownRequest: [String: Any] {
+        ["command": "stand_down", "suppress_only": true]
+    }
+
     /// Synchronously performs bounded far-field wake suppression (`stand_down` ack <= 0.50s).
     /// Avoids calling `prewarm` on the daemon because leftover warm subprocesses can fail cleanup with PermissionError.
     @discardableResult
     public func handoffAndPrewarm(writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil) -> Bool {
-        guard let standResp = sendRequest(["command": "stand_down"], timeoutSeconds: 0.50, writeGate: writeGate),
+        guard let standResp = sendRequest(Self.standDownRequest, timeoutSeconds: 0.50, writeGate: writeGate),
               (standResp["ok"] as? Bool) == true else {
             return false
         }
@@ -125,7 +130,7 @@ public final class HomeVoiceClient {
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
-            guard let standResp = self.sendRequest(["command": "stand_down"], timeoutSeconds: 2.0),
+            guard let standResp = self.sendRequest(Self.standDownRequest, timeoutSeconds: 2.0),
                   (standResp["ok"] as? Bool) == true else {
                 DispatchQueue.main.async { completion?(false) }
                 return
@@ -144,31 +149,57 @@ public final class HomeVoiceClient {
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
-            let resp = self.sendRequest(["command": "stand_down"], timeoutSeconds: 2.0, writeGate: writeGate)
+            let resp = self.sendRequest(Self.standDownRequest, timeoutSeconds: 2.0, writeGate: writeGate)
             let ok = (resp?["ok"] as? Bool) ?? false
             DispatchQueue.main.async { completion?(ok) }
         }
     }
 
+    static func feedback(for response: [String: Any]) -> (ok: Bool, speech: String, silent: Bool, checkPaused: Bool) {
+        let ok = (response["ok"] as? Bool) == true
+        var speech = (response["speech"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !ok && speech.isEmpty && (response["error_type"] as? String) == "PermissionError" {
+            speech = "权限被拒绝"
+        }
+        let silenceActions = ["busy", "stand_down", "adjust_done"]
+        let silent = ok && ((response["intentional_silence"] as? Bool) == true ||
+                           silenceActions.contains(response["action"] as? String ?? "") || speech.isEmpty)
+        let explicitError = ["error", "error_type"].contains { key in
+            guard let value = response[key] as? String else { return false }
+            return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return (ok, speech, silent, !ok && speech.isEmpty && !explicitError)
+    }
+
     func ask(
+        text: String, audible: Bool, delivery: HomeVoiceDelivery? = nil,
+        logGeneration: UInt64? = nil, writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
+        completion: ((Bool, String) -> Void)? = nil
+    ) {
+        askWithFeedback(text: text, audible: audible, delivery: delivery, logGeneration: logGeneration, writeGate: writeGate) {
+            ok, speech, _ in completion?(ok, speech)
+        }
+    }
+
+    func askWithFeedback(
         text: String,
         audible: Bool,
         delivery: HomeVoiceDelivery? = nil,
         logGeneration: UInt64? = nil,
         writeGate: (@Sendable (@escaping () -> Int) -> Int?)? = nil,
-        completion: ((Bool, String) -> Void)? = nil
+        completion: ((Bool, String, Bool) -> Void)? = nil
     ) {
         guard let capturedGen = askGate.snapshotForLog(logGeneration) else {
             return
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count < 3000 else {
-            DispatchQueue.main.async { completion?(false, "指令为空或过长") }
+            DispatchQueue.main.async { completion?(false, "指令为空或过长", false) }
             return
         }
         askQueue.async { [weak self] in
             guard let self else {
-                DispatchQueue.main.async { completion?(false, "服务不可用") }
+                DispatchQueue.main.async { completion?(false, "服务不可用", false) }
                 return
             }
             guard self.askGate.isCurrent(capturedGen, logGeneration: logGeneration) else {
@@ -178,29 +209,30 @@ public final class HomeVoiceClient {
                 "command": "ask",
                 "text": trimmed,
                 "audible": audible,
+                // A cancelled voice request closes this connection. Compatible servers
+                // can stop pending local steps without affecting another caller.
+                "cancel_on_disconnect": !audible,
                 "channel": "local"
             ]
             // An ask never changes far-field microphone state and is never automatically retried.
             let resp = self.sendRequest(payload, timeoutSeconds: 60.0, voiceToken: capturedGen, logGeneration: logGeneration, delivery: delivery, writeGate: writeGate)
             guard self.askGate.isCurrent(capturedGen, logGeneration: logGeneration) else { return }
 
-            let ok = (resp?["ok"] as? Bool) ?? false
-            let reply = ["speech", "error", "error_type"].lazy.compactMap { key -> String? in
-                let message = (resp?[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return message.isEmpty ? nil : message
-            }.first
-            let paused = resp != nil && !ok && reply == nil && self.pausedStatus(voiceToken: capturedGen) == true
-            let speech = paused
-                ? "远场麦克风保持暂停。若需使用家庭语音服务，请先手动恢复监听。"
-                : (reply ?? "")
+            let feedback = resp.map(Self.feedback(for:))
+            let paused = feedback?.checkPaused == true &&
+                self.pausedStatus(voiceToken: capturedGen) == true
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.askGate.isCurrent(capturedGen) else {
-                    return
-                }
-                if resp == nil {
-                    completion?(false, "家庭语音助理未运行或响应超时")
+                guard let self, self.askGate.isCurrent(capturedGen, logGeneration: logGeneration) else { return }
+                if let feedback {
+                    let speech = paused
+                        ? "远场麦克风保持暂停。若需使用家庭语音服务，请先手动恢复监听。"
+                        : feedback.speech
+                    completion?(feedback.ok, speech, feedback.silent)
                 } else {
-                    completion?(ok, speech)
+                    let reason = delivery?.wasSent == true
+                        ? "指令已发送，执行状态未知，请先检查结果。"
+                        : "未连接家庭语音助理，本次没有执行。"
+                    completion?(false, reason, false)
                 }
             }
         }

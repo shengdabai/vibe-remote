@@ -29,8 +29,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 try:
     from .device_fleet import (
@@ -296,6 +297,19 @@ def _port_open_default(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
     finally:
         sock.close()
+
+
+_VoiceCommand = tuple[str, str, dict[str, Any]]
+
+
+@dataclass
+class _VoiceParseState:
+    strict: bool
+    unmatched: list[str] = field(default_factory=list)
+    questions: int = 0
+    declined: int = 0
+    unresolved_refusal: bool = False
+    rejection: str | None = None
 
 
 class HomeDevicesController:
@@ -1707,8 +1721,10 @@ class HomeDevicesController:
                 return ["local_all"], [alias]
         return [], []
 
+    _ALL_AC_PHRASES = ("全部空调", "所有空调", "三个空调", "三台空调", "全屋空调")
+
     def _find_ac_targets(self, lower: str) -> list[str]:
-        if any(w in lower for w in ("全部空调", "所有空调", "三个空调", "三台空调", "全屋空调")):
+        if any(w in lower for w in self._ALL_AC_PHRASES):
             return ["ac_all"]
         spans: list[tuple[int, int, str]] = []
         for ac_id, cfg in self.config["air_conditioners"].items():
@@ -2028,10 +2044,46 @@ class HomeDevicesController:
             return merged_aliases[cleaned], cleaned
         return None
 
+    _INPUT_VERBS = r"输入文字|打字输入|输入|打字|写入|写下|记下|记录|记一下|记个|写上|写(?!着)|填上|填入|填写|发消息说|发送|搜一下|搜索|搜"
+    _FIELD_JOIN = (
+        r"[ \t]*(?:里面|里|中|内|上)?[ \t，,、;；]*"
+        r"(?:之后再?|以后再?|随后再?|然后再?|并且|同时|顺便|接着|再去|再来|再)?[ \t]*"
+    )
+    _APP_INPUT = re.compile(
+        r"^(?:请|帮我|帮|麻烦|我要|我想|先|现在|直接|再)*"
+        r"(?:去|到|在|用|打开|开启|切到|切换到|进入)\s*"
+        r"(?P<target>[A-Za-z0-9\u4e00-\u9fff ._-]{1,28}?)"
+        r"(?:\s*(?:里|里面|中|上|应用|软件|app))?"
+        r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
+        r"[ \t]*(?P<field>新建一条|新建笔记|新建备忘录|新建|地址栏|搜索栏|搜索框|输入框|聊天框|对话框|正文|里|里面|中|上)?"
+        rf"(?(field){_FIELD_JOIN})\s*(?P<verb>{_INPUT_VERBS})"
+        r"(?P<sep>[ \t]*[:：,，][ \t]*|[ \t]*)(?P<body>.*)$",
+        flags=re.I | re.S,
+    )
+
+    def _match_app_input(self, text: str) -> re.Match[str] | None:
+        match = self._APP_INPUT.match(text)
+        if match is None or self._CLAUSE_BOUNDARY_RE.search(match.group("target")):
+            return None
+        if re.match(r"^(?:请|先|帮我)*(?:切到|切换到)", text) and any(
+            boundary.start() <= match.start("verb") for boundary in self._voice_boundaries(text[:match.end("verb")])
+        ):
+            return None
+        return match
+
+    def _first_input_marker(self, text: str) -> re.Match[str] | None:
+        literal = self._LITERAL_INPUT.match(text)
+        app = self._match_app_input(text)
+        if app is not None and (literal is None or app.start("verb") <= literal.start("verb")
+                                or (app["field"] == "输入框" and app.start("field") == literal.start("verb"))):
+            return app
+        return literal
+
     def _parse_local_app_input_clause(
         self,
         raw_clause: str,
         active_target: str | None,
+        marker: re.Match[str] | None = None,
     ) -> tuple[bool, tuple[str, str, dict[str, Any]] | None]:
         if not self._is_local_mac_active(active_target):
             return (False, None)
@@ -2042,20 +2094,8 @@ class HomeDevicesController:
         if not stripped:
             return (False, None)
 
-        m = re.match(
-            r"^(?:请|帮我|帮|麻烦|我要|我想|先|现在|直接|再)*"
-            r"(?:去|到|在|用|打开|开启|切到|切换到|进入)\s*"
-            r"(?P<target>[A-Za-z0-9\u4e00-\u9fff ._-]{1,28}?)"
-            r"(?:\s*(?:里|里面|中|上|应用|软件|app))?"
-            r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
-            r"[ \t]*(?P<field>新建一条|新建笔记|新建备忘录|新建|地址栏|搜索栏|搜索框|输入框|聊天框|对话框|正文|里|里面|中|上)?"
-            r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
-            r"\s*(?P<verb>输入文字|打字输入|输入|打字|写入|写下|记下|记录|记一下|记个|写上|写|填上|填入|填写|发消息说|发送|搜一下|搜索|搜)"
-            r"(?P<sep>[ \t]*[:：,，][ \t]*|[ \t]*)(?P<body>.*)$",
-            stripped,
-            flags=re.I | re.S,
-        )
-        if not m:
+        m = marker if marker is not None else self._first_input_marker(stripped)
+        if not m or m.re is not self._APP_INPUT:
             return (False, None)
         raw_target = (m.group("target") or "").strip()
         field_raw = (m.group("field") or "").strip()
@@ -2064,27 +2104,24 @@ class HomeDevicesController:
         body = (m.group("body") or "").strip()
         if not body:
             return (False, None)
-        if verb == "输入" and not sep and body.startswith("法"):
-            return (False, None)
         has_explicit_colon = (":" in sep) or ("：" in sep)
-        if not has_explicit_colon:
+        prefix_part = stripped[:m.start("sep")]
+        prefix_cleaned_lower = re.sub(r"[\s，,。!！?？、~～]+", "", prefix_part).lower()
+        if self._is_question_or_negation(prefix_part, prefix_cleaned_lower):
+            return (False, None)
+        typed_verbs = {"输入文字", "打字输入", "输入", "打字", "写入", "写下", "填入", "填写"}
+        if not has_explicit_colon and verb in typed_verbs:
+            # A recognized typing verb reserves what follows, even when ASR omits the colon.
+            if re.fullmatch(r"(?:可以|能|行|好|对|是不是)(?:吗|么|呢)?[?？。!！]*", body):
+                return (False, None)
+        elif not has_explicit_colon:
             stripped_tail = stripped.rstrip(" \t\r\n。.!！~～")
             stripped_tail_lower = re.sub(r"[\s，,。!！?？、~～]+", "", stripped_tail).lower()
             if (
-                ("?" in stripped_tail)
-                or ("？" in stripped_tail)
-                or ("还是" in stripped_tail_lower)
+                "?" in stripped_tail or "？" in stripped_tail or "还是" in stripped_tail_lower
                 or self._is_question_or_negation(stripped_tail, stripped_tail_lower)
-                or re.search(
-                    r"(?:吗|么|呢|可以吗|好吗|行吗|可以不可以|可不可以|行不行|好不好|要不要|能不能|是不是|对不对)$",
-                    stripped_tail_lower,
-                )
+                or self._VOICE_QUESTION_SUFFIX.search(stripped_tail_lower)
             ):
-                return (False, None)
-        else:
-            prefix_part = stripped[: m.start("sep")]
-            prefix_cleaned_lower = re.sub(r"[\s，,。!！?？、~～]+", "", prefix_part).lower()
-            if self._is_question_or_negation(prefix_part, prefix_cleaned_lower):
                 return (False, None)
 
         # Strip optional field suffix embedded inside target when regex matched greedily/lazily
@@ -2098,7 +2135,8 @@ class HomeDevicesController:
 
         resolved = self._resolve_local_mac_app_alias(raw_target)
         if not resolved:
-            return (False, None)
+            # Reserve an explicit input body even when its destination is unknown.
+            return (has_explicit_colon or verb in {"输入文字", "打字输入", "输入", "打字", "写入", "写下"}, None)
         app_name, _ = resolved
 
         is_search_verb = verb in ("搜一下", "搜索", "搜")
@@ -2134,10 +2172,91 @@ class HomeDevicesController:
 
     _CLAUSE_BOUNDARY_RE = re.compile(
         r"(?:(?<=[！？!?])[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再(?=去)|再来|再将)?|"
-        r"[，,;；。\n]+(?:[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再(?=去)|再来|再将))?|"
+        r"[，,、;；。\n]+(?:[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再(?=去)|再来|再将))?|"
         r"[ \t]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再把|再(?=去)|再来|再将)|"
-        r"(?<![不别没])再(?=[ \t]*(?:把|去|来|将)?[ \t]*(?:开|关|打|调|升|降|退|切|投|设|输)))"
+        r"再(?=[ \t]*(?:把|去|来|将)?[ \t]*(?:开|关|打|调|升|降|退|切|投|设|输)))"
     )
+
+    def _voice_boundaries(self, text: str) -> Iterator[re.Match[str]]:
+        """One boundary scanner for both literal input and ordinary actions."""
+        segment_start = 0
+        for match in self._CLAUSE_BOUNDARY_RE.finditer(text):
+            preceding = text[segment_start:match.start()]
+            compact = re.sub(r"[\s，,、。；;！？!?]", "", preceding)
+            # A pause can follow a refusal before the user says what they refuse.
+            # A bare 再 can also extend a negative clause; neither is a new action.
+            if self._VOICE_UNFINISHED_REFUSAL.fullmatch(compact):
+                continue
+            if (match.group().lstrip().startswith("再") and self._VOICE_NEGATIVE_WORD.search(compact)
+                    and not self._is_complete_refusal(preceding)):
+                continue
+            yield match
+            segment_start = match.end()
+
+    def _is_complete_refusal(self, text: str) -> bool:
+        negative = self._VOICE_NEGATIVE_PREFIX.match(text.strip())
+        if negative is None:
+            return False
+        action = re.sub(r"^(?:\s*再)+\s*", "", text.strip()[negative.end():]).strip()
+        # Device parsers deliberately accept mentions anywhere. For an
+        # unpunctuated 再 boundary only an entire verb-object pair is enough.
+        normalized = re.sub(r"^(?:把|将|先|请|帮我|给我)*", "", re.sub(r"\s+", "", action))
+        normalized = normalized.rstrip("吧呀啊呢").removesuffix("一下").lower()
+        power = r"(?:打开|开启|关掉|关闭|开机|关机|开|关)"
+        match = re.fullmatch(rf"(?:{power}(.+)|(.+?){power})", normalized)
+        if match:
+            noun = (match[1] or match[2]).replace("的", "")
+            if re.fullmatch(r"(?:客厅|卧室|办公室)?(?:小米|红米|松下)?(?:电视机?|空调)", noun):
+                return True
+            if noun in self._ALL_AC_PHRASES:
+                return True
+            _, display_aliases = self._find_display_targets(noun)
+            if noun in display_aliases:
+                return True
+            for cfg in self.config["air_conditioners"].values():
+                names = [cfg.get("name"), *(cfg.get("aliases") or [])]
+                if noun and any(re.sub(r"[的\s]+", "", str(alias or "")).lower() == noun for alias in names):
+                    return True
+            panel = re.fullmatch(r"(.+?)(?:屏幕|显示器|屏)", noun)
+            if panel:
+                target = self._match_fleet_target(panel[1])
+                if target and target[2] == panel[1]:
+                    return True
+        if re.fullmatch(r"(?:播放|放|听)(?:轻音乐|音乐|歌|歌曲)", normalized):
+            return True
+        switch = re.fullmatch(r"(?:切到|切换到)(.+)", normalized)
+        if switch:
+            target = self._match_fleet_target(switch[1].lower())
+            return bool(target and target[2].lower() == switch[1].lower())
+        app = re.fullmatch(r"(?:打开|启动|退出|关闭)(.+)", normalized)
+        return bool(app and self._resolve_local_mac_app_alias(app[1]))
+
+    def _has_ambiguous_refusal_join(self, text: str) -> bool:
+        for match in self._CLAUSE_BOUNDARY_RE.finditer(text):
+            if not match.group().lstrip().startswith("再"):
+                continue
+            left = text[:match.start()].strip()
+            if (self._VOICE_NEGATIVE_PREFIX.match(left)
+                    and not self._VOICE_UNFINISHED_REFUSAL.fullmatch(re.sub(r"[\s，,、。；;！？!?]", "", left))
+                    and not self._is_complete_refusal(left)):
+                return True
+        return False
+
+    def _split_voice_clauses(self, text: str, *, hard: bool) -> list[str]:
+        clauses = []
+        start = 0
+        for boundary in self._voice_boundaries(text):
+            is_soft = bool(re.fullmatch(r"[，,、]+", boundary.group().strip()))
+            if is_soft == hard:
+                continue
+            clause = text[start:boundary.start()].strip()
+            if clause:
+                clauses.append(clause)
+            start = boundary.end()
+        tail = text[start:].strip()
+        if tail:
+            clauses.append(tail)
+        return clauses
 
     def _is_valid_remote_input_target(self, target_id: str | None) -> bool:
         if not target_id or target_id in ("local", "local_mac"):
@@ -2159,10 +2278,24 @@ class HomeDevicesController:
             return str((computers[target_id] or {}).get("backend") or "local").lower() in ("local", "ssh")
         return False
 
+    _LITERAL_INPUT = re.compile(
+        r"^(?:(?P<prefix>.+?)[ \t]*)??"
+        rf"(?:(?P<field>输入框){_FIELD_JOIN})?(?P<verb>(?(field)(?:{_INPUT_VERBS})|(?:输入文字|打字输入|输入|打字)))"
+        r"(?P<sep>[ \t]*[:：,，][ \t]*|[ \t]*)(?P<body>.*)$",
+        flags=re.I | re.S,
+    )
+    _IMPLICIT_INPUT_PREFIXES = {
+        "", "再", "在", "给", "帮", "帮我", "给我", "请", "麻烦", "直接", "语音", "文字", "里", "上",
+    }
+
+    @staticmethod
+    def _compact_input_prefix(prefix: str | None) -> str:
+        return re.sub(r"[\s，,。、~～]+", "", (prefix or "").lower())
+
     def _resolve_literal_prefix(self, raw_prefix: str | None, active_target: str | None) -> tuple[bool, str | None]:
         raw_p = raw_prefix or ""
-        prefix_clean = re.sub(r"[\s，,。、~～]+", "", raw_p.lower())
-        if prefix_clean in ("", "再", "在", "给", "帮", "帮我", "给我", "请", "麻烦", "直接", "语音", "文字", "里", "上"):
+        prefix_clean = self._compact_input_prefix(raw_p)
+        if prefix_clean in self._IMPLICIT_INPUT_PREFIXES:
             target = str(active_target) if self._is_valid_remote_input_target(active_target) else None
             return (True, target)
         fleet_hit = self._match_fleet_target(prefix_clean)
@@ -2171,7 +2304,7 @@ class HomeDevicesController:
             rem = re.sub(r"(?:请|帮我|帮|麻烦|再|在|给|向|往|用|手机|电脑|设备|里面|里|上)+", "", prefix_clean.replace(matched_al, "", 1))
             if not rem:
                 return (True, tid if self._is_valid_explicit_input_target(tid) else None)
-        if not self._CLAUSE_BOUNDARY_RE.search(raw_p) and self._detect_on_off(self._strip_zh_filler(prefix_clean)) is None and (
+        if not any(self._voice_boundaries(raw_p)) and self._detect_on_off(self._strip_zh_filler(prefix_clean)) is None and (
             re.search(r"(?:电视|空调|横屏|竖屏|主屏|副屏|显示器|屏幕|设备|客厅|主卧|次卧|卧室|办公室)", prefix_clean)
             or re.match(r"^(?:请|帮我|帮|麻烦|再|直接|用)*(?:在|给|向|往).*(?:上|里|里面|中|内)$", prefix_clean)
         ):
@@ -2182,44 +2315,32 @@ class HomeDevicesController:
         self,
         raw_clause: str,
         active_target: str | None,
+        marker: re.Match[str] | None = None,
     ) -> tuple[bool, tuple[str, str, dict[str, Any]] | None]:
         """Handle explicit literal dictation ('输入：...') before command/clause parsing."""
-        m_lit = re.match(
-            r"^(?:(?P<prefix>.+?)[ \t]*)?(?:输入文字|打字输入|输入|打字)(?:[:：][ \t]*|[，,][ \t]*|[ \t]+)(?P<body>.+)$",
-            raw_clause.lstrip(" \t\r\n").rstrip(" \t"),
-            flags=re.I | re.S,
-        )
-        if not m_lit:
+        # Use the verb, separator and body already selected by the permission check.
+        # A remote device may have matched the app grammar as well (在手机输入框输入).
+        m_lit = marker if marker is not None else self._first_input_marker(raw_clause.strip())
+        if not m_lit or m_lit["verb"] not in {"输入文字", "打字输入", "输入", "打字"}:
             return (False, None)
-        body = m_lit.group("body").rstrip(" \t")
-        if not body.strip():
-            return (True, None)
-        matched_prefix, resolved_target = self._resolve_literal_prefix(m_lit.group("prefix"), active_target)
+        end = m_lit.start("field") if m_lit["field"] == "输入框" else m_lit.start("verb")
+        prefix = m_lit.string[:end].rstrip()
+        if any(self._voice_boundaries(prefix)):
+            return (False, None)
+        matched_prefix, resolved_target = self._resolve_literal_prefix(prefix, active_target)
         if not matched_prefix:
             return (False, None)
-        if resolved_target is None:
+        body = m_lit.group("body").rstrip(" \t")
+        if not body.strip() or resolved_target is None:
             return (True, None)
         return (True, (resolved_target, "input_text", {"text": body}))
 
-    @staticmethod
-    def _literal_body(raw_clause: str) -> str:
-        """The text after '输入：', or "" when the clause is not literal input."""
-        m_lit = re.match(
-            r"^(?:(?P<prefix>.+?)[ \t]*)?(?:输入文字|打字输入|输入|打字)(?:[:：][ \t]*|[，,][ \t]*|[ \t]+)(?P<body>.+)$",
-            raw_clause.lstrip(" \t\r\n").rstrip(" \t"),
-            flags=re.I | re.S,
-        )
-        return m_lit.group("body").strip() if m_lit else ""
-
-    def _split_literal_tail(self, stripped_prefix: str) -> tuple[str, str] | None:
-        for m in self._CLAUSE_BOUNDARY_RE.finditer(stripped_prefix):
-            head = stripped_prefix[: m.start()].strip()
-            tail = stripped_prefix[m.end() :].lstrip(" \t\r\n").rstrip(" \t")
-            if not head or not tail:
-                continue
-            if self._is_empty_literal_input(tail) or self._parse_literal_input_clause(tail, None)[0]:
-                return (head, tail)
-        return None
+    def _untargeted_literal_body(self, raw_clause: str) -> str:
+        """Returns literal text eligible to inherit a preceding open-app target."""
+        match = self._LITERAL_INPUT.match(raw_clause.lstrip(" \t\r\n").rstrip(" \t"))
+        if not match or self._compact_input_prefix(match.group("prefix")) not in self._IMPLICIT_INPUT_PREFIXES:
+            return ""
+        return match.group("body").strip()
 
     @staticmethod
     def _is_question_or_negation(raw_text: str, normalized_lower: str) -> bool:
@@ -2235,6 +2356,13 @@ class HomeDevicesController:
             w in normalized_lower
             for w in ("电量", "还有多少电", "多少电", "当前应用", "前台应用", "什么应用", "什么软件", "在哪个软件", "在哪个应用", "设备状态", "设备在线")
         )
+        if (
+            not is_status_query and (
+                re.match(r"^(?:请|帮我|麻烦你?)*(?:问一下|请问|解释|想问|我想知道|你知道|告诉我)", cleaned_l)
+                or re.search(r"是不是|(?:还是).+(?:吗|哪(?:个|里|边))|要不要|好不好", cleaned_l)
+            )
+        ):
+            return True
         if re.search(
             r"(?:怎么|如何|为什么|为何|什么意思|原理|教程|实现|请解释|解释一下|什么是|区别|哪个好|代码示例|会不会|能否|是否|请别|不可以|不能|不要|不需要|不用|先别|千万别)",
             cleaned_l,
@@ -2261,7 +2389,7 @@ class HomeDevicesController:
             r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
             r"[ \t]*(?P<field>新建一条|新建笔记|新建备忘录|新建|地址栏|搜索栏|搜索框|输入框|聊天框|对话框|正文|里|里面|中|上)?"
             r"(?:[ \t，,、;；]*(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|再去|再来|再))?"
-            r"\s*(?P<verb>输入文字|打字输入|输入|打字|写入|写下|记下|记录|记一下|记个|写上|写|填上|填入|填写|发消息说|发送|搜一下|搜索|搜)"
+            r"\s*(?P<verb>输入文字|打字输入|输入|打字|写入|写下|记下|记录|记一下|记个|写上|写(?!着)|填上|填入|填写|发消息说|发送|搜一下|搜索|搜)"
             r"[ \t]*[:：,，][ \t\r\n]*$",
             stripped_prefix,
             flags=re.I,
@@ -2276,36 +2404,24 @@ class HomeDevicesController:
         raw_target = re.sub(r"(?:里|里面|中|上|的)+$", "", raw_target).strip()
         return self._resolve_local_mac_app_alias(raw_target) is not None
 
-    def _split_app_input_tail(self, stripped_prefix: str) -> tuple[str, str] | None:
-        for m in self._CLAUSE_BOUNDARY_RE.finditer(stripped_prefix):
-            head = stripped_prefix[: m.start()].strip()
-            tail = stripped_prefix[m.end() :].lstrip(" \t\r\n").rstrip(" \t")
-            if not head or not tail:
-                continue
-            if self._is_empty_local_app_input(tail) or self._parse_local_app_input_clause(tail, None)[0]:
-                return (head, tail)
-        return None
-
     def _parse_single_clause(
         self,
-        lower: str,
+        effective_raw: str,
         *,
-        raw_clause: str = "",
-        inherited_display_op: str | None = None,
         allow_followup: bool = False,
         active_target: str | None = None,
     ) -> list[tuple[str, str, dict[str, Any]]]:
-        effective_raw = raw_clause or lower
         is_app_in, app_in_cmd = self._parse_local_app_input_clause(effective_raw, active_target)
-        if is_app_in and app_in_cmd is not None:
-            return [app_in_cmd]
+        if is_app_in:
+            return [app_in_cmd] if app_in_cmd is not None else []
+
         is_lit, lit_cmd = self._parse_literal_input_clause(effective_raw, active_target)
         if is_lit:
             return [lit_cmd] if lit_cmd is not None else []
-        if not lower:
-            return []
         cleaned_lower = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", effective_raw).lower()
-        if self._is_question_or_negation(effective_raw, lower):
+        lower = self._strip_zh_filler(cleaned_lower)
+        if (not lower or self._is_question_or_negation(effective_raw, lower)
+                or self._VOICE_NEGATIVE_PREFIX.match(lower)):
             return []
 
         # 0. Target-switching & status commands
@@ -2368,7 +2484,7 @@ class HomeDevicesController:
                     cmds = [(t, "brightness", {"value": lvl}) for t in disp_targets if t in ("primary", "secondary", "remote_mac")]
                     if cmds:
                         return cmds
-            disp_op = self._detect_on_off(lower) or inherited_display_op
+            disp_op = self._detect_on_off(lower)
             if disp_op in ("on", "off"):
                 return [(t, disp_op, {}) for t in disp_targets]
             if allow_followup and len(disp_targets) == 1:
@@ -2501,147 +2617,571 @@ class HomeDevicesController:
                 return res
         return []
 
-    def parse_voice_commands(self, text: str, active_target: str | None = None) -> list[tuple[str, str, dict[str, Any]]]:
-        raw = (text or "").lstrip(" \t\r\n").rstrip(" \t")
+    # Without ASR punctuation, distinguish a lexical word starting in 框 from a
+    # reference to an input field. 选中/选择 are operations, not part of 框选.
+    _BOX_BODY_WORD = re.compile(r"^框(?:选(?!中|择|取)|架|图|格|线|定|住|出|框|形|体|子)")
+    _BOX_DESCRIPTION = re.compile(
+        r"^框(?:里(?:面)?|内|中|上|外|下|旁|左|右|前|后)(?:的)?"
+        r"(?:(?:文字|文本|内容|字符|说明|标题|字体|图案|图片)(?:的)?"
+        r"(?:颜色|边距|间距|留白|布局|宽度|高度|大小|尺寸|样式|格式|位置|对齐|粗细|长度|数量|行距|字距|字号|背景)?|"
+        r"颜色|边距|间距|留白|布局|宽度|高度|大小|尺寸|样式|打开(?:电视|音乐))"
+        r"(?:[。.!！]*|[：:]\S.*)"
+    )
+    # A quotation introduces its own body, including phrases such as 关闭应用.
+    # It never makes an unquoted device command into an input verb.
+    _BOX_QUOTE = re.compile(
+        r"^框(?:里(?:面)?|内|中|上)(?:写着|显示着|印着)[：:]?(?P<caption>.+)"
+    )
+    _CAPTION_BOUNDARY = re.compile(r"[，,、。.!！；;：:]+|接下来")
+    _CAPTION_REQUEST = re.compile(
+        r"(?:把|将)(?:这|那|上述|前面|刚才|上面|它|他|她|其|内容|文字|原文|所有|全部|这个|当前|输入框)|"
+        r"帮我|给我|替我|麻烦|我想|我要|你能|可否|能否|能不能|可不可以|"
+        r"(?:请|再)(?=按|把|将|去|点|敲|开|关|切|调|打|填|输|写|发|改|换|删|清|选|移|替|用)"
+    )
+    _CAPTION_EDIT = re.compile(
+        r"选中|全选|选取|删(?:掉|除|去|了|光|完)|清空|清除|移除|去掉|擦掉|"
+        r"(?:替换|改|换|修改|更改)(?:成|为|掉)|替换|退格|回车|按下|点击|"
+        r"撤销|重做|复制|粘贴|剪切|移动|插入"
+    )
+    _CAPTION_KEY_HINT = re.compile(r"^(?:请)?(?:按|敲)(?:下|一下)?(?:回车|退格|空格|确认|返回)(?:键)?$")
+
+    # After a clause break, an unquoted 把/将 is ambiguous. Accept a complete
+    # reading as prose, never just a word prefix: e.g. 把手 + 变成红色了
+    # (subject and predicate), not 把 + 手链 + 变成金色 (object and edit).
+    # The explicit 输入： form is lossless for open-ended dictation.
+    _CAPTION_PROSE = re.compile(
+        # A subject immediately followed by a state or narrative predicate.
+        r"(?:把手|把柄|把戏|将军|将士|将领)(?:已经|终于|又|都|也|仍然|还是|很|有点|太)*"
+        r"(?:坏|松|掉|断|破|歪|脏|湿|旧|凉|烫|脱落|生锈|损坏|漂亮|牢固|结实|冰凉|"
+        r"回来|归来|凯旋|出发|出征|胜利|获胜|上马|下马|出战|"
+        r"变(?:成了.+|.+了)|(?:变得|是).+|(?:调整|改变|完成|赢得|取得|做出|下达|带领|率领)了.+)(?:了|啦|的)?|"
+        # 把握 + a noun phrase, not an arbitrary span ending in a noun.
+        # Keep modifiers, quantifiers and sentence particles separate.
+        r"把握(?:好|住)?(?:(?:手[中里头边上]|眼前|目前|当前|身边|难得|宝贵|变化|自己|我们|现在|工作|学习|生活|人生|属于自己)的)?"
+        r"(?:(?:这|那|每|最后|又)?(?:一|两|几|三|[0-9]+)?(?:次|个|份|段|分|秒|种|天|刻))?"
+        r"(?:(?:难得|宝贵|重要|关键|来之不易|改变命运)的)?"
+        r"(?:(?:学习|实践|交流|成长|进步|锻炼|工作|合作|发展|培训|提升|实习|就业|面试|展示|比赛|创业|投资|沟通)?机会|"
+        r"时机|时间|机遇|现在|当下|今天|未来|命运|人生|方向|节奏|原则|分寸|尺度|趋势|重点|主动权|每一天|每一刻|每一分钟)"
+        # Final 呢 is screened as a question before caption parsing. Only
+        # an internal particle (before another clause) can reach this rule.
+        r"(?:吧|啊|呀|哦|啦|呢|了)?|"
+        # Future time followed directly by a predicate or directional phrase.
+        r"将来(?:再|一定|也|还|都|就|可能|总|肯定|或许)*"
+        r"(?:见面?|相聚|重逢|再会|有缘|可期|(?:会|能|可以|要|想|是|有|变成|变得|成为).+|"
+        r"(?:往|向|朝).+(?:走|去|前进|迈进|发展|出发|努力))(?:了|吧|的)?"
+    )
+
+    # An explicit editing predicate inside the object of 把握, or after
+    # a modal such as 会, invalidates the prose reading (将来会议标题加粗).
+    _CAPTION_RESULT = re.compile(
+        r"设(?:为|成|置)|调(?:为|成)|裁(?:成|剪)|加(?:粗|边框|下划线)|居中|标红|打码|脱敏|"
+        r"遮住|隐藏|导出|对齐|分栏|涂黑|高亮|缩放|放大|缩小"
+    )
+
+    # Locate the degree complement independently of what follows. A final
+    # 了 on 就行了 or on a later operation does not complete the state.
+    _CAPTION_AMOUNT = re.compile(
+        r"[一两三四五六七八九十几半0-9]{1,6}(?:点点?儿?|些|号|档|级|度|倍|成|分|格|毫米|厘米|像素|%|％)|"
+        r"点点?儿?|些|一丢丢|少许|一下|一截|一圈"
+    )
+    _CAPTION_FOLLOWUP = re.compile(
+        r"再|保存|提交|确认|应用到|就(?:好|行|可以|够|对)|即可|就这样|可以了|行了|够了|"
+        r"(?:吧|好吗|行吗|可以吗|好不好)$"
+    )
+
+    # Recognize an actual key target, not the noun 按键 in a simile. The
+    # count/hold belongs to the action even when ASR omits the pause.
+    _CAPTION_KEY_COMMAND = re.compile(
+        r"(?:按|敲)(?:住|下|着|动|击|压|一下子|(?:[0-9一二两三四五六七八九十几]+)(?:下|次|遍|秒))*"
+        # Once the verb targets the keyboard, a free-form key description
+        # (键盘上那个空格键, 键盘上的F1键) cannot turn it back into prose.
+        r"(?:键盘|空格|回车|退格|确认|返回|删除|换行|方向键|制表|退出键|取消键|"
+        r"[上下左右]键|enter|space|tab|esc|backspace)",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _caption_state(predicate: str) -> str:
+        # A degree adverb modifies a following state (一点点发烫). The
+        # same amount after a state (亮一点) is handled below instead.
+        return re.sub(
+            r"^(?:稍微|稍稍|略微|略|稍)?(?:有?(?:一点点?儿?|一些)|有(?:点点?儿?|些)|十分)(?=.)",
+            "", predicate.rstrip("啊呀哦啦哈"),
+        )
+
+    @classmethod
+    def _caption_adjustment(cls, predicate: str, *, imperative: bool, linked: bool) -> bool:
+        if not predicate or cls._CAPTION_FOLLOWUP.search(predicate):
+            return True
+        for press in cls._CAPTION_KEY_COMMAND.finditer(predicate):
+            # In 一按键盘就亮了, the keyboard is the trigger of an observed
+            # response. Exempt only this press and a complete result clause,
+            # never an appended key command or an arbitrary continuation.
+            if (predicate[:press.start()] == "一" and press.group() in ("按键盘", "敲键盘")
+                    and re.fullmatch(r"就(?:会)?(?:自动)?(?:亮|亮起|亮起来|发光|亮灯|闪烁|熄灭|变亮|变暗)了?[啊呀哦啦哈]*",
+                                     predicate[press.end():])):
+                continue
+            return True
+        # All state readings use identical normalization, after checking
+        # for a trailing operation on the original clause.
+        state = cls._caption_state(predicate)
+        if linked and not cls._CAPTION_LINKED_STATE.fullmatch(state):
+            imperative = True
+        amount = cls._CAPTION_AMOUNT.search(state)
+        if amount:
+            before, after = state[:amount.start()], state[amount.end():]
+            # 更亮了一些 / 亮一点了. Any other tail is unresolved and
+            # must not be silently included in a write or a target switch.
+            return not (before and (after == "了" or (before.endswith("了") and not after)))
+        if imperative or state.startswith(("更", "稍微", "稍")):
+            return not state.endswith("了")
+        return False
+
+    _CAPTION_LEAD = re.compile(
+        r"^(?:先|再|就|请[你您]?|现在|接下来|然后|麻烦[你您]?|帮我|给我|替我|顺便|同时|接着|直接|最后|"
+        r"马上|立刻|立即|赶快|赶紧|尽快|快点儿?|快|立马|迅速|务必|一定要|一下子?|稍微|你|您|帮忙|劳驾|烦请|拜托)+"
+    )
+    # A caption without an explicit 输入： delimiter is not a free-text
+    # field parser. Accept only complete typed values so even a suffix
+    # without a pause (明天按空格) cannot be absorbed into the field.
+    _CAPTION_NUM = r"[0-9零〇一二两三四五六七八九十百]{1,4}"
+    _CAPTION_DATE = (
+        r"(?:今[天日]|明[天日]|后天|大后天|昨天|前天|本月|下月|月底|年底|"
+        r"(?:这|本|上上?|下下?)?(?:周|星期|礼拜)[一二三四五六日天末]?|"
+        rf"(?:{_CAPTION_NUM}年)?(?:{_CAPTION_NUM}月)?{_CAPTION_NUM}[日号]|"
+        r"(?:[0-9]{4}[-/])?[0-9]{1,2}[-/][0-9]{1,2})"
+    )
+    _CAPTION_PERIOD = r"(?:凌晨|早晨|早上|上午|中午|午后|下午|傍晚|晚上|晚间|夜间)"
+    _CAPTION_CLOCK = rf"{_CAPTION_NUM}(?:点|时)(?:半|一刻|三刻|整|{_CAPTION_NUM}分?)?"
+    _CAPTION_TIME = rf"(?:{_CAPTION_PERIOD}(?:{_CAPTION_CLOCK})?|{_CAPTION_CLOCK})"
+    # Bare speech paths have no quoting boundary. Require each segment to
+    # end on a known folder name, never an unrestricted run after a slash.
+    _CAPTION_FOLDER = (
+        r"(?:[/／](?:项目|资料|工作|个人|学习|文档|文件|文件夹|图片|照片|视频|下载|备份|报告|数据|"
+        r"素材|草稿|归档|测试|设计|源码|代码|表格|合同|会议|记录|笔记|附件|作业|模板|共享|音乐|临时)"
+        r"(?:[0-9]{1,4}|[A-Za-z])?){0,8}"
+    )
+    _CAPTION_LOCATION = (
+        r"(?:全部|所有)(?:页面|项目|设备|文件|文档|窗口|应用|内容|图片|设置|幻灯片)?|"
+        r"(?:本地|系统|默认|个人|共享|云端|手机|电脑)?"
+        r"(?:桌面|文档|下载|图片|照片|相册|文件|服务器|后台|草稿箱|回收站|云盘|网盘|硬盘|目录|剪贴板|备忘录)"
+        r"(?:文件夹|目录|根目录|里|中)?|本机|本地|云端|iCloud(?:云盘)?"
+    )
+    _CAPTION_RECEIPT = re.compile(
+        r"(?:现在|目前|刚才|刚刚|已经|刚|现已|已)?(?:"
+        r"(?:保存|提交)(?:成功|失败|完成|完毕|中|完了|好了)(?:了)?|"
+        r"(?:保存|提交)(?:日期|时间|期限|截止时间|状态|进度|路径|位置|格式|次数|结果)|"
+        r"(?:保存|提交)(?:日期|时间|期限|截止时间)(?:是|为|在)"
+        rf"(?:{_CAPTION_DATE}(?:{_CAPTION_TIME})?|{_CAPTION_TIME})|"
+        rf"(?:保存|提交)(?:路径|位置)(?:是|为|在)(?:{_CAPTION_LOCATION}){_CAPTION_FOLDER}|"
+        r"(?:保存|提交)(?:状态|进度|次数|结果|格式)(?:是|为)(?:成功|失败|完成|已完成|未完成|进行中|处理中|待审核|已提交|"
+        rf"已保存|通过|未通过|百分之{_CAPTION_NUM}|{_CAPTION_NUM}(?:次|%|％)?|PDF|PNG|JPG|JPEG|TXT|DOCX)|"
+        rf"(?:应用到|保存到|提交到)了(?:{_CAPTION_LOCATION}))[啦呀啊哦哈嘛]*", re.IGNORECASE
+    )
+
+    # Only a complete physical description can turn a bare 就 from a
+    # request into a narrative link without a completion marker. Keep this
+    # exception local: it must not consume an appended key or edit request.
+    _CAPTION_PROPERTY = (
+        r"(?:冰凉(?:刺骨)?|冰冷|冰|凉|冷|滚烫|烫手|烫|发烫|发热|热|温暖|暖和|暖|温热|"
+        r"光滑|粗糙|平滑|湿滑|潮湿|湿润|干燥|干净|黏糊糊|黏|松动|牢固|结实|坚固|"
+        r"僵硬|灵活|沉重|轻便|生锈|破旧|陈旧|明亮|暗淡|透明|光亮|漂亮|好看|清晰|模糊|"
+        r"通红|[红黄蓝绿白黑灰紫]色?|[湿脏滑松紧亮暗大小粗细长短软硬轻重])"
+    )
+    _CAPTION_LINKED_STATE = re.compile(
+        rf"(?:又{_CAPTION_PROPERTY}又{_CAPTION_PROPERTY}|"
+        rf"(?:很|非常|格外|特别|异常|越来越)?{_CAPTION_PROPERTY})"
+    )
+
+    def _caption_has_action(self, part: str, active_target: str | None, *, connector: str) -> bool:
+        # Keep the original clause for distinguishing a receipt from a
+        # request. Only strip leading modifiers for verb recognition.
+        # Standalone words such as 你 and 快 have no following verb.
+        action = self._CAPTION_LEAD.sub("", part) or part
+        if action.startswith(("保存", "提交", "应用到")):
+            if not self._CAPTION_RECEIPT.fullmatch(part):
+                return True
+        # 把/将 mark a requested operation, even if the editor verb is
+        # outside our vocabulary. Check before the ordinary filler pass.
+        # A sequence or imperative prefix can make a completed state sound
+        # like an edit. Keep the distinction between punctuation and a join.
+        if action.startswith("把手变得"):
+            lead = part[:len(part) - len(action)]
+            predicate = action.removeprefix("把手变得")
+            imperative = lead not in ("", "就") or connector == "再把" or connector.endswith("再")
+            if self._caption_adjustment(predicate, imperative=imperative, linked=lead == "就"):
+                return True
+        elif (connector or action != part) and action.startswith("把手变"):
+            return True
+        if action.startswith(("把", "将")):
+            if not self._CAPTION_PROSE.fullmatch(action) or self._CAPTION_RESULT.search(action[2:]):
+                return True
+        action = self._strip_zh_filler(action)
+        if not action or self._VOICE_REFUSED_ACTION.search(action):
+            return True
+        if re.match(r"请|再|把|将|按|敲|改|删|清|换|点|选|滑|移|发|输|写|填|切|(?:向|往)?[上下左右](?:滑|滚)", action):
+            return True
+        return bool(self._parse_single_clause(action, active_target=active_target))
+
+    def _caption_parts(self, text: str) -> Iterator[tuple[str, str]]:
+        """Return original clauses plus their spoken connector, empty for punctuation."""
+        def split_pause(span: str, connector: str) -> Iterator[tuple[str, str]]:
+            start = 0
+            for pause in self._CAPTION_BOUNDARY.finditer(span):
+                yield span[start:pause.start()], connector
+                start = pause.end()
+                connector = pause.group() if pause.group() == "接下来" else ""
+            yield span[start:], connector
+
+        start = 0
+        connector = ""
+        for boundary in self._voice_boundaries(text):
+            # The shared scanner consumes either punctuation, a spoken join,
+            # or both. It leaves exclamation marks at a zero-width break.
+            yield from split_pause(text[start:boundary.start()].rstrip("!！"), connector)
+            connector = "".join(c for c in boundary.group() if c.isalpha())
+            start = boundary.end()
+            if boundary.group().endswith(("再把", "再将")):
+                start -= 1  # retain 把/将 in the next clause
+        yield from split_pause(text[start:], connector)
+
+    def _plain_caption(self, caption: str, active_target: str | None) -> bool:
+        for number, (part, connector) in enumerate(self._caption_parts(caption.rstrip("。.!！"))):
+            if number == 0 and self._CAPTION_KEY_HINT.fullmatch(part):
+                continue
+            if (not part or self._CAPTION_REQUEST.search(part) or self._CAPTION_EDIT.search(part)
+                    or self._VOICE_NEGATIVE_WORD.search(part)):
+                return False
+            if number and self._caption_has_action(part, active_target, connector=connector):
+                return False
+            if not number:
+                # ASR can omit the pause before 先. Check the possible second clause.
+                left, join, right = part.partition("先")
+                # 先 can also lead the first clause. Only treat an initial
+                # 先 as a sequencer here when an object marker follows it,
+                # so a literal opening such as 先生 or 先进 stays intact.
+                if join and right and (left or right.startswith(("把", "将"))):
+                    if self._caption_has_action(join + right, active_target, connector=join):
+                        return False
+        return True
+
+    _INPUT_TITLE = re.compile(r"[^：:？?。！!]+[：:][^：:？?。！!，,]+.*")
+    # The interrogative, rather than a list of possible nouns and classifiers,
+    # identifies a request for a value. A colon always introduces literal text.
+    _ASKED_FIELD_VALUE = re.compile(
+        r"^(?:到底|应该|需要|要|可以|能|该|一下|点|些)*"
+        r"(?:什么|啥|哪(?!怕|吒)|多少|几(?:个|位|条|行|项|段|种|组|次|字)|谁|怎么|如何|为何|为什么)"
+    )
+
+    def _field_rejection(self, marker: re.Match[str], body: str, active_target: str | None) -> str | None:
+        compact = re.sub(r"\s+", "", body)
+        if marker["field"] == "输入框":
+            # A complete title and subtitle supply the requested text, even
+            # when the title itself begins with an interrogative word.
+            if not self._ASKED_FIELD_VALUE.match(compact):
+                return None
+            if "?" in compact or "？" in compact or self._VOICE_QUESTION_SUFFIX.search(compact):
+                return "question"
+            return None if self._INPUT_TITLE.fullmatch(compact) else "question"
+        if marker["verb"] != "输入" or marker["sep"].strip() or not compact.startswith("框"):
+            return None
+        if self._BOX_BODY_WORD.match(compact):
+            return None
+        # Status words (e.g. 电量) are read-only actions elsewhere. They
+        # cannot suppress an interrogative here, where the next action is a write.
+        if ("?" in compact or "？" in compact or self._VOICE_QUESTION_SUFFIX.search(compact)
+                or self._VOICE_QUESTION_WORD.search(compact) or self._voice_question(compact)
+                or re.search(r"什么|啥|哪|多少|为何|怎么|如何|谁|几[个行字项]", compact)):
+            return "question"
+        # An unseparated descriptor must end here. Do not reinterpret an
+        # unknown editing suffix (or a future synonym) as dictated text.
+        if self._BOX_DESCRIPTION.fullmatch(compact):
+            return None
+        # A line break may separate an instruction from a caption. An
+        # explicit input separator is required for multi-line box descriptions.
+        quote = self._BOX_QUOTE.fullmatch(compact)
+        if quote and not re.search(r"[\r\n]", body):
+            prefix = marker.string[:marker.start("verb")]
+            explicit_target = self._match_fleet_target(self._compact_input_prefix(prefix))
+            destination = explicit_target[0] if explicit_target else active_target
+            if self._plain_caption(quote["caption"], destination):
+                return None
+        return "field"
+
+    def _voice_input(self, raw: str, active_target: str | None) -> tuple[str, _VoiceCommand | None]:
+        """Resolve a single input clause with the body already bounded by its first typing verb."""
+        negative = self._VOICE_NEGATIVE_PREFIX.match(raw)
+        if negative is not None:
+            status, _ = self._voice_input(raw[negative.end():].lstrip(" \t，再,、。；;！？!?"), active_target)
+            return ("declined", None) if status != "unmatched" else ("unmatched", None)
+        if self._is_empty_local_app_input(raw) or self._is_empty_literal_input(raw):
+            return ("empty", None)
+        marker = self._first_input_marker(raw)
+        if marker is not None:
+            prefix = raw[:marker.start("verb")]
+            body = marker.group("body").strip()
+            explicit = ":" in marker.group("sep") or "：" in marker.group("sep")
+            if not body:
+                return ("empty", None)
+            if not explicit:
+                rejected = self._field_rejection(marker, body, active_target)
+                if rejected:
+                    return (rejected, None)
+            # Match questions *about the noun*, never an initial character of a
+            # longer word (法律、法国), or an internal title such as 方式：如何...
+            if not explicit and marker["verb"] == "输入":
+                noun = re.match(r"(?:法|源|框|方式|设备|接口)\s*(.*)$", body, flags=re.S)
+                if noun and not noun[1].startswith(("：", ":")):
+                    if noun[1].startswith("的") and (self._voice_question(body)
+                            or re.search(r"什么|在哪|怎样|多少|几个|有无|能否|区别", noun[1])):
+                        return ("question", None)
+                    rest = noun[1].removeprefix("的")
+                    if re.match(
+                        r"怎么|怎样|如何|为什么|为何|能否|是否|可不可以|可否|是不是|在哪里|在哪|是什么|有哪|"
+                        r"哪|能不能|[吗么呢？?]", rest,
+                    ) or (re.match(
+                        r"设置|名称|切换|选择|状态|选项|图标|键盘|好用|坏了|不见|找不到|不能|无法|"
+                        r"不工作|出错|有问题|支持|能用|可以|默认|不显示|打不开|没了|用不了|安装|卸载|"
+                        r"换成|切到|打开|关闭|有几个|有什么|有多少|正常|没反应", rest,
+                    ) and self._voice_question(body)):
+                        return ("question", None)
+                if re.fullmatch(r"法(?:设置|名称|切换|选择|状态|选项|图标)[。.!！]*", body):
+                    return ("unknown_app", None)
+            if self._voice_question(prefix):
+                return ("question", None)
+            if self._VOICE_CHOICE.search(prefix) or (not explicit and self._VOICE_CHOICE.search(body)):
+                return ("choice", None)
+            if not explicit and self._INPUT_PERMISSION.search(body):
+                return ("question", None)
+            if not explicit and re.fullmatch(r"(?:法(?:设置|名称)?|源|框|方式|设备|接口)[。.!！]*", body):
+                return ("unknown_app", None)
+        app_input, app_command = self._parse_local_app_input_clause(raw, active_target, marker)
+        if app_command is not None:
+            return ("app", app_command)
+        literal_input, literal_command = self._parse_literal_input_clause(raw, active_target, marker)
+        if literal_input:
+            if marker is not None and not marker.group("body").strip():
+                return ("empty", None)
+            return ("literal", literal_command)
+        if marker is not None:
+            # Unknown destination is still input syntax. Never scan its body as a device command.
+            prefix = raw[:marker.start("verb")]
+            if self._VOICE_NEGATIVE_AFTER_TARGET.search(prefix + marker.group("verb")):
+                return ("declined", None)
+            return ("unknown_app", None)
+        if app_input or self._starts_explicit_app_input(raw):
+            return ("unknown_app", None)
+        return ("unmatched", None)
+
+    def _first_input_tail(self, raw: str) -> tuple[str, str] | None:
+        first = self._first_input_marker(raw)
+        # A field and its writing verb are one unit, even across 再、然后 or a pause.
+        def start_of_input(marker: re.Match[str]) -> int:
+            return marker.start("field") if marker["field"] == "输入框" else marker.start("verb")
+        first_verb = start_of_input(first) if first is not None else len(raw)
+        result = None
+        for boundary in self._voice_boundaries(raw):
+            if boundary.end() > first_verb:
+                break
+            head = raw[:boundary.start()].strip()
+            remainder = raw[boundary.end():]
+            tail = remainder.lstrip(" \t\r\n")
+            if not head or not tail:
+                continue
+            candidate = self._first_input_marker(tail)
+            if candidate is None:
+                continue
+            offset = boundary.end() + len(remainder) - len(tail)
+            start = offset + start_of_input(candidate)
+            if start <= first_verb:
+                first_verb = start
+                result = (head, tail)
+        return result
+
+    @staticmethod
+    def _reject_voice_input(state: _VoiceParseState, status: str) -> list[_VoiceCommand]:
+        if status == "declined":
+            state.declined += 1
+        elif status == "empty":
+            state.rejection = "要输入的文本为空"
+        elif status == "question":
+            state.questions += 1
+        elif status == "field":
+            state.rejection = "没有写入。请先说目标，再说输入和正文，或在输入后加冒号。"
+        elif status == "choice":
+            state.rejection = "请选定一个输入目标，或者用冒号引出要输入的正文。本次没有执行。"
+        elif status == "literal":
+            state.rejection = "当前未选定可输入的远程设备，已取消输入"
+        else:
+            state.rejection = "没有识别出输入目标，请单独说要在哪个应用输入。"
+        return []
+
+    def parse_voice_commands(self, text: str, active_target: str | None = None) -> list[_VoiceCommand]:
+        state = _VoiceParseState(strict=False)
+        commands = self._parse_voice_commands(text, active_target, state)
+        return [] if state.rejection else commands
+
+    _TV_SOURCE = re.compile(
+        r"(?:请|帮我|先|再|把|别|不要)*(?:(?:红米|小米)?电视(?:机)?(?:切换到?|切到|选择)|"
+        r"(?:切换到?|切到|选择)(?:红米|小米)?电视(?:机)?的?)输入源(?:吧)?"
+    )
+
+    def _normalize_tv_source_clauses(self, raw: str) -> str:
+        """Use the existing 信号源 action only for whole source-selection clauses.
+        Never normalize anything after the first typing verb.
+        """
+        if "输入源" not in raw:
+            return raw
+        start = 0
+        result = []
+        for boundary in [*self._voice_boundaries(raw), None]:
+            end = boundary.start() if boundary else len(raw)
+            clause = raw[start:end]
+            if self._TV_SOURCE.fullmatch(re.sub(r"\s+", "", clause).rstrip("。.!！")):
+                clause = re.sub(r"输\s*入\s*源", "信号源", clause)
+            elif self._first_input_marker(clause) is not None:
+                break
+            start = boundary.end() if boundary else end
+            result.append(clause + (boundary.group() if boundary else ""))
+        return "".join(result) + raw[start:]
+
+    def _parse_voice_commands(
+        self, text: str, active_target: str | None, state: _VoiceParseState,
+    ) -> list[_VoiceCommand]:
+        raw = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？:：、~～]*", "",
+                     (text or "").lstrip(" \t\r\n"), flags=re.I).lstrip(" \t\r\n").rstrip(" \t")
         if not raw:
             return []
-        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
 
-        if self._is_empty_local_app_input(stripped_prefix) or self._is_empty_literal_input(stripped_prefix):
-            return []
+        raw = self._normalize_tv_source_clauses(raw)
+        tail = self._first_input_tail(raw)
+        # "打开备忘录，然后输入" can be one app input, with no foreground action in between.
+        # Resolve that known app only when it owns the first input verb and no other input precedes it.
+        if tail is None or self._parse_local_app_input_clause(raw, active_target)[1] is not None:
+            input_status, input_command = self._voice_input(raw, active_target)
+            if input_command is not None:
+                return [input_command]
+            if input_status != "unmatched":
+                return self._reject_voice_input(state, input_status)
 
-        is_app_in, app_in_cmd = self._parse_local_app_input_clause(stripped_prefix, active_target)
-        if is_app_in and app_in_cmd is not None:
-            return [app_in_cmd]
-
-        is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
-        if is_lit:
-            return [lit_cmd] if lit_cmd is not None else []
-
-        app_tail = self._split_app_input_tail(stripped_prefix)
-        if app_tail is not None:
-            head_raw, tail_raw = app_tail
-            if self._is_empty_local_app_input(tail_raw):
+        if tail is not None:
+            head_raw, tail_raw = tail
+            head_commands = self._parse_action_clauses(head_raw, active_target, state)
+            if state.rejection:
                 return []
-            head_cmds = self.parse_voice_commands(head_raw, active_target=active_target)
+            if state.unresolved_refusal or (state.strict and (state.questions or state.unmatched)):
+                state.rejection = "前一条指令不明确，本次没有执行，请把操作和输入分开说。"
+                return []
             provisional = active_target
-            for t, op, kw in head_cmds:
-                if t == "control_target" and op == "switch":
-                    nxt = str(kw.get("text") or "local")
-                    provisional = nxt if self._is_valid_remote_input_target(nxt) else None
-            app_ok, tail_cmd = self._parse_local_app_input_clause(tail_raw, provisional)
-            if not app_ok or tail_cmd is None:
-                return []
-            return list(head_cmds) + [tail_cmd]
+            for target, op, args in head_commands:
+                if (target, op) == ("control_target", "switch"):
+                    provisional = str(args.get("text") or "local")
+            status, command = self._voice_input(tail_raw, provisional)
+            if status == "literal" and command is None and head_commands:
+                local_id = self._local_computer_id()
+                target, op, args = head_commands[-1]
+                # A local open followed by untargeted dictation inherits that application.
+                if self._is_local_mac_active(provisional) and target == local_id and op == "open_app":
+                    body = self._untargeted_literal_body(tail_raw)
+                    if body:
+                        command = (target, "app_input_text", {"app": str(args["app"]), "text": body})
+                        return head_commands[:-1] + [command]
+            if command is not None:
+                return head_commands + [command]
+            if status == "declined":
+                state.declined += 1
+                return head_commands
+            return self._reject_voice_input(state, status)
 
-        def _prep(s: str) -> str:
-            c = re.sub(r"[\s，,。!！?？、~～]+|(?<![A-Za-z0-9])\.(?![A-Za-z0-9])", "", s)
-            return self._strip_zh_filler(c.lower())
+        return self._parse_action_clauses(raw, active_target, state)
 
-        split_tail = self._split_literal_tail(stripped_prefix)
-        if split_tail is not None:
-            head_raw, lit_raw = split_tail
-            if self._is_empty_literal_input(lit_raw):
-                return []
-            head_cmds = self.parse_voice_commands(head_raw, active_target=active_target)
-            provisional = active_target
-            for t, op, kw in head_cmds:
-                if t == "control_target" and op == "switch":
-                    nxt = str(kw.get("text") or "local")
-                    provisional = nxt if self._is_valid_remote_input_target(nxt) else None
-            local_id = self._local_computer_id()
-            if (
-                self._is_local_mac_active(provisional)
-                and local_id
-                and len(head_cmds) >= 1
-                and head_cmds[-1][0] == local_id
-                and head_cmds[-1][1] == "open_app"
-            ):
-                app_name = str(head_cmds[-1][2].get("app") or "").strip()
-                # Inherit the app only when the tail names no device of its own: "在主力手机输入：…" keeps its target.
-                # With no active target, only a device named in the clause itself resolves.
-                lit_ok_local, explicit_cmd = self._parse_literal_input_clause(lit_raw, None)
-                if lit_ok_local and explicit_cmd is None and app_name:
-                    body_text = self._literal_body(lit_raw)
-                    if body_text:
-                        return list(head_cmds[:-1]) + [(local_id, "app_input_text", {"app": app_name, "text": body_text})]
-            lit_ok, tail_cmd = self._parse_literal_input_clause(lit_raw, provisional)
-            if not lit_ok or tail_cmd is None:
-                return []
-            return list(head_cmds) + [tail_cmd]
-
-        whole_lower = _prep(stripped_prefix)
-        if not whole_lower:
+    def _parse_action_clauses(
+        self, raw: str, active_target: str | None, state: _VoiceParseState,
+    ) -> list[_VoiceCommand]:
+        if self._voice_question(raw):
+            state.questions += 1
             return []
-
-        if re.search(
-            r"[，,、 \t]+(?:请问|那|这|你觉得|你看|觉得)?(?:可以吗|好吗|行吗|对吗|是吗|行不行|好不好|要不要|可以不可以|可不可以|能不能|是不是|对不对|准不准)[ \t?？。!！~～]*$",
-            stripped_prefix,
-        ):
+        if self._VOICE_CHOICE.search(raw):
+            state.rejection = "请选定一个要执行的操作，本次没有执行。"
             return []
-
-        _raw_parts = [
-            p.strip()
-            for p in re.split(r"(?<=[！？!?])\s*|[，,;；。\n]+|(?:之后再?|以后再?|随后再?|然后|并且|同时|顺便|接着|(?<=.)(?:再把|再将|再(?=去)|再(?=开|关|打|调|升|降|退|切|投|设|输)))", stripped_prefix)
-            if p.strip()
-        ]
+        raw_hard = self._split_voice_clauses(raw, hard=True)
+        hard_clauses: list[str] = []
         _tag_q_re = re.compile(
             r"^(?:请问|那|这|你觉得|你看|觉得)?(?:可以吗|好吗|行吗|对吗|是吗|吗|么|呢|行不行|好不好|要不要|可以不可以|可不可以|能不能|是不是|对不对|准不准)[ \t?？。!！~～]*$"
         )
-        raw_clauses: list[str] = []
-        for rc in _raw_parts:
-            if _tag_q_re.match(rc) and raw_clauses:
-                raw_clauses[-1] = f"{raw_clauses[-1]}，{rc}"
+        for rc in raw_hard:
+            if _tag_q_re.match(rc) and hard_clauses:
+                hard_clauses[-1] = f"{hard_clauses[-1]}，{rc}"
             else:
-                raw_clauses.append(rc)
-        if len(raw_clauses) > 1:
-            clause_lowers = [_prep(c) for c in raw_clauses]
-            shared_disp_op: str | None = None
-            for raw_c, cl in zip(raw_clauses, clause_lowers):
-                if self._is_question_or_negation(raw_c, cl):
+                hard_clauses.append(rc)
+        commands: list[tuple[str, str, dict[str, Any]]] = []
+        seen: set[tuple[str, str, str]] = set()
+        last_switch: str | None = None
+        provisional_target = active_target
+        for clause in hard_clauses:
+            raw_subs = self._split_voice_clauses(clause, hard=False)
+            sub_clauses: list[str] = []
+            for sc in raw_subs:
+                if _tag_q_re.match(sc) and sub_clauses:
+                    sub_clauses[-1] = f"{sub_clauses[-1]}，{sc}"
+                else:
+                    sub_clauses.append(sc)
+            multi_verb_subs = sum(1 for s in sub_clauses if self._detect_on_off(self._strip_zh_filler(s.lower())) is not None) >= 2
+            starts_with_switch = False
+            if len(sub_clauses) >= 2:
+                first_cmds = self._parse_single_clause(sub_clauses[0], active_target=provisional_target)
+                starts_with_switch = any(t == "control_target" and op == "switch" for t, op, _ in first_cmds)
+            # Each Mac voice clause selects its own device. Joining comma-separated actions and
+            # aliases into one clause can make the last target receive the first action.
+            strict_compound = state.strict and len(sub_clauses) >= 2
+            chunks = sub_clauses if (multi_verb_subs or starts_with_switch or strict_compound) else [clause]
+            for chunk in chunks:
+                cleaned = self._strip_zh_filler(chunk)
+                negative = self._VOICE_NEGATIVE_PREFIX.match(cleaned)
+                if negative:
+                    if (self._has_ambiguous_refusal_join(cleaned)
+                            or re.search(r"(?:时|时候|期间|之前|前|后|如果|的话)$",
+                                         chunk.rstrip(" ，,、。；;！!.呢呀吧啊啦哦嘛"))):
+                        state.rejection = "请分开说清楚不执行的操作和要执行的操作。"
+                        return []
+                    state.declined += 1
+                    if not (self._is_complete_refusal(cleaned.rstrip(" ，,、。；;！!."))
+                            or self._VOICE_REFUSED_ACTION.search(cleaned[negative.end():])):
+                        state.unresolved_refusal = True
                     continue
-                has_other_domain = ("空调" in cl) or ("电视" in cl) or ("投屏" in cl) or bool(re.search(r"aux|奥克斯|松下|制冷|制热|除湿|扫风", cl))
-                if not has_other_domain:
-                    op = self._detect_on_off(cl)
-                    if op in ("on", "off"):
-                        shared_disp_op = op
-                        break
-            combined: list[tuple[str, str, dict[str, Any]]] = []
-            seen_cmds: set[tuple[str, str, str]] = set()
-            last_switch: str | None = None
-            provisional_target = active_target
-            for raw_c, cl in zip(raw_clauses, clause_lowers):
-                cmds = self._parse_single_clause(
-                    cl,
-                    raw_clause=raw_c,
-                    inherited_display_op=shared_disp_op,
-                    allow_followup=False,
-                    active_target=provisional_target,
+                if self._voice_question(chunk):
+                    state.questions += 1
+                    state.unmatched.append(chunk)
+                    continue
+                if self._VOICE_NEGATIVE_AFTER_TARGET.search(cleaned):
+                    state.rejection = "请把不执行的操作和要执行的操作分开说，本次没有执行。"
+                    return []
+                if state.strict and self._is_ambiguous_voice_clause(chunk):
+                    state.rejection = "没有执行，请逐条说清每项操作和目标设备。"
+                    return []
+                parsed = self._parse_single_clause(
+                    chunk, active_target=provisional_target,
+                    allow_followup=not state.strict and len(hard_clauses) == len(chunks) == 1,
                 )
-                for cmd in cmds:
+                if not parsed:
+                    state.unmatched.append(chunk)
+                for cmd in parsed:
                     if cmd[0] == "control_target" and cmd[1] == "switch":
                         nxt = str(cmd[2].get("text") or "local")
-                        provisional_target = None if nxt in ("local", "local_mac") else nxt
+                        provisional_target = None if nxt in ("local", self._local_computer_id()) else nxt
                         if last_switch == nxt:
                             continue
                         last_switch = nxt
-                        combined.append(cmd)
+                        commands.append(cmd)
                         continue
-                    sig = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
-                    if sig not in seen_cmds:
-                        seen_cmds.add(sig)
-                        combined.append(cmd)
-            if combined:
-                return combined
-            if any(self._is_question_or_negation(raw_c, cl) for raw_c, cl in zip(raw_clauses, clause_lowers)):
-                return []
-
-        return self._parse_single_clause(
-            whole_lower,
-            raw_clause=stripped_prefix,
-            allow_followup=True,
-            active_target=active_target,
-        )
+                    key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
+                    if key not in seen:
+                        seen.add(key)
+                        commands.append(cmd)
+        if commands and state.unresolved_refusal:
+            state.rejection = "请把不执行的操作和要执行的操作分开说，本次没有执行。"
+            return []
+        return commands
 
     def parse_voice_command(self, text: str, active_target: str | None = None) -> tuple[str, str, dict[str, Any]] | None:
         cmds = self.parse_voice_commands(text, active_target=active_target)
@@ -2693,62 +3233,135 @@ class HomeDevicesController:
         matched_prefix, _ = self._resolve_literal_prefix(m.group("prefix"), None)
         return matched_prefix
 
-    def _inspect_literal_rejection(self, text: str, active_target: str | None) -> str | None:
-        raw = (text or "").lstrip(" \t\r\n").rstrip(" \t")
-        if not raw:
-            return None
-        stripped_prefix = re.sub(r"^(?:家庭语音助手|家庭助手|语音助手|hey\s*assistant|assistant)[ \t，,。.!！?？]*", "", raw, flags=re.I).lstrip(" \t\r\n")
-        if self._is_empty_literal_input(stripped_prefix) or self._is_empty_local_app_input(stripped_prefix):
-            return "要输入的文本为空"
-        app_tail = self._split_app_input_tail(stripped_prefix)
-        if app_tail is not None and self._is_empty_local_app_input(app_tail[1]):
-            return "要输入的文本为空"
-        is_lit, lit_cmd = self._parse_literal_input_clause(stripped_prefix, active_target)
-        if is_lit and lit_cmd is None:
-            return "当前未选定可输入的远程设备，已取消输入"
-        split_tail = self._split_literal_tail(stripped_prefix)
-        if split_tail is not None:
-            _, lit_raw = split_tail
-            if self._is_empty_literal_input(lit_raw):
-                return "要输入的文本为空"
-            if self._parse_literal_input_clause(lit_raw, None)[0]:
-                return "当前未选定可输入的远程设备，已取消输入"
-        return None
+    _VOICE_NEGATIVE_TOKEN = r"(?:不要|不需要|不用|不想|不必|不可以|不许|不准|不能|禁止|甭|别)(?!忘|担心|着急|紧)"
+    _VOICE_NEGATIVE_START = r"^(?:(?:我|你|请|先|帮我|给我|这次|千万|暂时)\s*)*"
+    _VOICE_NEGATIVE_PREFIX = re.compile(_VOICE_NEGATIVE_START + _VOICE_NEGATIVE_TOKEN)
+    _VOICE_NEGATIVE_WORD = re.compile(r"(?<![特分告识区])" + _VOICE_NEGATIVE_TOKEN)
+    _VOICE_UNFINISHED_REFUSAL = re.compile(
+        _VOICE_NEGATIVE_START + _VOICE_NEGATIVE_TOKEN + r"(?:再|先|帮我|给我|去|把|将|在|替我|继续)*"
+    )
+    _VOICE_NEGATIVE_AFTER_TARGET = re.compile(
+        r"(?<![特分告识区])" + _VOICE_NEGATIVE_TOKEN +
+        r"\s*(?:再|先|被|把|去|帮我|给我)*\s*"
+        r"(?:开|关|打|播|放|听|启|输|写|点|切|调|发|删|停|退|移动|移到|执行|交给)"
+    )
+    _VOICE_REFUSED_ACTION = re.compile(
+        r"打开|开启|关掉|关闭|开机|关机|开电视|关电视|开空调|关空调|切换|切到|播放|放音乐|放歌|暂停|"
+        r"输入|打字|写下|退出|发送|删除|执行|交给|调(?:高|低|大|小|亮|暗)"
+    )
+    _VOICE_CHOICE = re.compile(r"还是|或者|要不要|二选一")
+    _INPUT_PERMISSION = re.compile(
+        r"(?:可(?:以|行)|能|行|好|对|合适|方便)(?:吗|么|呢)|(?:可以?|能|行|好|对)不(?:可以?|能|行|好|对)"
+    )
+    _VOICE_QUESTION_PREFIX = re.compile(
+        r"^(?:请|帮我|麻烦你?)*(?:请问|问一下|问问|解释|想问|我想知道|你知道|说说|讲讲|告诉我)"
+    )
+    _VOICE_QUESTION_WORD = re.compile(r"怎么|如何|为什么|为何|什么意思|是不是|是否|哪(?:个|里|边)|更省电")
+    _VOICE_QUESTION_SUFFIX = re.compile(r"(?:吗|么|呢|可以吗|好吗|行吗|行不行|对不对|好不好)[。.!！]*$")
+    _READ_ONLY_VOICE = re.compile(r"电量|多少电|当前应用|前台应用|什么应用|什么软件|在哪个软件|在哪个应用|设备状态|设备在线")
+    _LOCAL_MUSIC = re.compile(
+        r"^(?:请|帮我|给我|别忘了|别忘记)*(?:播放|放点|听点|放)((?:一点|一些|轻)?音乐|歌|歌曲)$"
+    )
 
-    def handle_voice(self, text: str, active_target: str | None = None) -> dict[str, Any]:
-        cmds = self.parse_voice_commands(text, active_target=active_target)
+    def _voice_question(self, text: str) -> bool:
+        compact = re.sub(r"\s+", "", text.lower())
+        if self._READ_ONLY_VOICE.search(compact) and not re.search(
+            r"打开|关闭|关掉|播放|暂停|上一首|下一首|输入|静音|调大|调小|切到|切换", compact,
+        ):
+            return False  # Device status has a deterministic read-only implementation.
+        return bool(self._VOICE_QUESTION_PREFIX.match(compact) or self._VOICE_QUESTION_WORD.search(compact)
+                    or self._VOICE_QUESTION_SUFFIX.search(compact) or compact.endswith(("?", "？")))
+
+    def _starts_explicit_app_input(self, text: str) -> bool:
+        # Unknown target spellings still own the whole body, with or without punctuation.
+        match = re.match(
+            r"\s*(?:请|帮我|直接|先|麻烦你?)*(?:去|到|在|用|给|往|打开|切到|切换到|进入)"
+            r"[^：:\n，,。；;！!？?]{1,80}?(?P<verb>输入文字|打字输入|输入(?!法|源|框|方式|设备|接口)|打字|写下|写入|填写|填入)",
+            text,
+        )
+        if match is None:
+            return False
+        # Include the verb when looking for the separator "再", which uses the first verb character.
+        boundary = next(self._voice_boundaries(text[:match.end("verb")]), None)
+        return boundary is None or boundary.start() > match.start("verb")
+
+    def _is_ambiguous_voice_clause(self, text: str) -> bool:
+        # Media parsing chooses one action; two explicit actions or fleet targets are not one command.
+        compact = re.sub(r"\s+", "", text.lower())
+        media = re.findall(r"下一首|下首歌|上一首|上首歌|切歌|暂停|继续播放", compact)
+        if not media:
+            return False
+        target = self._match_fleet_target(compact)
+        other = self._match_fleet_target(compact.replace(target[2], "", 1)) if target else None
+        return len(media) > 1 or (other is not None and other[0] != target[0])
+
+    def handle_voice(
+        self, text: str, active_target: str | None = None, *, require_complete: bool = False,
+    ) -> dict[str, Any]:
+        state = _VoiceParseState(strict=require_complete)
+        cmds = self._parse_voice_commands(text, active_target, state)
+        input_ops = {"input_text", "app_input_text"}
+        if state.rejection:
+            return {"matched": True, "ok": False, "speech": state.rejection}
+        if require_complete and state.unmatched and cmds:
+            # Partial matches must not do anything before another executor sees the full request.
+            result = {"matched": False, "partial": True, "contains_input": any(op in input_ops for _, op, _ in cmds)}
+            if (
+                len(state.unmatched) == 1 and not state.questions
+                and self._LOCAL_MUSIC.fullmatch(self._strip_zh_filler(state.unmatched[0].rstrip(" 。.!！")))
+                and all(target == self._local_computer_id() and op == "open_app" for target, op, _ in cmds)
+            ):
+                result["can_use_home_voice"] = True
+            return result
         if not cmds:
-            rej = self._inspect_literal_rejection(text, active_target)
-            if rej is not None:
-                return {"matched": True, "ok": False, "speech": rej}
+            if require_complete and state.questions:
+                return {"matched": False, "question": True}
+            if require_complete and state.declined and all(
+                self._VOICE_NEGATIVE_PREFIX.match(self._strip_zh_filler(clause)) for clause in state.unmatched
+            ):
+                return {"matched": True, "ok": True, "speech": "好的，没有执行操作。", "spoken": "好的，没有执行操作。"}
             return {"matched": False}
         speeches: list[str] = []
-        all_ok = True
+        spoken: list[str] = []
         results: list[dict[str, Any]] = []
+        all_ok = True
         switch_target: dict[str, str] | None = None
-        for target, op, kwargs in cmds:
+        for attempted, (target, op, kwargs) in enumerate(cmds, start=1):
             try:
                 res = self.execute_action(target, op, **kwargs)
-                ok = bool(res.get("ok", True))
-                all_ok = all_ok and ok
-                speech = str(res.get("speech") or "").strip()
-                if speech:
-                    speeches.append(speech)
+                results.append(res)
+                if res.get("speech"):
+                    speeches.append(str(res["speech"]))
+                if op in input_ops:
+                    spoken.append("已输入文字" if res.get("ok", True) else "输入文字失败，请查看界面")
+                elif res.get("speech"):
+                    spoken.append(str(res["speech"]))
                 if res.get("switch_target"):
                     switch_target = res["switch_target"]
-                results.append(res)
+                if not res.get("ok", True):
+                    all_ok = False
+                    if require_complete:
+                        break
             except DeviceError as exc:
                 all_ok = False
-                speeches.append(exc.speech)
                 results.append({"ok": False, "speech": exc.speech})
-        if len(results) == 1:
-            return {"matched": True, "count": 1, **results[0]}
+                speeches.append(exc.speech)
+                spoken.append("输入文字失败，请查看界面" if op in input_ops else exc.speech)
+                if require_complete:
+                    break
+        if attempted < len(cmds):
+            speeches.append("后续操作没有执行")
+            spoken.append("后续操作没有执行")
         out: dict[str, Any] = {
             "matched": True,
             "ok": all_ok,
-            "count": len(results),
             "speech": "；".join(speeches),
+            "spoken": "；".join(spoken),
+            "count": attempted,
         }
+        if len(results) == 1 and len(cmds) == 1:
+            # The public CLI retains operation-specific fields for a single action.
+            out = {**results[0], **out}
         if switch_target is not None:
             out["switch_target"] = switch_target
         return out
@@ -2912,6 +3525,7 @@ def main(argv: list[str] | None = None) -> int:
     p_voice.add_argument("text", nargs="?", default=None)
     p_voice.add_argument("--active-target", default=None)
     p_voice.add_argument("--text-stdin", action="store_true")
+    p_voice.add_argument("--require-complete", action="store_true")
 
     sub.add_parser("mijia-login", help="Interactive Mi Home QR login for cross-room devices")
 
@@ -2929,7 +3543,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "voice":
             v_text = sys.stdin.read() if args.text_stdin else (args.text or "")
-            print(json.dumps(ctrl.handle_voice(v_text, active_target=args.active_target), ensure_ascii=False))
+            options = {"require_complete": True} if args.require_complete else {}
+            print(json.dumps(ctrl.handle_voice(v_text, active_target=args.active_target, **options), ensure_ascii=False))
             return 0
         if args.cmd == "action":
             try:

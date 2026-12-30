@@ -17,6 +17,7 @@ public final class CodexVoiceClient {
     private var hasPendingPolish = false
     private var activePolishProcess: Process?
     private var activeLogGeneration: UInt64?
+    private var speechLogGeneration: UInt64?
     private var cancelledLogGenerationFloor: UInt64 = 0
     private let scriptPathOverride: String?
 
@@ -102,6 +103,7 @@ public final class CodexVoiceClient {
             askGeneration &+= 1
             hasPendingAsk = false
             activeLogGeneration = nil
+            speechLogGeneration = nil
             let p = activeProcess
             let s = activeSayProcess
             activeProcess = nil
@@ -120,16 +122,20 @@ public final class CodexVoiceClient {
     public func cancelLogWork(through maxGeneration: UInt64) {
         let (proc, sayProc) = stateLock.withLock { () -> (Process?, Process?) in
             cancelledLogGenerationFloor = max(cancelledLogGenerationFloor, maxGeneration)
-            guard let activeLogGen = activeLogGeneration, activeLogGen <= cancelledLogGenerationFloor else {
-                return (nil, nil)
+            var p: Process?
+            var s: Process?
+            if let origin = activeLogGeneration, origin <= cancelledLogGenerationFloor {
+                askGeneration &+= 1
+                hasPendingAsk = false
+                activeLogGeneration = nil
+                p = activeProcess
+                activeProcess = nil
             }
-            askGeneration &+= 1
-            hasPendingAsk = false
-            activeLogGeneration = nil
-            let p = activeProcess
-            let s = activeSayProcess
-            activeProcess = nil
-            activeSayProcess = nil
+            if let origin = speechLogGeneration, origin <= cancelledLogGenerationFloor {
+                s = activeSayProcess
+                activeSayProcess = nil
+                speechLogGeneration = nil
+            }
             return (p, s)
         }
         if let proc, proc.isRunning {
@@ -179,6 +185,7 @@ public final class CodexVoiceClient {
                 self.stateLock.withLock {
                     if self.askGeneration == capturedGen {
                         self.hasPendingAsk = false
+                        self.activeLogGeneration = nil
                     }
                 }
             }
@@ -242,6 +249,7 @@ public final class CodexVoiceClient {
             let home = FileManager.default.homeDirectoryForCurrentUser.path
             env["PATH"] = Self.workerPATH(environment: env, home: home)
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             process.environment = env
 
             let inPipe = Pipe()
@@ -347,50 +355,74 @@ public final class CodexVoiceClient {
         }
     }
 
+    static let speechArguments = ["-v", "Tingting", "-r", "190"]
+
+    static func spokenLine(_ text: String) -> String {
+        let clean = text.replacingOccurrences(of: "[", with: " ").replacingOccurrences(of: "]", with: " ")
+            .replacingOccurrences(of: "\0", with: " ").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return String(clean.prefix(160).unicodeScalars.prefix(480))
+    }
+
+    /// Called only after checking the originating voice session, never for dictation or approval prompts.
+    func speakFeedback(_ speech: String, logGeneration: UInt64? = nil,
+                       launchGate: (@Sendable (@escaping () -> Bool) -> Bool)? = nil) {
+        let gen = stateLock.withLock { askGeneration }
+        speakSummaryIfEnabled(speech, capturedGen: gen, logGeneration: logGeneration, launchGate: launchGate)
+    }
+
     private func speakSummaryIfEnabled(
-        _ speech: String,
-        capturedGen: UInt64,
-        logGeneration: UInt64?,
-        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)?
+        _ speech: String, capturedGen: UInt64, logGeneration: UInt64?,
+        launchGate: (@Sendable (@escaping () -> Bool) -> Bool)?, fallback: Bool = false
     ) {
-        let env = ProcessInfo.processInfo.environment
-        guard env["VIBE_REMOTE_CODEX_TTS"] != "0" else { return }
-        let sayBin = "/usr/bin/say"
-        guard FileManager.default.isExecutableFile(atPath: sayBin) else { return }
-        let singleLine = String(speech.replacingOccurrences(of: "\n", with: " ").prefix(160))
-        guard !singleLine.isEmpty else { return }
+        guard ProcessInfo.processInfo.environment["VIBE_REMOTE_CODEX_TTS"] != "0" else { return }
+        let line = Self.spokenLine(speech)
+        guard !line.isEmpty else { return }
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: sayBin)
-        proc.arguments = [singleLine]
-        proc.terminationHandler = { [weak self] doneProc in
-            self?.stateLock.withLock {
-                if self?.activeSayProcess === doneProc {
-                    self?.activeSayProcess = nil
-                }
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        proc.arguments = fallback ? ["-v", "Meijia", "-r", "190"] : Self.speechArguments
+        let pipe = Pipe()
+        proc.standardInput = pipe
+        proc.standardError = FileHandle.nullDevice
+        // Fill the small pipe before launch so a late cancellation cannot race a write to a dead reader.
+        do {
+            try pipe.fileHandleForWriting.write(contentsOf: Data(line.utf8))
+            try pipe.fileHandleForWriting.close()
+        } catch {
+            NSLog("voice feedback: input unavailable")
+            return
+        }
+        proc.terminationHandler = { [weak self] finished in
+            guard let self else { return }
+            let current = self.stateLock.withLock { () -> Bool in
+                guard self.activeSayProcess === finished else { return false }
+                self.activeSayProcess = nil
+                self.speechLogGeneration = nil
+                return self.askGeneration == capturedGen
+            }
+            guard current else { return }
+            NSLog("voice feedback exit=%d fallback=%d", finished.terminationStatus, fallback ? 1 : 0)
+            if !fallback && finished.terminationReason == .exit && finished.terminationStatus != 0 {
+                self.speakSummaryIfEnabled(line, capturedGen: capturedGen, logGeneration: logGeneration,
+                                           launchGate: launchGate, fallback: true)
             }
         }
         stateLock.withLock {
             guard askGeneration == capturedGen,
                   logGeneration == nil || logGeneration! > cancelledLogGenerationFloor else { return }
+            if fallback && activeSayProcess != nil { return }
             if let prev = activeSayProcess, prev.isRunning { prev.terminate() }
-            if let launchGate {
-                let launched = launchGate {
-                    do {
-                        try proc.run()
-                        return true
-                    } catch {
-                        return false
-                    }
-                }
-                activeSayProcess = launched ? proc : nil
-            } else {
+            speechLogGeneration = logGeneration
+            let launch = { () -> Bool in
                 do {
                     try proc.run()
-                    activeSayProcess = proc
+                    return true
                 } catch {
-                    activeSayProcess = nil
+                    NSLog("voice feedback: cannot start say")
+                    return false
                 }
             }
+            let launched = launchGate?(launch) ?? launch()
+            activeSayProcess = launched ? proc : nil
         }
     }
 
@@ -418,6 +450,7 @@ public final class CodexVoiceClient {
             let home = FileManager.default.homeDirectoryForCurrentUser.path
             env["PATH"] = Self.workerPATH(environment: env, home: home)
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             process.environment = env
 
             let outPipe = Pipe()

@@ -5,6 +5,11 @@ public struct DeviceControlResult: Sendable {
     public let ok: Bool
     public let matched: Bool
     public let speech: String
+    public let spoken: String
+    public let partial: Bool
+    public let containsInput: Bool
+    public let canUseHomeVoice: Bool
+    public let isQuestion: Bool
     public let switchTarget: RemoteControlTarget?
     public let workerFailed: Bool
 
@@ -13,11 +18,21 @@ public struct DeviceControlResult: Sendable {
         matched: Bool,
         speech: String,
         switchTarget: RemoteControlTarget? = nil,
-        workerFailed: Bool = false
+        workerFailed: Bool = false,
+        spoken: String? = nil,
+        partial: Bool = false,
+        containsInput: Bool = false,
+        canUseHomeVoice: Bool = false,
+        isQuestion: Bool = false
     ) {
         self.ok = ok
         self.matched = matched
         self.speech = speech
+        self.spoken = spoken ?? ""
+        self.partial = partial
+        self.containsInput = containsInput
+        self.canUseHomeVoice = canUseHomeVoice
+        self.isQuestion = isQuestion
         self.switchTarget = switchTarget
         self.workerFailed = workerFailed
     }
@@ -176,7 +191,7 @@ public final class DeviceControlClient {
             }
             return
         }
-        var args = ["voice", "--text-stdin"]
+        var args = ["voice", "--text-stdin", "--require-complete"]
         if let activeTarget, !activeTarget.isEmpty, activeTarget != "local" {
             args.append(contentsOf: ["--active-target", activeTarget])
         }
@@ -194,7 +209,13 @@ public final class DeviceControlClient {
             let ok = (data["ok"] as? Bool) ?? false
             let speech = (data["speech"] as? String) ?? ""
             let switchTarget = Self.parseSwitchTarget(from: data)
-            completion(DeviceControlResult(ok: matched && ok, matched: matched, speech: speech, switchTarget: switchTarget))
+            completion(DeviceControlResult(
+                ok: matched && ok, matched: matched, speech: speech, switchTarget: switchTarget,
+                spoken: data["spoken"] as? String, partial: data["partial"] as? Bool ?? false,
+                containsInput: data["contains_input"] as? Bool ?? false,
+                canUseHomeVoice: data["can_use_home_voice"] as? Bool ?? false,
+                isQuestion: data["question"] as? Bool ?? false
+            ))
         }
     }
 
@@ -270,6 +291,7 @@ public final class DeviceControlClient {
             let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
             env["PATH"] = "/opt/homebrew/bin:" + existingPath
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             process.environment = env
 
             let inPipe = stdinData != nil ? Pipe() : nil

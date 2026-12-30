@@ -450,6 +450,668 @@ class HomeDevicesControllerTests(unittest.TestCase):
             self.assertTrue(res_followup["matched"] and res_followup["ok"])
             self.assertEqual(ctrl.state.get("last_display_op", {}).get("op"), "off")
 
+
+    def test_mac_voice_handoff_never_executes_only_the_matched_half(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok("OK"))
+            perform = Mock(return_value={"ok": True, "speech": "已操作"})
+            ctrl.execute_action = perform
+            for phrase in ("打开备忘录然后播放音乐", "打开备忘录，播放音乐", "打开备忘录然后把这句话提炼成三点"):
+                with self.subTest(phrase=phrase):
+                    result = ctrl.handle_voice(phrase, require_complete=True)
+                    self.assertFalse(result["matched"])
+                    self.assertTrue(result["partial"])
+                    self.assertFalse(result["contains_input"])
+                    self.assertEqual(result.get("can_use_home_voice", False), "播放音乐" in phrase)
+                    perform.assert_not_called()
+            for phrase, count in (("本机下一首", 1), ("备用手机 下一首", 1), ("打开备忘录然后打开飞书", 2),
+                                  ("不要打开电视，然后打开备忘录", 1), ("不想打开电视，然后打开备忘录", 1)):
+                with self.subTest(phrase=phrase):
+                    perform.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                    self.assertEqual(perform.call_count, count)
+            self.assertEqual(perform.call_args.args[:2], ("local_mac", "open_app"))
+
+    def test_strict_voice_questions_and_unknown_input_do_not_execute(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in ("请问打开电视是不是很费电", "解释本机下一首的快捷键", "打开飞书可以吗？",
+                           "打开电视，还是打开空调", "打开电视或者关空调", "去未知软件输入付款了吗？",
+                           "本机下一首和 备用手机 上一首", "本机下一首或暂停", "本机和备用手机下一首",
+                           "去未知软件输入：打开电视。别忘了问他付款了吗？",
+                           "去未知软件输入 打开电视。别忘了问他付款了吗？",
+                           "去未知软件输入：你好，然后去备忘录输入：打开电视。",
+                           "去🧰工具输入：你好，然后去备忘录输入：打开电视。",
+                           "打开飞书，然后去未知软件输入：打开电视。别忘了问他付款了吗？"):
+                with self.subTest(phrase=phrase):
+                    reply = ctrl.handle_voice(phrase, require_complete=True)
+                    self.assertFalse(reply.get("ok", False))
+                    ctrl.execute_action.assert_not_called()
+            for text in ("在未知软件输入付款了吗", "打开电视，还是打开空调", "打开电视或者关空调"):
+                self.assertTrue(ctrl.handle_voice(text, require_complete=True)["matched"])
+            ctrl.execute_action.assert_not_called()
+            self.assertTrue(ctrl.handle_voice("设备在线吗", require_complete=True)["ok"])
+            self.assertEqual(ctrl.execute_action.call_args_list, [call("system", "status")])
+
+    def test_strict_voice_compound_does_not_mix_targets_or_drop_instructions(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase, expected in (
+                ("本机下一首，切到 备用手机", [call("local_mac", "next"), call("control_target", "switch", text="android_secondary")]),
+                ("本机下一首，打开飞书", [call("local_mac", "next"), call("local_mac", "open_app", app="Feishu")]),
+                ("不要打开电视，关掉空调", [call("ac_aux", "off")]),
+                ("不要打开电视，切到 备用手机", [call("control_target", "switch", text="android_secondary")]),
+                ("不要打开电视，去备忘录输入：付款了吗？",
+                 [call("local_mac", "app_input_text", app="Notes", text="付款了吗？")]),
+            ):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list, expected)
+            ctrl.execute_action.reset_mock()
+            for phrase, can_use_home_voice in (
+                ("打开备忘录，然后别忘了播放音乐", True),
+                ("打开电视，然后播放音乐", False),
+                ("主力手机 下一首，然后播放音乐", False),
+            ):
+                with self.subTest(phrase=phrase):
+                    reply = ctrl.handle_voice(phrase, require_complete=True)
+                    self.assertFalse(reply["matched"])
+                    self.assertTrue(reply["partial"])
+                    self.assertEqual(reply.get("can_use_home_voice", False), can_use_home_voice)
+                    ctrl.execute_action.assert_not_called()
+
+    def test_voice_declines_scope_and_committed_input_destination(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in (
+                "别把空调关掉", "别在 主力手机 上打开微信", "先别给我关闭电视", "不要播放音乐，",
+                "暂时不要去备忘录输入：打开电视。打开空调", "主力手机别输入：打开电视。关掉空调",
+                "把电视别打开，然后切到备用手机",
+            ):
+                with self.subTest(phrase=phrase):
+                    self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["matched"])
+                    ctrl.execute_action.assert_not_called()
+            self.assertTrue(ctrl.handle_voice("别把电视打开，关掉空调", require_complete=True)["ok"])
+            ctrl.execute_action.assert_called_once_with("ac_aux", "off")
+            for separator in ("，然后", "，", "接着", "。然后"):
+                with self.subTest(separator=separator):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(f"切换到 主力手机{separator}输入：hello", require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list, [
+                        call("control_target", "switch", text="android_primary"), call("android_primary", "input_text", text="hello")
+                    ])
+            ctrl.execute_action.reset_mock(return_value=True)
+            ctrl.execute_action.return_value = {"ok": False, "speech": "未切换"}
+            reply = ctrl.handle_voice("切到主力手机，然后输入：这段不能发送", require_complete=True)
+            self.assertFalse(reply["ok"])
+            self.assertEqual(reply["count"], 1)
+            self.assertIn("后续操作没有执行", reply["spoken"])
+            ctrl.execute_action.assert_called_once_with("control_target", "switch", text="android_primary")
+
+    def test_voice_negation_owns_repeat_marker_across_pauses(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in (
+                "不要再打开电视", "别再打开电视", "不要再给我打开电视", "请别再打开电视",
+                "请别再把电视打开", "不要，再打开电视", "不要、再给我打开电视", "请别再，打开电视",
+                "不要说，再打开电视", "电视别再打开", "不要再关掉空调", "不许再打开电视",
+                "不要再输入：打开电视。再关闭空调",
+            ):
+                for strict in (False, True):
+                    with self.subTest(phrase=phrase, strict=strict):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(phrase, require_complete=strict)
+                        ctrl.execute_action.assert_not_called()
+            for phrase in ("不要打开电视，关掉空调", "别再打开电视，关掉空调",
+                           "请别再把电视打开，然后关掉空调", "不要，再打开电视，关掉空调"):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                    ctrl.execute_action.assert_called_once_with("ac_aux", "off")
+            ctrl.execute_action.reset_mock()
+            self.assertTrue(ctrl.handle_voice("先关闭电视再打开电视", require_complete=True)["ok"])
+            self.assertEqual(ctrl.execute_action.call_args_list, [call("tv", "off"), call("tv", "on")])
+
+    def test_voice_input_without_colon_keeps_later_actions_in_the_body(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for separator in ("然后", "，然后", "再", "；", "！接着", "。然后", "以后再"):
+                with self.subTest(separator=separator):
+                    ctrl.execute_action.reset_mock()
+                    body = "打开电视。再切到 备用手机，然后关闭空调？"
+                    self.assertTrue(ctrl.handle_voice(f"切到主力手机{separator}输入{body}", require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list, [
+                        call("control_target", "switch", text="android_primary"), call("android_primary", "input_text", text=body),
+                    ])
+            for phrase in ("切到未知手机然后输入打开电视", "陌生应用输入打开电视", "切到主力手机然后输入",
+                           "打开电视，然后输入打开空调"):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    result = ctrl.handle_voice(phrase, require_complete=True)
+                    self.assertFalse(result["ok"])
+                    ctrl.execute_action.assert_not_called()
+            ctrl.execute_action.reset_mock()
+            self.assertTrue(ctrl.handle_voice("打开备忘录然后输入别开电视。再关闭空调", require_complete=True)["ok"])
+            ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text", app="Notes", text="别开电视。再关闭空调")
+            ctrl.execute_action.reset_mock()
+            ctrl.handle_voice("打开系统设置里的输入源", require_complete=True)
+            self.assertFalse(any(entry.args[1] in ("input_text", "app_input_text")
+                                 for entry in ctrl.execute_action.call_args_list))
+
+    def test_voice_rejected_prefix_blocks_following_input_and_keeps_valid_body_literal(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for tone in ("，", ":", "：", " "):
+                for target in ("去备忘录", "在主力手机"):
+                    phrase = f"去🧰工具输入{tone}今天开会，然后{target}输入：测试"
+                    with self.subTest(phrase=phrase):
+                        self.assertFalse(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                        ctrl.execute_action.assert_not_called()
+            for phrase in (
+                "打开电视，或者关掉空调，然后去备忘录输入：你好",
+                "打开电视，还是关闭空调，然后在主力手机输入：你好",
+                "下一首或暂停，然后在主力手机输入：你好",
+                "请问打开电视是否合适，然后去备忘录输入：你好",
+                "切到主力手机，然后去备忘录输入：你好",
+                "打开备忘录，然后在电视上输入：不能写到备忘录",
+            ):
+                with self.subTest(phrase=phrase):
+                    self.assertFalse(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                    ctrl.execute_action.assert_not_called()
+            self.assertFalse(ctrl.handle_voice("打开电视，或者关闭空调，然后在主力手机输入：你好")["ok"])
+            ctrl.execute_action.assert_not_called()
+            body = "打开电视，或者关掉空调。然后去其他应用输入：这句也是正文。"
+            self.assertTrue(ctrl.handle_voice("去备忘录输入：" + body, require_complete=True)["ok"])
+            ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text", app="Notes", text=body)
+
+    def test_voice_questions_and_music_fallback_survive_end_punctuation(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in ("请问打开电视还是打开空调更省电？", "解释本机下一首和备用手机上一首的快捷键",
+                           "打开备忘录然后播放音乐？", "请问怎么在备忘录输入：打开电视"):
+                with self.subTest(phrase=phrase):
+                    self.assertEqual(ctrl.handle_voice(phrase, require_complete=True), {"matched": False, "question": True})
+            for punctuation in ("", "。", "！", ".", "!"):
+                with self.subTest(punctuation=punctuation):
+                    result = ctrl.handle_voice("打开备忘录，然后播放音乐" + punctuation, require_complete=True)
+                    self.assertTrue(result["can_use_home_voice"])
+            ctrl.execute_action.assert_not_called()
+
+    def test_first_input_verb_owns_body_even_with_other_device_and_input_words(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for separator in ("：", ":", " ", ""):
+                for connective in ("然后", "，然后", "再"):
+                    with self.subTest(separator=separator, connective=connective):
+                        ctrl.execute_action.reset_mock()
+                        body = "hello，然后在备用手机输入abc。然后打开电视"
+                        utterance = f"切到主力手机{connective}输入{separator}{body}"
+                        self.assertTrue(ctrl.handle_voice(utterance, require_complete=True)["ok"])
+                        self.assertEqual(ctrl.execute_action.call_args_list, [
+                            call("control_target", "switch", text="android_primary"), call("android_primary", "input_text", text=body),
+                        ])
+            for prefix, expected in (
+                ("去备忘录写下：", []),
+                ("打开飞书，然后去备忘录写下：", [call("local_mac", "open_app", app="Feishu")]),
+            ):
+                with self.subTest(prefix=prefix):
+                    ctrl.execute_action.reset_mock()
+                    body = "开电视，然后去微信写下内容，最后在备用手机输入：abc"
+                    self.assertTrue(ctrl.handle_voice(prefix + body, require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     expected + [call("local_mac", "app_input_text", app="Notes", text=body)])
+            ctrl.execute_action.reset_mock()
+            self.assertFalse(ctrl.handle_voice("切到主力手机然后输入：", require_complete=True)["ok"])
+            ctrl.execute_action.assert_not_called()
+
+    def test_voice_input_body_prefixes_and_permission_questions(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for body in ("设备状态：电视已打开", "接口已关闭空调", "源正在打开电视", "框内打开电视", "方式：关闭空调"):
+                for address in ("去备忘录输入", "打开备忘录然后输入"):
+                    with self.subTest(body=body, address=address):
+                        ctrl.execute_action.reset_mock()
+                        self.assertTrue(ctrl.handle_voice(address + body, require_complete=True)["ok"])
+                        ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text", app="Notes", text=body)
+            ctrl.execute_action.reset_mock()
+            for question in (
+                "去备忘录输入行不行？", "切到主力手机然后输入可以吗？", "去备忘录输入你好，还是去微信输入你好？",
+                "去备忘录还是在微信输入：你好", "去备忘录输入你好还是在微信输入你好",
+                "打开飞书，然后切到主力手机再输入能不能？", "陌生软件输入设备状态：打开电视",
+            ):
+                with self.subTest(question=question):
+                    self.assertFalse(ctrl.handle_voice(question, require_complete=True).get("ok", False))
+                    ctrl.execute_action.assert_not_called()
+            body = "行不行？还是去微信输入你好？"
+            self.assertTrue(ctrl.handle_voice("去备忘录输入：" + body, require_complete=True)["ok"])
+            self.assertEqual(ctrl.execute_action.call_args_list, [call("local_mac", "app_input_text", app="Notes", text=body)])
+
+    def test_voice_refusal_only_closes_after_a_complete_action(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for text in ("别再打开电视", "不要再打开电视", "不要做一下再打开电视",
+                         "不要考虑打开电视再关闭空调", "不要说打开电视再关闭空调"):
+                with self.subTest(text=text):
+                    ctrl.handle_voice(text, require_complete=True)
+                    ctrl.execute_action.assert_not_called()
+            for text, expected in (
+                ("不要打开电视再关闭空调", call("ac_aux", "off")),
+                ("不要打开电视再切到主力手机", call("control_target", "switch", text="android_primary")),
+                ("别关掉空调再打开电视", call("tv", "on")),
+                ("不要把电视打开再关闭空调", call("ac_aux", "off")),
+            ):
+                with self.subTest(text=text):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(text, require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list, [expected])
+
+    def test_unresolved_field_never_falls_back_to_a_typing_verb(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for start in ("去备忘录", "在主力手机", "切到主力手机然后", "打开备忘录然后"):
+                for position in ("", "里", "里面", "中", "内", "上"):
+                    for action in ("不要输入你好", "别写入：你好", "请不要再输入", "按回车", "按一下退格键",
+                                   "长按然后粘贴", "插入图片", "输入什么？", "输入什么内容", "写下什么？",
+                                   "输入哪个密码？", "再输入哪一个？", "输入什么字呀", "然后输入什么东西呢？",
+                                   "输入什么比较好？", "输入哪几个字？", "输入什么合适？"):
+                        phrase = start + "输入框" + position + action
+                        with self.subTest(phrase=phrase):
+                            ctrl.execute_action.reset_mock()
+                            ctrl.handle_voice(phrase, require_complete=True)
+                            ctrl.execute_action.assert_not_called()
+            for start in ("在主力手机", "去备忘录", "切到主力手机然后", "打开备忘录然后"):
+                for field_tail in ("选中全部文字", "选中", "选择第一行", "里写着什么？", "里写着哪些字",
+                                   "内打开键盘？", "内打开键盘吗", "里显示着什么？", "内文字是什么？",
+                                   "里打开键盘", "内文字全部选中", "里内容清空",
+                                   "里文字选取第一行", "里内容全部删掉", "内文字按一下退格键",
+                                   "里文本移动到末尾", "内文字撤销重做", "中的文字全部移除",
+                                   "内关闭应用", "内关闭电视", "里关闭软件", "中关闭空调", "里显示着啥？",
+                                   "内打开应用", "里打开空调", "上打开软件",
+                                   "里写着你好，帮我删掉", "里写着你好然后删掉", "里写着你好请清空",
+                                   "里写着你好帮我换成再见", "里印着姓名，选中它", "里写着你好删掉",
+                                   "里显示着电量吗？", "里显示着设备状态吗", "里写着电量？", "里写着前台应用呢",
+                                   "里写着电量，怎么办", "中显示着设备在线，清空", "里面写着你好再按回车",
+                                   "里输入哪一项：第一项吗？", "里输入哪一项：第一项吗", "里输入哪一项：第一项？",
+                                   "里输入哪几项：选前两个呢？", "里输入谁：选我行不行？",
+                                   "里输入哪一项？", "输入哪几项", "里面输入哪一栏", "里输入哪个选项？",
+                                   "中输入哪种信息", "里输入什么型号？", "里应该输入什么？"):
+                    phrase = start + "输入框" + field_tail
+                    with self.subTest(phrase=phrase):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(phrase, require_complete=True)
+                        ctrl.execute_action.assert_not_called()
+            for body in ("如何写好代码：入门指南", "谁是卧底：游戏规则", "什么是测试: 原理和案例"):
+                for start, write in (("去备忘录", call("local_mac", "app_input_text", app="Notes", text=body)),
+                                     ("在主力手机", call("android_primary", "input_text", text=body))):
+                    with self.subTest(phrase=start + body):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(start + "输入框里输入" + body, require_complete=True)
+                        self.assertEqual(ctrl.execute_action.call_args_list, [write])
+            for body in ("框选工具：快捷键", "框选范围：左上角", "框选工具怎么用？", "框架如何选择？",
+                         "框图：输入设备", "框里写着关闭电视", "框外留白", "框格对齐", "框内文字",
+                         "框内文字：这是正文", "框选区域", "框线粗细", "框外边距",
+                         "框里写着你好", "框内文字颜色", "框内字体大小", "框中显示着欢迎回来", "框里印着演示",
+                         "框里写着再见", "框中显示着请稍候"):
+                for start, write in (("去备忘录输入", call("local_mac", "app_input_text", app="Notes", text=body)),
+                                     ("在主力手机输入", call("android_primary", "input_text", text=body))):
+                    with self.subTest(phrase=start + body):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(start + body, require_complete=True)
+                        self.assertEqual(ctrl.execute_action.call_args_list, [write])
+            for body in ("什么？", "哪个密码？", "什么内容", "不要输入你好", "按回车",
+                         "哪一项？", "哪几项", "框里写着什么？", "框选中全部文字", "哪一项：第一项吗？",
+                         "框里写着你好，帮我删掉", "框里显示着电量吗？"):
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("切到主力手机然后输入框里输入：" + body, require_complete=True)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("control_target", "switch", text="android_primary"), call("android_primary", "input_text", text=body)])
+
+    def test_caption_is_a_single_statement_not_an_edit_request_or_status_question(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for prefix, pre, write in (
+                ("在主力手机输入", [], lambda s: call("android_primary", "input_text", text=s)),
+                ("切到主力手机然后输入", [call("control_target", "switch", text="android_primary")],
+                 lambda s: call("android_primary", "input_text", text=s)),
+                ("去备忘录输入", [], lambda s: call("local_mac", "app_input_text", app="Notes", text=s)),
+            ):
+                for body in ("框里写着你好把它删了", "框里写着你好把它改为再见", "框里写着你好将其换为明天",
+                             "框里写着你好\n按回车", "框里写着你好，按回车", "框里写着你好改为再见",
+                             "框里写着你好，改为再见", "框里写着你好删了吧", "框里写着你好，把这些字擦掉",
+                             "框里写着你好，请按回车", "框里写着请按回车，然后全部删掉",
+                             "框里写着你好，先删一行", "框里写着你好，先按空格", "框里写着你好，先切到备用手机",
+                             "框里写着你好先删一行", "框里写着你好先向下滑动",
+                             "框里写着你好，然后把字加粗", "框里写着你好然后将字加粗",
+                             "框里写着你好再把字加粗", "框里写着你好再将字加粗",
+                             "框里写着你好，先帮我把字加粗", "框里写着你好，先将字加粗",
+                             "框里写着你好，再把手册标题加粗", "框里写着你好，再将来访者姓名加粗",
+                             "框里写着你好，然后把手册标题设为斜体", "框里写着你好，将来访者姓名加下划线",
+                             "框里写着你好，先把手册标题居中", "框里写着你好再将来访者姓名标红",
+                             "框里写着你好，再把手册标题加边框", "框里写着你好，再将来访者姓名打码",
+                             "框里写着你好，先把手稿正文分两栏", "框里写着你好，将来宾的姓名隐藏",
+                             "框里写着你好，把手机号码遮住", "框里写着你好，再将来电记录导出",
+                             "框里写着你好，把手环设为红色", "框里写着你好，把手部照片设为封面",
+                             "框里写着你好，把手链变成金色", "框里写着你好，将来年预算设为十万元",
+                             "框里写着你好，把握手的力度调大", "框里写着你好，将来往记录脱敏",
+                             "框里写着你好，将军服照片打码", "框里写着你好，再把手套图片裁成正方形",
+                             "框里写着你好，将来会议的标题加粗", "框里写着你好，把握手照片设为今天",
+                             "框里写着你好，将来访申请改成明天", "框里写着你好，将来信主题设为紧急",
+                             "框里写着你好，把握手照片重命名为未来", "框里写着你好，把握手照片放到今天",
+                             "框里写着你好，把握手照片归档到现在", "框里写着你好，把握力数据归到昨天",
+                             "框里写着你好，先把手变成红色", "框里写着你好，再把手变成红色了",
+                             "框里写着你好，把手变成红色", "框里写着你好再把手变成红色了",
+                             "框里写着你好，并且把手变成红色了", "框里写着你好，然后请把手变成红色了",
+                             "框里写着你好，随后再把手变成红色了", "框里写着你好接下来把手变成红色了",
+                             "框里写着你好之后把手变红了", "框里写着你好先把手变成红色了",
+                             "框里写着你好！顺便把手变蓝了", "框里写着你好，同时把手变成了红色",
+                             "框里写着先把手变成红色", "框里写着先把手变成蓝色了",
+                             "框里写着先把手变红了", "框里写着先把手册标题加粗",
+                             "框里写着这扇门，随后把手变得冰凉再删除",
+                             "框里写着你好，先把手变得更红一点吧", "框里写着你好，先把手变得更大一点",
+                             "框里写着先把手变得更大一点", "框里写着你好，再把手变得更亮一些",
+                             "框里写着你好，随后把手变得很烫一点吧", "框里写着你好，然后把手变得冰凉再大一些",
+                             "框里写着你好，再把手变得亮点儿", "框里写着你好，然后把手变得更大",
+                             "框里写着你好，先把手变得更红", "框里写着先把手变得亮一些",
+                             "框里写着你好，随后把手变得大一号吧", "框里写着你好，把手变得更红一点吧",
+                             "框里写着你好，先把手变得通红", "框里写着先把手变得通红",
+                             "框里写着你好，再把手变得亮一点啊", "框里写着你好，然后把手变得大一圈哦",
+                             "框里写着你好，然后把手变得红一点就可以", "框里写着你好，然后把手变得更红一点就行了",
+                             "框里写着你好，随后把手变得亮一点再保存", "框里写着你好，然后把手变得红一点再提交",
+                             "框里写着你好，随后把手变得更亮了再保存", "框里写着你好，先把手变得更红就好了",
+                             "框里写着你好，先把手变得红一点可以了", "框里写着你好，然后把手变得大一点保存到相册",
+                             "框里写着这扇门，先把手变得更亮了，然后保存", "框里写着这扇门，先把手变得更亮了随后提交",
+                             "框里写着这扇门，先把手变得更亮了，再保存", "框里写着这扇门，先把手变得更亮了然后保存到相册",
+                             "框里写着这扇门，先把手变得更亮了，随后提交", "框里写着这扇门，先把手变得更亮了再保存",
+                             "框里写着这扇门，先把手变得更亮了，最后应用到全部", "框里写着这扇门，先把手变得更亮了然后应用到全部",
+                             "框里写着你好，随后把手变得红一点呀", "框里写着你好，随后把手变得更红一点就行了呀",
+                             "框里写着这扇门，先把手变得更亮了，然后马上保存", "框里写着这扇门，先把手变得更亮了，然后立刻提交",
+                             "框里写着这扇门，先把手变得更亮了，然后请你保存", "框里写着这扇门，先把手变得更亮了，然后马上应用到全部",
+                             "框里写着这扇门，先把手变得更亮了，然后请你应用到全部", "框里写着你好，接着请你立即保存到相册",
+                             "框里写着你好，再把手变得稍微有点透明", "框里写着你好，再把手变得一点点红",
+                             "框里写着你好，请你马上提交表单", "框里写着你好，接着赶快保存一下",
+                             "框里写着表单，提交日期为明天按空格键", "框里写着表单，提交日期为明天把标题加粗",
+                             "框里写着表单，保存路径为桌面按空格", "框里写着表单，应用到了全部按空格",
+                             "框里写着表单，保存到了相册按空格", "框里写着表单，提交到了服务器按空格",
+                             "框里写着你好，然后马上把手变得一点点红", "框里写着你好，然后立刻把手变得稍微有点透明",
+                             "框里写着你好，然后马上把手变得通红", "框里写着你好，马上应用到全部",
+                             "框里写着表单，保存路径为桌面点返回", "框里写着表单，提交时间是下午三点直接导出",
+                             "框里写着表单，提交日期为明天下午按空格", "框里写着状态，保存进度为百分之八十按空格",
+                             "框里写着表单，保存路径为桌面/项目按空格", "框里写着设置，应用到了全部文档按空格",
+                             "框里写着表单，保存路径为桌面/项目/资料把标题加粗", "框里写着状态，保存进度为百分之八十提交",
+                             "框里写着这扇门，随后就马上把手变得通红", "框里写着这扇门，随后就立刻把手变得冰凉",
+                             "框里写着你好，就把手变得透明按空格键", "框里写着你好，随后就把手变得透明按空格键",
+                             "框里写着你好，随后就把手变得冰凉按空格", "框里写着你好，就把手变得有点烫敲回车",
+                             "框里写着你好，随后就把手变得冰凉把标题加粗", "框里写着你好，就把手变得透明按空格键了",
+                             "框里写着你好，随后就把手变得透明按两下空格键了", "框里写着你好，随后就把手变得透明按住空格键了",
+                             "框里写着你好，随后就把手变得透明按三次回车了", "框里写着你好，随后就把手变得透明敲两下退格键了",
+                             "框里写着你好，随后就把手变得透明长按空格键了", "框里写着你好，随后就把手变得透明按住返回键了",
+                             "框里写着你好，随后就把手变得透明按键盘上的A键了", "框里写着你好，随后就把手变得透明按键盘上的F1键了",
+                             "框里写着你好，随后就把手变得透明按键盘上那个空格键了", "框里写着你好，随后就把手变得透明敲键盘上的A键了",
+                             "框里写着你好，随后就把手变得透明按住键盘左边的功能键了",
+                             "框里写着智能门锁，随后就把手变得一按键盘就亮了按键盘上的A键了",
+                             "框里写着智能门锁，随后就把手变得一敲键盘就会亮了按住空格键了",
+                             "框里写着智能门锁，随后就把手变得一按键盘就按两下回车了",
+                             "框里写着你好然后向下滑动", "框里写着你好，同时关闭电视", "框里写着你好并且打开日历",
+                             "框里写着你好，先往上滚动", "框里写着你好顺便切换到备用手机", "框里写着你好，先把音量调大",
+                             "框里写着你好，先按一下空格键", "框里写着你好，麻烦先删除文字",
+                             "框里显示着电量是否充足", "框里显示着电量是否充足？", "框里显示着电量是不是满了",
+                             "框里显示着当前应用是否正确", "框里写着前台应用是不是微信？"):
+                    with self.subTest(phrase=prefix + body):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(prefix + body, require_complete=True)
+                        ctrl.execute_action.assert_not_called()
+                for body in ("框里写着你好，世界", "框里写着你好！世界", "框里写着你好, world!", "框里写着请按回车",
+                             "框里写着请按下回车键", "框里写着请稍候", "框里写着关闭电视",
+                             "框里写着你好，将来见", "框里写着这次没成功，再把握一次机会",
+                             "框里写着继续努力再把握机会", "框里写着这次见面，再将来相聚",
+                             "框里写着这扇门，把手坏了", "框里写着历史人物，将军凯旋",
+                             "框里写着这扇门，把手变成红色了", "框里写着历史人物，将军调整了战术",
+                             "框里写着努力学习，把握变化的机会", "框里写着理想，将来变成现实",
+                             "框里写着你好，把握手中的机会", "框里写着你好，把握手里的机会",
+                             "框里写着你好，将来往更高处走", "框里写着日记，将来会更好",
+                             "框里写着这扇门，把手松了", "框里写着历史人物，将军回来了",
+                             "框里写着你好，将来见面", "框里写着历史人物，将军上马",
+                             "框里写着这扇门，把手脏了", "框里写着努力学习，把握机会吧",
+                             "框里写着继续努力，把握好每一次机会", "框里写着继续努力，把握手中的每一次机会",
+                             "框里写着此刻，把握当下！", "框里写着这扇门，把手已经变成了蓝色",
+                             "框里写着这扇门，把手变红了", "框里写着这扇门，把手变蓝了",
+                             "框里写着继续努力，把握每一次学习机会", "框里写着继续努力，再把握一次实践机会",
+                             "框里写着这扇门！把手变红了", "框里写着继续努力，再把握每一次交流机会",
+                             "框里写着这扇门，随后把手变得冰凉", "框里写着这扇门，然后把手变得很烫了",
+                             "框里写着先把握机会", "框里写着先生您好", "框里写着先进技术",
+                             "框里写着这扇门，随后把手变得温暖了", "框里写着这扇门，然后把手变得十分光滑",
+                             "框里写着这扇门，随后把手变得更凉了", "框里写着这扇门，随后把手变得很松了",
+                             "框里写着这扇门，随后把手变得又冷又硬", "框里写着这扇门，随后把手变得冰凉刺骨",
+                             "框里写着这扇门，随后把手变得越来越凉", "框里写着这扇门，随后把手变得越来越粗糙",
+                             "框里写着这扇门，随后把手变得有点烫", "框里写着这扇门，随后把手变得有些湿滑",
+                             "框里写着这扇门，随后把手变得更亮了一些",
+                             "框里写着这扇门，先把手变得很烫了，然后把手变得冰凉", "框里写着这扇门，先把手变得更亮了",
+                             "框里写着这扇门，先把手变得更亮了一点", "框里写着这扇门，随后把手变得凉一点了",
+                             "框里写着这扇门，随后把手变得有一点湿滑", "框里写着这扇门先把手变得很烫了",
+                             "框里写着这扇门，随后把手变得一点点发烫", "框里写着这扇门，随后把手变得稍微有点烫了",
+                             "框里写着这扇门，随后把手变得更亮了一些呀", "框里写着这扇门，随后把手变得更亮了啊",
+                             "框里写着这扇门，随后把手变得略微有些凉了", "框里写着这扇门，随后把手变得有点儿暖了",
+                             "框里写着状态，保存成功", "框里写着状态，提交完成",
+                             "框里写着表单，提交日期为明天", "框里写着状态，保存失败了哦",
+                             "框里写着设置，应用到了全部", "框里写着表单，提交时间是下午三点",
+                             "框里写着状态，保存成功啦", "框里写着这扇门，再把手变得更亮了",
+                             "框里写着状态，现在保存成功了", "框里写着状态，现在提交完成了",
+                             "框里写着我，你，他", "框里写着慢，快", "框里写着称呼，您",
+                             "框里写着表单，保存路径为桌面", "框里写着设置，保存到了相册",
+                             "框里写着设置，提交到了服务器", "框里写着表单，提交日期为下周一",
+                             "框里写着表单，提交时间是明天下午三点半", "框里写着表单，提交日期为十二月三十一日",
+                             "框里写着表单，提交日期为明天下午", "框里写着状态，保存进度为百分之八十",
+                             "框里写着表单，保存路径为桌面/项目", "框里写着设置，应用到了全部文档",
+                             "框里写着表单，保存路径为桌面/项目/资料", "框里写着表单，提交日期为下周一上午",
+                             "框里写着这扇门，随后就把手变得冰凉", "框里写着这扇门，随后就把手变得有点烫",
+                             "框里写着这扇门，随后就把手变得越来越凉", "框里写着这扇门，随后就把手变得又冷又硬",
+                             "框里写着这扇门，随后就把手变得更亮了", "框里写着这扇门，随后就把手变得很烫了",
+                             "框里写着这扇门，随后就把手变得有点点烫", "框里写着这扇门，随后就把手变得稍稍有点烫",
+                             "框里写着这扇门，随后就把手变得冰凉哈", "框里写着这扇门，随后就把手变得略微有些湿滑呀",
+                             "框里写着这扇门，随后就把手变得像按键一样光滑了", "框里写着这扇门，随后就把手变得像按钮一样光滑了",
+                             "框里写着智能门锁，随后就把手变得一按键盘就亮了", "框里写着智能门锁，随后就把手变得一敲键盘就会亮了"):
+                    with self.subTest(phrase=prefix + body):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(prefix + body, require_complete=True)
+                        self.assertEqual(ctrl.execute_action.call_args_list, pre + [write(body)])
+                for body in ("框里写着你好把它删了", "框里写着你好\n按回车", "框里显示着电量是否充足",
+                             "框里写着你好，把手环设为红色", "框里写着你好，将来年预算设为十万元",
+                             "框里写着你好，把握手照片重命名为未来", "框里写着你好，先把手变成红色",
+                             "框里写着你好，并且把手变成红色了", "框里写着你好，然后请把手变成红色了",
+                             "框里写着先把手变成红色", "框里写着先把手册标题加粗",
+                             "框里写着你好，先把手变得更红一点吧", "框里写着你好，先把手变得更大一点",
+                             "框里写着你好，先按空格", "框里写着你好然后向下滑动", "框里写着你好，同时关闭电视",
+                             "框里写着你好，然后把字加粗", "框里写着你好然后将字加粗",
+                             "框里写着你好再把字加粗", "框里写着你好再将字加粗"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(prefix + "：" + body, require_complete=True)
+                    self.assertEqual(ctrl.execute_action.call_args_list, pre + [write(body)])
+
+    def test_field_is_indivisible_before_a_writer_and_a_target(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for start, target in (("在主力手机", "android_primary"), ("打开备忘录然后", "Notes"), ("去备忘录", "Notes")):
+                for bridge in ("", "里", "里再", "再", "然后", "，然后", "中", "里面"):
+                    for body in ("", "可以吗？", "明天去备用手机输入：测试"):
+                        phrase = start + "输入框" + bridge + "输入：" + body
+                        with self.subTest(phrase=phrase):
+                            ctrl.execute_action.reset_mock()
+                            ctrl.handle_voice(phrase, require_complete=True)
+                            write = (call("android_primary", "input_text", text=body) if target == "android_primary" else
+                                     call("local_mac", "app_input_text", app=target, text=body))
+                            self.assertEqual(ctrl.execute_action.call_args_list, [write] if body else [])
+            for start, app in (("去备忘录", "Notes"), ("打开备忘录然后", "Notes"), ("在微信", "WeChat")):
+                for verb in ("写下", "填入", "写入", "打字", "发送"):
+                    phrase = start + "输入框" + verb + "：你好"
+                    with self.subTest(phrase=phrase):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(phrase, require_complete=True)
+                        self.assertEqual(ctrl.execute_action.call_args_list,
+                                         [call("local_mac", "app_input_text", app=app, text="你好")])
+            for start in ("在主力手机", "去备忘录", "切到主力手机然后"):
+                for noun in ("输入法的快捷键是什么？", "输入框的内容是什么？", "输入设备的型号是什么？",
+                             "输入源的名称是什么", "输入方式的区别在哪？", "输入接口的速度如何？",
+                             "输入框打开电视", "输入框里粘贴：你好", "输入框再输入：",
+                             "输入框里可以输入吗？", "输入框中点击：你好", "输入框里点按下一步"):
+                    with self.subTest(phrase=start + noun):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(start + noun, require_complete=True)
+                        ctrl.execute_action.assert_not_called()
+
+    def test_short_refusal_with_room_and_fleet_aliases(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for name in ("客厅空调", "书房空调", "全部空调", "所有空调", "主力手机屏幕", "副屏"):
+                for verb in ("开", "关"):
+                    for end in ("", "时", "的时候呢"):
+                        with self.subTest(name=name, verb=verb, end=end):
+                            ctrl.execute_action.reset_mock()
+                            ctrl.handle_voice("不要" + verb + name + end + "再打开电视", require_complete=True)
+                            self.assertEqual(ctrl.execute_action.call_args_list, [] if end else [call("tv", "on")])
+
+    def test_remote_field_scope_and_noun_boundaries(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for start, expected in (
+                ("在主力手机", []),
+                ("切到主力手机然后", [call("control_target", "switch", text="android_primary")]),
+            ):
+                for body in ("可以吗？", "输入法怎么切换？", "今天天气如何？", "甲，然后在备用手机输入：乙"):
+                    with self.subTest(start=start, body=body):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(start + "输入框输入：" + body, require_complete=True)
+                        self.assertEqual(ctrl.execute_action.call_args_list,
+                                         expected + [call("android_primary", "input_text", text=body)])
+            for phrase in ("在主力手机输入法好用吗？", "切到主力手机然后输入法切换不了怎么办",
+                           "去备忘录输入法的设置在哪？", "在主力手机输入框输入："):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=True)
+                    ctrl.execute_action.assert_not_called()
+            for body in ("法律常识是什么？", "方式：如何关闭电视？", "法律怎么规定的？",
+                         "法国在哪里？", "设备状态：电视已打开", "设备清单怎么做？"):
+                with self.subTest(body=body):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("去备忘录输入" + body, require_complete=True)
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call("local_mac", "app_input_text", app="Notes", text=body)])
+
+    def test_refused_device_alias_and_conditional_source(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in ("不要打开电视的时候呢，电视切换输入源", "不要打开电视时啊，然后电视切换输入源",
+                           "不要打开电视的时候呀，再电视切换输入源", "别打开电视时吧，再关空调"):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=True)
+                    ctrl.execute_action.assert_not_called()
+            for name in ("客厅空调", "书房空调", "全部空调", "所有空调", "主力手机屏幕", "副屏"):
+                with self.subTest(name=name):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("不要关闭" + name + "再打开电视", require_complete=True)
+                    self.assertEqual(ctrl.execute_action.call_args_list, [call("tv", "on")])
+            for end in ("。", ".", "!", "！"):
+                with self.subTest(end=end):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("关闭空调，然后电视切换输入源" + end, require_complete=True)
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call("ac_aux", "off"), call("tv", "source")])
+
+    def test_input_nouns_and_fields_are_not_the_typing_verb(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for target in ("去备忘录", "切到主力手机然后", "在主力手机"):
+                for noun in ("输入法", "输入框", "输入源", "输入设备", "输入方式", "输入接口"):
+                    ctrl.execute_action.reset_mock()
+                    text = target + noun + "怎么切换？"
+                    with self.subTest(text=text):
+                        ctrl.handle_voice(text, require_complete=True)
+                        ctrl.execute_action.assert_not_called()
+            ctrl.execute_action.reset_mock()
+            ctrl.handle_voice("去备忘录输入法律常识", require_complete=True)
+            self.assertEqual(ctrl.execute_action.call_args_list,
+                             [call("local_mac", "app_input_text", app="Notes", text="法律常识")])
+            for body in ("行不行？", "电视切换输入源，然后关空调", "输入法怎么切换？"):
+                for phrase in ("去备忘录输入框输入：", "去备忘录输入："):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(phrase + body, require_complete=True)["ok"])
+                    self.assertEqual(ctrl.execute_action.call_args_list,
+                                     [call("local_mac", "app_input_text", app="Notes", text=body)])
+
+    def test_tv_source_in_commands_and_unfinished_negative_conditions(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase in ("不要打开电视时再关闭空调", "别关掉空调的时候再打开电视",
+                           "不要打开电视时，再关闭空调", "不要打开电视前再切到主力手机",
+                           "不要把电视打开一半再关闭空调", "别切到主力手机的时候再打开电视"):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=True)
+                    ctrl.execute_action.assert_not_called()
+            ctrl.execute_action.reset_mock()
+            ctrl.handle_voice("不要播放音乐再关闭空调", require_complete=True)
+            self.assertEqual(ctrl.execute_action.call_args_list, [call("ac_aux", "off")])
+            for command in ("电视切换输入源", "切换电视输入源", "电视切换到输入源"):
+                for phrase, expected in (
+                    (command, [call("tv", "source")]),
+                    (command + "，然后关闭空调", [call("tv", "source"), call("ac_aux", "off")]),
+                    ("关闭空调，然后" + command, [call("ac_aux", "off"), call("tv", "source")]),
+                ):
+                    with self.subTest(phrase=phrase):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(phrase, require_complete=True)
+                        self.assertEqual(ctrl.execute_action.call_args_list, expected)
+
+    def test_voice_input_feedback_keeps_private_text_out_of_speech(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok("OK"))
+            text = "付款了吗？"
+            ctrl.execute_action = Mock(return_value={"ok": True, "speech": "已写入：" + text})
+            res = ctrl.handle_voice("去备忘录输入：" + text, require_complete=True)
+            self.assertTrue(res["ok"])
+            self.assertIn(text, res["speech"])
+            self.assertNotIn(text, res["spoken"])
+            ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text", app="Notes", text=text)
+
     def test_cross_app_voice_input_parsing_and_negatives(self):
         with tempfile.TemporaryDirectory() as td:
             ctrl = self._make_controller(Path(td), lambda _a, **_k: _ok("OK"))

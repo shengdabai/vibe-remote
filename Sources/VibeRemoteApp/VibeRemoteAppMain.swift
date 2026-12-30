@@ -110,7 +110,6 @@ public final class VibeRemoteAppDelegate: NSObject,
 
         startNativeHIDMonitorIfQualified()
         startBLEManagerIfATVVLockAvailable()
-        asrClient.warmup()
         logEvent("startup tier=\(policy.qualificationTier.rawValue) workMode=\(policy.workMode.rawValue) aiBackend=\(shouldUseCodexAsDefaultAI ? "codex" : "homevoice") homeVoice=\(policy.homeVoiceAvailable) ax=\(policy.accessibilityTrusted)")
 
         focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -757,7 +756,7 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
     }
 
-    private func applyEffects(_ effects: [PolicyEffect], logGeneration: UInt64? = nil) {
+    private func applyEffects(_ effects: [PolicyEffect], logGeneration: UInt64? = nil, explicitCodexPrompt: String? = nil) {
         var latestToast: String?
         var shouldUpdateHUD = false
         var suppressedOptimisticToastPrefix: String?
@@ -770,7 +769,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             clearLogSourceHoldState()
             return false
         }
-        func runLogGated(_ body: () -> Void) -> Bool {
+        @Sendable func runLogGated(_ body: () -> Void) -> Bool {
             guard let logGeneration else {
                 body()
                 return true
@@ -796,7 +795,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 monitor.performIfActive(expectedGeneration: logGeneration, write)
             }
         }
-        func isLogResultStillValid() -> Bool {
+        @Sendable func isLogResultStillValid() -> Bool {
             guard let logGeneration else { return true }
             return self.policy.qualificationTier == .logCompatibility && self.logMonitor.isActive(generation: logGeneration)
         }
@@ -1142,12 +1141,13 @@ public final class VibeRemoteAppDelegate: NSObject,
                 }
             case .homeVoiceAsk(let text):
                 guard logStillActive() else { break }
+                let codexPrompt = explicitCodexPrompt ?? VoiceRoute.explicitCodexPrompt(text)
                 if !remoteVoiceRequests.isEmpty || codexVoice.hasActiveWork {
                     latestToast = "已有语音指令在处理 · \(policy.voiceStopHint)"
                     shouldUpdateHUD = true
                     break
                 }
-                if policy.activeControlTarget == .localMac,
+                if codexPrompt == nil, policy.activeControlTarget == .localMac,
                    let dictateText = ActionPolicyEngine.extractDictateCommand(from: text) {
                     let sanitized = TextSanitizer.sanitizeForDesktopComposer(dictateText, allowMultiline: true)
                     var outcome: DraftInsertionOutcome = .failed
@@ -1183,7 +1183,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                     latestToast = "正在匹配语音指令 · \(policy.voiceStopHint)"
                     shouldUpdateHUD = true
                 }) else { break }
-                deviceControl.tryVoiceCommand(text, activeTarget: policy.activeControlTarget.id, logGeneration: logGeneration, launchGate: voiceLaunchGate) { [weak self] devRes in
+                let handleDevice: @Sendable (DeviceControlResult) -> Void = { [weak self] devRes in
                     guard let self else { return }
                     var handedOff = false
                     defer {
@@ -1199,10 +1199,14 @@ public final class VibeRemoteAppDelegate: NSObject,
                         }
                         return
                     }
+                    let speak: (String) -> Void = { message in
+                        self.codexVoice.speakFeedback(message, logGeneration: logGeneration, launchGate: voiceLaunchGate)
+                    }
                     if devRes.workerFailed {
                         self.lastVoiceEvent = "device_voice:error"
                         self.logEvent("deviceVoice workerFailed len=\(devRes.speech.count)")
                         if case .approval = self.policy.overlay { return }
+                        speak("设备控制器没有返回结果，请检查设备状态。")
                         let msg = devRes.speech.isEmpty ? "⚠️ 设备控制器异常" : "⚠️ \(devRes.speech)"
                         self.hud.refresh(policy: self.policy, toast: msg)
                         self.rebuildMenu()
@@ -1217,16 +1221,44 @@ public final class VibeRemoteAppDelegate: NSObject,
                                 switchEffects = self.policy.setControlTarget(nextTarget).effects
                             }) else { return }
                             self.applyEffects(switchEffects, logGeneration: logGeneration)
+                            if self.policy.overlay == .none && self.policy.activeControlTarget == nextTarget {
+                                let switched = "已切换到" + nextTarget.displayName
+                                speak(devRes.ok ? switched : switched + "，其他操作未全部完成。")
+                            }
                             self.rebuildMenu()
                             return
                         }
                         if case .approval = self.policy.overlay { return }
+                        speak(devRes.spoken.isEmpty ? (devRes.ok ? "设备已响应。" : "设备操作失败，请查看界面。") : devRes.spoken)
                         let msg = devRes.ok ? devRes.speech : "⚠️ \(devRes.speech)"
                         self.hud.refresh(policy: self.policy, toast: msg)
                         self.rebuildMenu()
                         return
                     }
-                    guard let aiPrompt = ActionPolicyEngine.resolveUnmatchedVoiceAIFallback(
+                    if codexPrompt == nil && !devRes.isQuestion && (devRes.containsInput || VoiceRoute.hasTargetedLiteralInput(text)) {
+                        let message = "没有执行，请先单独说要在哪个应用输入。"
+                        speak(message)
+                        self.hud.refresh(policy: self.policy, toast: message)
+                        self.rebuildMenu()
+                        return
+                    }
+                    if codexPrompt == nil && !devRes.isQuestion && VoiceRoute.declinesAction(text) {
+                        let message = "好的，没有执行操作。"
+                        speak(message)
+                        self.hud.refresh(policy: self.policy, toast: message)
+                        self.rebuildMenu()
+                        return
+                    }
+                    let target = self.policy.activeControlTarget
+                    let canHandToHome = target == .localMac && devRes.canUseHomeVoice && VoiceRoute.beforeDevice(text, target: target)
+                    if devRes.partial && !canHandToHome {
+                        let message = "这几个操作需要分开说，请先说第一条。本次没有执行。"
+                        speak(message)
+                        self.hud.refresh(policy: self.policy, toast: message)
+                        self.rebuildMenu()
+                        return
+                    }
+                    guard let aiPrompt = codexPrompt ?? ActionPolicyEngine.resolveUnmatchedVoiceAIFallback(
                         text: text,
                         activeTarget: self.policy.activeControlTarget
                     ) else {
@@ -1234,6 +1266,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                         self.logEvent("deviceVoice unmatchedRemote target=\(self.policy.activeControlTarget.id)")
                         if case .approval = self.policy.overlay { return }
                         let targetLabel = self.policy.activeControlTarget.displayName
+                        speak("没有匹配到" + targetLabel + "的指令。")
                         self.hud.refresh(
                             policy: self.policy,
                             toast: "⚠️ 未匹配 \(targetLabel) 指令（打字请说「输入：内容」，问AI请加「问Codex：」，长按 Back 回本机）"
@@ -1241,24 +1274,30 @@ public final class VibeRemoteAppDelegate: NSObject,
                         self.rebuildMenu()
                         return
                     }
-                    if self.shouldUseCodexAsDefaultAI {
+                    let localTools = target == .localMac &&
+                        (canHandToHome || VoiceRoute.isCodexTask(aiPrompt) || VoiceRoute.usesLocalTools(aiPrompt, target: target))
+                    let outputQuery = target == .localMac && VoiceRoute.isOutputQuery(aiPrompt)
+                    let question = devRes.isQuestion || (!VoiceRoute.isCodexTask(aiPrompt) && VoiceRoute.isQuestion(aiPrompt))
+                    if codexPrompt != nil || (!outputQuery && (question || (self.shouldUseCodexAsDefaultAI && !localTools))) {
                         if case .approval = self.policy.overlay { return }
                         guard self.codexVoice.isAvailable else {
+                            speak("本机问答服务不可用。")
                             self.hud.refresh(policy: self.policy, toast: "⚠️ 本机 Codex 不可用，本次指令未转交其他服务")
                             self.rebuildMenu()
                             return
                         }
                         self.hud.refresh(policy: self.policy, toast: "🤖 Codex 处理中：\(String(aiPrompt.prefix(36)))")
                         handedOff = true
-                        self.codexVoice.ask(text: aiPrompt, audible: true, logGeneration: logGeneration, launchGate: voiceLaunchGate) { [weak self] ok, speech in
+                        self.codexVoice.ask(text: aiPrompt, audible: false, logGeneration: logGeneration, launchGate: voiceLaunchGate) { [weak self] ok, speech in
                             guard let self else { return }
                             self.finishRemoteVoice(voiceID)
                             guard self.policy.targetGeneration == capturedGen, self.policy.armed,
                                   self.policy.workMode != .codingOnly, isLogResultStillValid() else { return }
                             self.lastVoiceEvent = "codex:\(ok ? "ok" : "fail")"
-                            self.logEvent("codexVoice ok=\(ok) speech=\(String(speech.prefix(60)))")
+                            self.logEvent("codexVoice ok=\(ok) speechLen=\(speech.count)")
                             if case .approval = self.policy.overlay { return }
                             let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
+                            speak(ok && !trimmed.isEmpty ? trimmed : "本机问答暂时没有返回有效答复。")
                             if !trimmed.isEmpty {
                                 let shown = String(trimmed.prefix(120))
                                 self.hud.refresh(policy: self.policy, toast: (ok ? "🤖 " : "⚠️ ") + shown)
@@ -1269,36 +1308,38 @@ public final class VibeRemoteAppDelegate: NSObject,
                         }
                         return
                     }
-                    guard self.policy.homeVoiceAvailable else {
-                        if case .approval = self.policy.overlay { return }
-                        self.hud.refresh(policy: self.policy, toast: "未匹配设备指令：\(String(aiPrompt.prefix(40)))")
+                    if case .approval = self.policy.overlay { return }
+                    guard self.homeVoice.isSocketPresentAndOwned() else {
+                        let reason = "家庭语音助理未连接，本次没有执行。"
+                        speak(reason)
+                        self.hud.refresh(policy: self.policy, toast: reason)
                         self.rebuildMenu()
                         return
                     }
                     handedOff = true
-                    self.homeVoice.ask(text: aiPrompt, audible: true, delivery: delivery, logGeneration: logGeneration, writeGate: voiceWriteGate) { [weak self] ok, speech in
+                    self.homeVoice.askWithFeedback(text: aiPrompt, audible: false, delivery: delivery, logGeneration: logGeneration, writeGate: voiceWriteGate) { [weak self] ok, speech, silent in
                         guard let self else { return }
                         self.finishRemoteVoice(voiceID)
                         guard self.policy.targetGeneration == capturedGen, self.policy.armed,
                               self.policy.workMode != .codingOnly, isLogResultStillValid() else { return }
                         self.lastVoiceEvent = "home_voice:\(ok ? "ok" : "fail")"
-                        self.logEvent("homeVoiceAsk ok=\(ok) speech=\(String(speech.prefix(60)))")
+                        self.logEvent("homeVoiceAsk ok=\(ok) speechLen=\(speech.count)")
                         if case .approval = self.policy.overlay { return }
                         guard self.policy.workMode != .codingOnly else { return }
                         let trimmed = speech.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            let shown: String
-                            if !ok && trimmed.contains("这次请求没有完成") {
-                                shown = "未匹配本地设备指令；家庭语音 AI 需终端检查 CLI/授权"
-                            } else {
-                                shown = String(trimmed.prefix(120))
-                            }
-                            self.hud.refresh(policy: self.policy, toast: (ok ? "🏠 " : "⚠️ ") + shown)
-                        } else if !ok {
-                            self.hud.refresh(policy: self.policy, toast: "⚠️ 家庭语音助理执行失败")
-                        }
+                        let message = trimmed.isEmpty ?
+                            (silent ? "已收到家庭语音状态。" : "没有收到操作回执，请先查看执行状态。") : trimmed
+                        if !silent { speak(message) }
+                        self.hud.refresh(policy: self.policy, toast: (ok ? "🏠 " : "⚠️ ") + String(message.prefix(120)))
                         self.rebuildMenu()
                     }
+                }
+                if codexPrompt != nil || (policy.activeControlTarget == .localMac && VoiceRoute.isCodexTask(text)) {
+                    handleDevice(DeviceControlResult(ok: false, matched: false, speech: ""))
+                } else {
+                    deviceControl.tryVoiceCommand(text, activeTarget: policy.activeControlTarget.id,
+                                                  logGeneration: logGeneration, launchGate: voiceLaunchGate,
+                                                  completion: handleDevice)
                 }
             case .homeVoiceStandDown:
                 guard logStillActive() else { break }
@@ -1394,7 +1435,6 @@ public final class VibeRemoteAppDelegate: NSObject,
 
     public func bluetoothDidReceiveCapabilities(_ caps: ATVVCapabilities, fingerprint: DeviceFingerprint) {
         statusText = "ATVV v\(caps.versionString) 就绪"
-        asrClient.warmup()
         logEvent("ATVV capabilities ready version=\(caps.versionString)")
         rebuildMenu()
     }
@@ -1464,7 +1504,8 @@ public final class VibeRemoteAppDelegate: NSObject,
         }
         hud.refresh(policy: policy, toast: transcribing)
         rebuildMenu()
-        asrClient.transcribe(pcm16Samples: pcm16Samples, sampleRate: sampleRate) { [weak self] resp in
+        let hints = session.destination == .homeVoice ? VoiceRoute.commandHotwords : nil
+        asrClient.transcribe(pcm16Samples: pcm16Samples, sampleRate: sampleRate, hotwords: hints) { [weak self] resp in
             guard let self else { return }
             self.syncForegroundTarget()
             guard self.policy.pendingTranscriptionSessions[session.sessionID] != nil else {
@@ -1481,6 +1522,7 @@ public final class VibeRemoteAppDelegate: NSObject,
                 ) ? ActionPolicyEngine.extractDictateCommand(from: text) : nil
                 let shouldTryDeviceFirst = (
                     localDirectDictation == nil &&
+                    VoiceRoute.explicitCodexPrompt(text) == nil &&
                     session.destination == .codingDraft &&
                     !self.policy.tuiArrowMode &&
                     self.policy.workMode != .codingOnly &&
@@ -1530,6 +1572,16 @@ public final class VibeRemoteAppDelegate: NSObject,
                             self.rebuildMenu()
                             return
                         }
+                        if devRes.partial || VoiceRoute.hasTargetedLiteralInput(probeText) {
+                            self.injector.unpinElement(forKey: session.sessionID)
+                            self.policy.consumeVoiceSessionSilently(sessionID: session.sessionID)
+                            let message = devRes.containsInput || VoiceRoute.hasTargetedLiteralInput(probeText)
+                                ? "没有执行，请先单独说要在哪个应用输入。"
+                                : "本次没有执行，请每次说一条操作。"
+                            self.hud.refresh(policy: self.policy, toast: message)
+                            self.rebuildMenu()
+                            return
+                        }
                         self.deliverTranscriptionWithOptionalPolish(session: session, text: text)
                     }
                     return
@@ -1556,6 +1608,11 @@ public final class VibeRemoteAppDelegate: NSObject,
                     toast = "本地语音引擎未就绪"
                 default:
                     toast = "未识别到清晰语音，请靠近遥控器再试"
+                }
+                if session.destination == .homeVoice && self.policy.workMode == .homeVoice &&
+                   self.policy.armed && self.policy.overlay == .none &&
+                   self.remoteVoiceRequests.isEmpty && !self.codexVoice.hasActiveWork {
+                    self.codexVoice.speakFeedback(err == "2t-not-mounted" ? "语音模型所在的磁盘未连接。" : toast)
                 }
                 self.hud.refresh(policy: self.policy, toast: toast)
                 self.rebuildMenu()
@@ -1645,7 +1702,7 @@ public final class VibeRemoteAppDelegate: NSObject,
             focusGenerationAtStart: session.focusGeneration,
             allowCommandRouting: allowCommandRouting
         )
-        applyEffects(res.effects)
+        applyEffects(res.effects, explicitCodexPrompt: VoiceRoute.explicitCodexPrompt(text))
         activeVoiceSessionIDForInsert = nil
         injector.unpinElement(forKey: session.sessionID)
     }

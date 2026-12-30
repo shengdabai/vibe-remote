@@ -26,6 +26,7 @@ public final class ASRWorkerClient {
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var workerGeneration: UInt64 = 0
+    private var idleTicket: UInt64 = 0
     private var pendingCallbacks: [String: PendingRequest] = [:]
     private var readBuffer = Data()
 
@@ -33,7 +34,7 @@ public final class ASRWorkerClient {
         pythonPath: String = ASRWorkerClient.defaultPythonPath(),
         workerScriptPath: String = ASRWorkerClient.defaultWorkerScriptPath(),
         modelDirPath: String = ASRWorkerClient.defaultModelDirPath(),
-        idleUnloadSeconds: Double = 300.0,
+        idleUnloadSeconds: Double = 90.0,
         requestTimeoutSeconds: Double = 25.0,
         callbackQueue: DispatchQueue = .main
     ) {
@@ -104,6 +105,7 @@ public final class ASRWorkerClient {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.environment = ProcessInfo.processInfo.environment.merging(["PYTHONDONTWRITEBYTECODE": "1"]) { _, new in new }
         proc.arguments = [
             workerScriptPath,
             "--model", modelDirPath,
@@ -152,12 +154,17 @@ public final class ASRWorkerClient {
         stopIfGeneration(nil)
     }
 
-    private func stopIfGeneration(_ expectedGen: UInt64?) {
+    // Test ticket and pending work under the same lock that admits a new transcription.
+    private func stopIfGeneration(_ expectedGen: UInt64?, ifStillIdle ticket: UInt64? = nil) {
         let toFail: [String: PendingRequest]
         let procToStop: Process?
         let handleToClose: FileHandle?
 
         stateLock.lock()
+        if let ticket, ticket != idleTicket || !pendingCallbacks.isEmpty {
+            stateLock.unlock()
+            return
+        }
         if let expectedGen, workerGeneration != expectedGen {
             stateLock.unlock()
             return
@@ -341,6 +348,7 @@ public final class ASRWorkerClient {
             self?.handleTimeout(requestID: request.id, generation: activeGen)
         }
 
+        idleTicket &+= 1
         pendingCallbacks[request.id] = PendingRequest(
             timer: timer,
             isWarmup: request.cmd == "warmup",
@@ -384,6 +392,7 @@ public final class ASRWorkerClient {
             stateLock.unlock()
             return
         }
+        if expired.isWarmup { scheduleIdleExitLocked(generation: generation) }
         stateLock.unlock()
         expired.timer.cancel()
         callbackQueue.async {
@@ -445,6 +454,7 @@ public final class ASRWorkerClient {
             }
             completed.append((resp, entry))
         }
+        if !completed.isEmpty { scheduleIdleExitLocked(generation: generation) }
         stateLock.unlock()
 
         for (resp, entry) in completed {
@@ -452,6 +462,14 @@ public final class ASRWorkerClient {
             callbackQueue.async {
                 entry.completion(resp)
             }
+        }
+    }
+
+    private func scheduleIdleExitLocked(generation: UInt64) {
+        guard idleUnloadSeconds > 0, pendingCallbacks.isEmpty else { return }
+        let ticket = idleTicket
+        readQueue.asyncAfter(deadline: .now() + idleUnloadSeconds) { [weak self] in
+            self?.stopIfGeneration(generation, ifStillIdle: ticket)
         }
     }
 

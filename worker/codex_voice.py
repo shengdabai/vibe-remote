@@ -6,13 +6,10 @@ Invokes the local `codex` binary (`codex exec`) with the existing Codex CLI auth
 Models (2026-12-07): GPT-6.1 Terra by default; example keywords move a request to GPT-6.2 Sol or GPT-6.2
 Astra (see choose_tier). VIBE_REMOTE_CODEX_MODEL pins one model.
 
-Lean start-up is opt-in (VIBE_REMOTE_CODEX_LEAN=1, needs a recent Codex CLI): the run then ignores
-~/.codex/config.toml (its MCP servers, profiles, hooks, model provider and web_search setting), AGENTS.md and
-skill instructions, and turns off plugins, browser and computer use, sub-agents and memories (measured:
-~38 s -> ~10 s per request). Use it only with the default ChatGPT login. Command rules (execpolicy) still apply.
-Without it the user's config is used as before; the tier model is added only when config.toml is confirmed to
-use the built-in provider. Model tiers: GPT-6.1 Terra by default, GPT-6.2 Sol for requests that need some thought,
-GPT-6.2 Astra for complex ones; VIBE_REMOTE_CODEX_MODEL still overrides all of them.
+Voice Q&A and dictation polishing skip user tool configuration and start in the request's temporary
+directory with a read-only sandbox. They use the existing Codex CLI login and keep local command rules.
+A custom provider from config.toml is not loaded by these voice-only modes. Web search is off unless
+VIBE_REMOTE_CODEX_WEB_SEARCH explicitly enables it for Q&A.
 Maintains a short rolling conversation window for voice follow-ups.
 """
 from __future__ import annotations
@@ -59,9 +56,9 @@ TIER_MODELS = {
     "medium": ("gpt-6.2-sol", "low"),
     "complex": ("gpt-6.2-astra", "medium"),
 }
-# Fewer start-up features means fewer tokens before the first reply. Shell stays: actions run through it.
+# The standalone fallback answers questions. Local actions are routed through Home Voice or the device worker.
 DISABLED_FEATURES = ("apps", "plugins", "browser_use", "computer_use", "multi_agent", "memories",
-                     "view_image")
+                     "view_image", "browser_use_external", "in_app_browser", "remote_plugin", "plugin_hooks")
 # Spoken explicitly: "用 sol", "用astra".
 # Only "用 sol，…" at the very start, with the name ending at a space, punctuation or the end. "用 Solana 查余额"
 # and "不要用 astra" are ordinary requests and reach the model unchanged.
@@ -344,7 +341,7 @@ class CodexVoiceController:
     def _build_prompt(self, user_text: str, turns: list[dict[str, Any]]) -> str:
         parts = [
             "你正在通过语音遥控器直接响应用户的桌面语音指令。",
-            "请直接按用户需求使用本机 Codex 工具或回答问题，并用简洁自然的简体中文口语化输出最终答复（如需匹配用户提问语言则随用户语言，尽量控制在 1~3 句核心结论，不要冗余客套和过多 Markdown 装饰）。",
+            "这是只读问答通道。用简短自然的中文回答，不能声称已经操作设备。遇到任务请求，提示说“交给 Codex 处理”加具体任务，并在电脑屏幕上确认。",
         ]
         if turns:
             parts.append("\n最近语音对话上下文：")
@@ -353,59 +350,12 @@ class CodexVoiceController:
         parts.append(f"\n当前用户语音指令：{user_text}")
         return "\n".join(parts)
 
-    def builtin_provider_confirmed(self) -> bool:
-        """True only when config.toml surely uses the built-in OpenAI provider (no top-level model_provider, or
-        "openai"). Anything unclear is False, and then the user's configured model is kept.
-
-        tomllib (Python 3.11+) parses the file. The app runs the worker with the system Python 3.9, which lacks
-        it; there a strict scan of the top-level lines confirms only an unambiguous file: no escapes, no
-        multi-line strings, and every top-level line a plain `key = value` whose key is not any spelling of
-        model_provider (unless its value is a plain "openai")."""
-        try:
-            text = self.config_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return True
-        except (OSError, UnicodeError):
-            return False
-        try:
-            import tomllib  # type: ignore[import-not-found]
-        except ImportError:
-            tomllib = None
-        if tomllib is not None:
-            try:
-                value = tomllib.loads(text).get("model_provider", "openai")
-            except ValueError:
-                return False
-            return isinstance(value, str) and value.strip() in {"", "openai"}
-        top = text.split("\n[", 1)[0] if not text.lstrip().startswith("[") else ""
-        if "\\" in top or '"""' in text or "\'\'\'" in text:
-            return False
-        for line in top.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            m = re.match(r"""^([A-Za-z0-9_\-]+|"[^"]*"|'[^']*')\s*=\s*(.+)$""", stripped)
-            if not m:
-                return False
-            key = m.group(1).strip("\"'")
-            if "provider" in key.lower():
-                if key != "model_provider" or m.group(2).strip() not in ('"openai"', "'openai'"):
-                    return False
-        return True
-
-    @staticmethod
-    def lean() -> bool:
-        return os.environ.get("VIBE_REMOTE_CODEX_LEAN", "").strip().lower() in {"1", "true", "yes", "on"}
-
     def build_exec_command(self, codex_bin: str, prompt: str, out_file: Path, tier: str = "fast") -> list[str]:
-        sandbox = os.environ.get("VIBE_REMOTE_CODEX_SANDBOX", "workspace-write").strip() or "workspace-write"
-        workdir = os.environ.get("VIBE_REMOTE_CODEX_WORKDIR", str(Path.home())).strip() or str(Path.home())
+        sandbox = "read-only"
         tier_model, _ = TIER_MODELS.get(tier, TIER_MODELS["fast"])
         pinned = os.environ.get("VIBE_REMOTE_CODEX_MODEL", "").strip()
-        # The tier models are ChatGPT-login models. With a custom model_provider in config.toml the provider's own
-        # model is kept unless one is pinned explicitly.
-        model = pinned or (tier_model if self.lean() or self.builtin_provider_confirmed() else "")
-        # Effort follows the model actually used: a pinned or configured model gets the low default.
+        model = pinned or tier_model
+        # Effort follows the model actually used: a custom model gets the low default.
         default_effort = next((e for m, e in TIER_MODELS.values() if m == model), "low")
         effort = os.environ.get("VIBE_REMOTE_CODEX_EFFORT", "").strip() or default_effort
         cmd = [
@@ -413,10 +363,11 @@ class CodexVoiceController:
             "exec",
             "--skip-git-repo-check",
             "--ephemeral",
+            "--ignore-user-config",
             "-s",
             sandbox,
             "-C",
-            workdir,
+            str(out_file.parent.resolve()),
             "-c",
             "notify=[]",
             "-c",
@@ -426,25 +377,16 @@ class CodexVoiceController:
             "-c",
             f'model_reasoning_effort="{effort}"',
         ]
-        if model:
-            cmd[8:8] = ["-m", model]
-        # Only an explicit setting changes search; otherwise the user's own config decides.
-        raw = os.environ.get("VIBE_REMOTE_CODEX_WEB_SEARCH")
-        if raw is not None:
-            web_search = raw.strip().lower()
-            if web_search not in {"live", "cached", "disabled"}:
-                web_search = "disabled"  # A value meant to turn search off must never turn it on.
-            cmd.extend(["-c", f'web_search="{web_search}"'])
-        if self.lean():
-            cmd.insert(4, "--ignore-user-config")
-            cmd.extend(["-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false"])
-            if raw is None:
-                # The skipped config may have turned search off; never turn it on without being asked.
-                cmd.extend(["-c", 'web_search="disabled"'])
-            for feature in DISABLED_FEATURES:
-                cmd.extend(["--disable", feature])
+        cmd.extend(["-m", model])
+        web_search = os.environ.get("VIBE_REMOTE_CODEX_WEB_SEARCH", "disabled").strip().lower()
+        if web_search not in {"live", "cached", "disabled"}:
+            web_search = "disabled"
+        cmd.extend(["-c", f'web_search="{web_search}"'])
+        cmd.extend(["-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false"])
+        for feature in (*DISABLED_FEATURES, "shell_tool", "unified_exec"):
+            cmd.extend(["--disable", feature])
         cmd.extend(["-o", str(out_file)])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd
 
     def ask(self, text: str, timeout: float = 100.0) -> dict[str, Any]:
@@ -473,7 +415,7 @@ class CodexVoiceController:
         with tempfile.TemporaryDirectory(prefix="viberemote-codex-") as td:
             out_file = Path(td) / "last_message.txt"
             cmd = self.build_exec_command(codex_bin, prompt, out_file, tier)
-            model = cmd[cmd.index("-m") + 1] if "-m" in cmd else "config"  # "config": the provider's own model.
+            model = cmd[cmd.index("-m") + 1]
             # Probe, history and the run share one deadline; nothing starts once it has passed.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -514,12 +456,12 @@ class CodexVoiceController:
                 err_short = strip_markdown_for_speech(err_src, max_chars=140)
                 if "login" in err_short.lower() or "auth" in err_short.lower() or "unauthorized" in err_short.lower():
                     msg = f"Codex 鉴权异常：{err_short}"
-                elif self.lean() and re.search(
+                elif re.search(
                     r"(?:unexpected argument|unrecognized|unknown (?:option|flag|feature|key))\W{0,4}(?:'|`|\")?"
                     r"(?:--ignore-user-config|--disable|project_doc_max_bytes|skills\.include_instructions|"
                     + "|".join(re.escape(f) for f in DISABLED_FEATURES) + r")",
                     err_src, re.I):
-                    msg = "本机 Codex CLI 不支持精简启动参数，请升级 Codex CLI 或取消 VIBE_REMOTE_CODEX_LEAN"
+                    msg = "本机 Codex CLI 不支持语音模式的精简隔离参数，请升级 Codex CLI"
                 else:
                     msg = f"Codex 执行失败：{err_short}"
                 return {
@@ -564,17 +506,18 @@ class CodexVoiceController:
     def build_polish_command(self, codex_bin: str, prompt: str, out_file: Path) -> list[str]:
         tier_model, _ = TIER_MODELS["fast"]
         pinned = os.environ.get("VIBE_REMOTE_CODEX_POLISH_MODEL", "").strip() or os.environ.get("VIBE_REMOTE_CODEX_MODEL", "").strip()
-        model = pinned or (tier_model if self.lean() or self.builtin_provider_confirmed() else "")
+        model = pinned or tier_model
         effort = os.environ.get("VIBE_REMOTE_CODEX_POLISH_EFFORT", "").strip() or "low"
         cmd = [
             codex_bin,
             "exec",
             "--skip-git-repo-check",
             "--ephemeral",
+            "--ignore-user-config",
             "-s",
             "read-only",
             "-C",
-            "/tmp",
+            str(out_file.parent.resolve()),
             "-c",
             "notify=[]",
             "-c",
@@ -586,15 +529,12 @@ class CodexVoiceController:
             "-c",
             'web_search="disabled"',
         ]
-        if model:
-            cmd[8:8] = ["-m", model]
-        if self.lean():
-            cmd.insert(4, "--ignore-user-config")
-            cmd.extend(["-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false"])
-            for feature in DISABLED_FEATURES:
-                cmd.extend(["--disable", feature])
+        cmd.extend(["-m", model])
+        cmd.extend(["-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false"])
+        for feature in (*DISABLED_FEATURES, "shell_tool", "unified_exec"):
+            cmd.extend(["--disable", feature])
         cmd.extend(["-o", str(out_file)])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd
 
     def polish(self, text: str, timeout: float = 20.0) -> dict[str, Any]:
