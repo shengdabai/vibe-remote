@@ -726,6 +726,40 @@ class HomeDevicesControllerTests(unittest.TestCase):
             ctrl.execute_action.assert_called_once_with("local_mac", "app_input_text",
                                                        app="Notes", text="关闭本机所有屏幕和电视")
 
+    def test_power_dedup_follows_effective_device_changes(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.config["custom_devices"] = {"desk_light": {"name": "台灯", "actions": {"on": {}, "off": {}}}}
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for phrase, ops in (
+                ("打开电视，关闭电视，打开电视", ["on", "off", "on"]),
+                ("关闭空调，打开空调，关闭空调", ["off", "on", "off"]),
+                ("关闭空调，空调制冷26度，关闭空调", ["off", "cool", "off"]),
+                ("空调制冷26度，关闭空调，空调制冷26度", ["cool", "off", "cool"]),
+                ("关闭全部空调，打开奥克斯空调，关闭全部空调", ["off", "on", "off"]),
+                ("打开奥克斯空调，关闭全部空调，打开奥克斯空调", ["on", "off", "on"]),
+                ("打开台灯，关闭台灯，打开台灯", ["on", "off", "on"]),
+                ("打开电视，关闭空调，打开电视", ["on", "off"]),
+            ):
+                with self.subTest(phrase=phrase):
+                    ctrl.execute_action.reset_mock()
+                    self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                    self.assertEqual([c.args[1] for c in ctrl.execute_action.call_args_list], ops)
+
+    def test_repeated_tv_request_sends_one_power_key(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for op, verb in (("on", "打开"), ("off", "关闭")):
+                for sep in ("，", "，然后"):
+                    phrase = (verb + "电视") + sep + (verb + "电视")
+                    with self.subTest(phrase=phrase):
+                        ctrl.execute_action.reset_mock()
+                        self.assertTrue(ctrl.handle_voice(phrase, require_complete=True)["ok"])
+                        ctrl.execute_action.assert_called_once_with("tv", op)
+
     def test_mac_voice_handoff_never_executes_only_the_matched_half(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as td:

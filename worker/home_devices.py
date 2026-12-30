@@ -3241,6 +3241,9 @@ class HomeDevicesController:
                 hard_clauses.append(rc)
         commands: list[tuple[str, str, dict[str, Any]]] = []
         seen: set[tuple[str, str, str]] = set()
+        # Track the last requested state per physical target. A group command
+        # can invalidate a prior individual command and vice versa.
+        recent_state: dict[str, tuple[str, str]] = {}
         last_switch: str | None = None
         provisional_target = active_target
         for clause in hard_clauses:
@@ -3320,9 +3323,6 @@ class HomeDevicesController:
                     if not may_follow_up and (state.strict or not allow_display_followup):
                         named, remainder = self._display_fragment(chunk)
                         state.display_fragment |= bool(named) and not remainder
-                # Later clauses can deliberately undo and repeat a power
-                # command. Only collapse duplicates within this clause.
-                power_seen = set()
                 for cmd in parsed:
                     if cmd[0] == "control_target" and cmd[1] == "switch":
                         nxt = str(cmd[2].get("text") or "local")
@@ -3333,9 +3333,20 @@ class HomeDevicesController:
                         commands.append(cmd)
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
-                    unique = power_seen if state.strict and cmd[1] in ("on", "off") else seen
-                    if key not in unique:
-                        unique.add(key)
+                    target, op, args = key
+                    if state.strict and (op in ("on", "off", "toggle")
+                                         or target in self.config.get("air_conditioners", {})):
+                        devices = (list(self.config["air_conditioners"]) if target == "ac_all"
+                                   else self._physical_displays([target]))
+                        # Repeated TV requests can otherwise toggle the same IR
+                        # key twice. Intervening changes must restore eligibility.
+                        if devices and all(recent_state.get(k) == (op, args) for k in devices):
+                            continue
+                        for k in devices:
+                            recent_state[k] = (op, args)
+                        commands.append(cmd)
+                    elif key not in seen:
+                        seen.add(key)
                         commands.append(cmd)
         if commands and state.unresolved_refusal:
             state.rejection = "请把不执行的操作和要执行的操作分开说，本次没有执行。"
