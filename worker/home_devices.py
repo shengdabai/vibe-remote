@@ -2643,6 +2643,11 @@ class HomeDevicesController:
                 or self._VOICE_NEGATIVE_PREFIX.match(lower)):
             return []
 
+        # A navigation tail after an app name must not be reinterpreted
+        # as a request to power on a physical display.
+        if re.search(r"(?:打开|启动|进入|快捷指令).+(?:并且?|和|再|及|同时|顺便)回(?:到)?主屏", cleaned_lower):
+            return []
+
         # The CLI also uses this clause parser without strict mode. Give
         # explicit Mac audio requests the same full validation in both paths.
         if "快捷指令" not in cleaned_lower and re.search(r"静音|声音", cleaned_lower):
@@ -3365,7 +3370,8 @@ class HomeDevicesController:
         for join in re.finditer(self._DISPLAY_LINK + r"|并且?|及|再|顺便|同时|接着|然后|另外", name):
             raw = name[join.end():]
             for tail in dict.fromkeys((raw, self._strip_zh_filler(raw))):
-                if re.match(r"点|按|滑|返回|回(?:主页|桌面|首页|去)|调|关|开|启动|进入|电量|锁屏", tail):
+                if re.match(r"点|按|滑|返回|调|关|开|启动|进入|电量|锁屏|"
+                            r"回(?:到)?(?:主页|桌面|首页|主屏|上一级|上一页|上一层|上页)|回去|回退|回车", tail):
                     return True
                 if tail and self._parse_fleet_action_for_target(target, tail, tail, is_explicit_target=False):
                     return True

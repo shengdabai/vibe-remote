@@ -1581,10 +1581,12 @@ class HomeDevicesControllerTests(unittest.TestCase):
                     ctrl.execute_action.reset_mock()
                     ctrl.handle_voice("声音执行快捷指令" + name, require_complete=strict)
                     ctrl.execute_action.assert_called_once_with(ios, "shortcut", app=name)
-                for action in ("回主页", "回桌面", "回首页", "回去", "返回键"):
-                    ctrl.execute_action.reset_mock()
-                    ctrl.handle_voice("声音执行快捷指令早安并" + action, require_complete=strict)
-                    ctrl.execute_action.assert_not_called()
+                for action in ("回主页", "回桌面", "回首页", "回去", "返回键", "回到主页", "回到桌面",
+                               "回到首页", "回到上一级", "回上一级", "回退", "回车", "回车键", "回到主屏幕"):
+                    for prefix in ("声音执行快捷指令早安并", "声音打开微信并"):
+                        ctrl.execute_action.reset_mock()
+                        ctrl.handle_voice(prefix + action, require_complete=strict)
+                        ctrl.execute_action.assert_not_called()
 
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
