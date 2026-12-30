@@ -1247,6 +1247,30 @@ class HomeDevicesControllerTests(unittest.TestCase):
                 ctrl.handle_voice("打开从音量到音质", require_complete=strict)
                 ctrl.execute_action.assert_called_once_with("local_mac", "open_app", app="MyApp")
 
+    def test_audio_device_types_keep_apps_and_toggles_scoped(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            ctrl.config["computers"]["local_mac"].setdefault("apps", {})["从音量到音质"] = "MyApp"
+            for strict in (False, True):
+                for phrase in ("打开手机从静音切换到音量50%", "手机打开静音模式切换到声音"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice(phrase, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                for phone in ("android_primary", "iphone"):
+                    ctrl.execute_action.reset_mock()
+                    ctrl.handle_voice("打开从音量到音质", active_target=phone, require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+                ctrl.execute_action.reset_mock()
+                ctrl.handle_voice("电视从静音切换到打开声音", require_complete=strict)
+                ctrl.execute_action.assert_called_once_with("tv", "unmute")
+                ctrl.execute_action.reset_mock()
+                phrase = "手机从静音切换到打开声音"
+                ctrl.handle_voice(phrase + "，手机静音，" + phrase, require_complete=strict)
+                self.assertEqual(ctrl.execute_action.call_args_list,
+                                 [call("android_primary", "unmute"), call("android_primary", "mute"), call("android_primary", "unmute")])
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

@@ -3333,6 +3333,9 @@ class HomeDevicesController:
         transition = change and "静音" in target_text and "快捷指令" not in text
         if transition:
             target_text = target_text[:change.start()]
+            if re.fullmatch(r"(?:请|帮我|给我|把|将)*(?:小米|红米)?电视机?(?:的)?(?:(?:从|由)?静音(?:状态|模式)?)?", target_text):
+                state = self._mute_destination(self._strip_zh_filler(text[change.end():]), "")
+                return [("tv", "unmute", {})] if state == "unmute" else []
         hit = self._match_fleet_target(target_text)
         if not hit:
             return [] if transition else None
@@ -3351,6 +3354,8 @@ class HomeDevicesController:
         match = re.fullmatch(
             rf"(?:请|麻烦|帮我|给我)*(?:(?:在|用)?{name}(?:上)?({verb})|({verb}){name}(?:上的?|的)?)(.+)", text
         )
+        if match and hit[1] != "computer":
+            return []  # A phone transition cannot be a computer application.
         if not match:
             # A remote computer can also name its display. An audio
             # transition must not fall through to the display power parser.
@@ -3529,6 +3534,7 @@ class HomeDevicesController:
             cursor = 0
             previous_start = 0
             previous_separator = ""
+            local_app_exceptions: dict[str, str] = {}
             for sc in raw_subs:
                 start = clause.index(sc, cursor)
                 separator = clause[cursor:start].strip()
@@ -3541,6 +3547,8 @@ class HomeDevicesController:
                         and re.search(r"(?:从|由)(?:正常)?(?:非静音|静音|有声音?|声音|音量)", self._strip_zh_filler(compact))):
                     opening = re.fullmatch(r"(?:请|帮我|给我)*(?:打开|开启|启动)(.+)", compact)
                     known_app = opening and self._resolve_local_mac_app_alias(opening[1])
+                    if known_app:
+                        local_app_exceptions[sc] = known_app[0]
                     named = self._named_mac_command(sc) if not known_app else None
                     if not known_app and not (named and named[0][1] == "open_app"):
                         state.rejection = "请把设备名称和完整的声音切换操作连在一起说。"
@@ -3643,7 +3651,13 @@ class HomeDevicesController:
                 if display_action is None:
                     state.rejection = "屏幕数量或范围与已点名的屏幕不一致，请逐一说出。"
                     return []
-                mac_command = self._named_mac_command(chunk) if state.strict and not display_action else None
+                if chunk in local_app_exceptions:
+                    if not self._is_local_mac_active(provisional_target):
+                        state.rejection = "请先明确要在哪台设备打开应用。"
+                        return []
+                    mac_command = [(self._local_computer_id(), "open_app", {"app": local_app_exceptions[chunk]})]
+                else:
+                    mac_command = self._named_mac_command(chunk) if state.strict and not display_action else None
                 if mac_command == []:
                     state.rejection = "请明确说出电脑和应用名称，本次没有执行。"
                     return []
@@ -3701,7 +3715,7 @@ class HomeDevicesController:
                         continue
                     key = (cmd[0], cmd[1], json.dumps(cmd[2], sort_keys=True, ensure_ascii=False))
                     target, op, args = key
-                    if target in self.config.get("computers", {}) and op in (
+                    if (target in self.config.get("computers", {}) or target in self.config.get("phones", {})) and op in (
                         "mute_on", "unmute", "mute", "set_volume", "volume_up", "volume_down",
                     ):
                         # Only consecutive identical settings are redundant.
