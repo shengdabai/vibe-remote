@@ -1173,6 +1173,24 @@ class HomeDevicesControllerTests(unittest.TestCase):
                                           require_complete=strict)
                         ctrl.execute_action.assert_not_called()
 
+    def test_list_connectors_and_split_transitions_are_not_phone_commands(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = self._make_controller(Path(directory), lambda *_a, **_k: _ok())
+            ctrl.execute_action = Mock(return_value={"ok": True})
+            for strict in (False, True):
+                for text in ("关闭横屏还有啊，远程Mac，从静音切换到音量50%",
+                             "关闭横屏和呀，远程Mac，从静音切换到打开声音",
+                             "关闭横屏、远程Mac，从静音，切换到打开声音",
+                             "关闭横屏、远程Mac，从静音，切换到音量50%"):
+                    ctrl.handle_voice(text, active_target="android_primary", require_complete=strict)
+                    ctrl.execute_action.assert_not_called()
+            ctrl.config["phones"]["android_primary"]["aliases"].append("声音")
+            for strict in (False, True):
+                ctrl.handle_voice("关闭横屏、远程Mac，从静音切换到打开声音",
+                                  active_target="android_primary", require_complete=strict)
+                ctrl.execute_action.assert_not_called()
+
     def test_named_mac_app_does_not_become_display_power(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

@@ -3486,6 +3486,12 @@ class HomeDevicesController:
         if self._VOICE_CHOICE.search(raw):
             state.rejection = "请选定一个要执行的操作，本次没有执行。"
             return []
+        # An incomplete source state is never a stand-alone mute request
+        # for the current phone. Do not dispatch either side of a split transition.
+        compact = self._strip_zh_filler("".join(raw.split()))
+        if re.search(r"(?:从|由)(?:非?静音|有声音?|声音|音量)(?:模式|状态)?[哦噢啊呀嘛啦咯哈哟喔呗了]*[，,、；;。]", compact):
+            state.rejection = "请把电脑名称和完整的声音切换操作连在一起说。"
+            return []
         raw_hard = self._split_voice_clauses(raw, hard=True)
         hard_clauses: list[str] = []
         _tag_q_re = re.compile(
@@ -3521,10 +3527,13 @@ class HomeDevicesController:
                     joined = clause[previous_start:cursor]
                     audio = self._named_mac_command(joined)
                     before = "".join(sub_clauses[-2].split()) if len(sub_clauses) >= 2 else ""
-                    if audio is not None and not self._match_fleet_target(sc.lower()) and (
+                    # A device word in the destination (e.g. an alias
+                    # named “声音”) cannot establish an independent target.
+                    before = self._power_phrase(self._strip_zh_filler(before))
+                    if audio is not None and (
                         "、" in previous_separator or separator not in ("，", ",")
                         or self._DISPLAY_JOIN.search(before)
-                    ):
+                    ) and not self._named_mac_command(sc):
                         state.rejection = "请分别说清屏幕列表和音量操作的电脑。"
                         return []
                     if audio and audio[0][1] in ("mute_on", "unmute", "set_volume"):
